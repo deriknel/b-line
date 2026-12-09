@@ -13,6 +13,7 @@
 #include <sstream>
 #include <string_view>
 
+#include "xenithium/arch/common/drafter_archs.hpp"
 #include "xenithium/arch/common/vision.hpp"
 #include "xenithium/arch/qwen38/model.hpp"
 #include "xenithium/arch/qwen38/step_model.hpp"
@@ -134,7 +135,7 @@ ModelOptions model_options(const serve::Options &o, const model::ModelConfig &cf
   // drafts steps of fewer than N sequences, the MTP layer steps of N or more
   if (o.drafter != 0 && !o.drafter_model.empty()) {
     if (!arch::DFlashConfig::is_dflash(o.drafter_model))
-      throw serve::OptionError("--drafter-model " + o.drafter_model + ": config.json does not name DFlash2DraftModel");
+      throw serve::OptionError("--drafter-model " + o.drafter_model + ": " + arch::block_drafter_dir_problem(o.drafter_model));
     const auto dc = arch::DFlashConfig::load(o.drafter_model);
     const auto tc = Config::parse(cfg);
     // e.g. the 27B's drafter from an env shared with qwen35; a config without num_target_layers (0: RadixArk's Qwen4 DFlash 2)

@@ -2,8 +2,10 @@
 // the launcher's model scan read this one list.
 #pragma once
 
+#include <filesystem>
 #include <string>
 #include <string_view>
+#include <system_error>
 
 namespace xenithium::arch {
 
@@ -26,6 +28,15 @@ inline std::string block_drafter_arch_names() {
   constexpr size_t n = std::size(kDSpineArchs);
   for (size_t i = 0; i < n; ++i) s += (i + 1 < n ? ", " : " or ") + std::string(kDSpineArchs[i]);
   return s;
+}
+
+// What is wrong with DIR as a --drafter-model, for the start-up error: a missing folder or config.json (often a path
+// that is not mounted into the container) is told apart from a config.json that names another architecture.
+inline std::string block_drafter_dir_problem(const std::string &dir) {
+  std::error_code ec;
+  if (!std::filesystem::is_directory(dir, ec)) return "no such folder";
+  if (!std::filesystem::exists(std::filesystem::path(dir) / "config.json", ec)) return "no config.json in this folder";
+  return "config.json names no block drafter (" + block_drafter_arch_names() + ")";
 }
 
 }  // namespace xenithium::arch
