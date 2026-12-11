@@ -242,6 +242,7 @@ What the settings are:
 | `--step-rows 32` | | 8-16 users each verify 2-3 drafts per step instead of about 1 |
 | `--decode-wire bf16` | | 2 cards: decode partial sums cross between the cards as bf16 (half the bytes) |
 | `XEN_EFFORT_RAISE` | 1 | 1 = `high` and an unset reasoning effort think at `xhigh`; 0 = the official template |
+| `XEN_DEFAULT_THINKING` | on | off = a chat request that sends neither `enable_thinking` nor a reasoning effort answers without thinking; low / high / xhigh = a request with no effort thinks at that effort; a request's own field wins |
 | `XEN_THINKING_BUDGET` | 8192 | the reasoning block is closed after this many tokens so the model answers; a request's own `thinking_token_budget` wins; 0 = no cap |
 | `XEN_PF_*`, `XEN_PREFILL_CHUNK`, `XEN_RESERVE` | 2 cards: see [6a](#6a-prompt-read-switches-two-cards) | the prompt-read switches (`serve-2card.sh` only) |
 

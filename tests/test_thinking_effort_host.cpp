@@ -142,6 +142,31 @@ int main() {
          "options: XEN_THINKING_BUDGET_TABLE names the same setting");
   ::unsetenv("XEN_THINKING_BUDGET_TABLE");
 
+  // --default-thinking: an effort keys the table when the request sends none; the request's own effort wins
+  {
+    json::Value none, own;
+    std::string jerr;
+    json::parse(R"({"messages":[]})", none, &jerr);
+    json::parse(R"({"reasoning_effort":"xhigh"})", own, &jerr);
+    expect(sv::thinking_budget_for(t, none, false, sv::default_effort_of("low")) == 512, "default thinking low: no effort sent -> low's 512");
+    expect(sv::thinking_budget_for(t, own, false, sv::default_effort_of("low")) == 8192, "default thinking low: the request's xhigh wins -> 8192");
+    expect(sv::thinking_budget_for(t, none, false, sv::default_effort_of("off")) == 8192 && sv::default_effort_of("on").empty(),
+           "default thinking on / off name no effort -> the table's default");
+  }
+  for (const char *v : {"on", "off", "low", "high", "xhigh"}) {
+    xenithium::serve::Options od;
+    expect(parse_line({"xenithium-server", "--model", "/tmp", "--default-thinking", v}, od) == -1 && od.default_thinking == v,
+           std::string("options: --default-thinking ") + v + " is accepted");
+  }
+  {
+    xenithium::serve::Options od;
+    expect(parse_line({"xenithium-server", "--model", "/tmp", "--default-thinking", "medium"}, od) == 2, "options: --default-thinking medium exits 2");
+    ::setenv("XEN_DEFAULT_THINKING", "xhigh", 1);
+    xenithium::serve::Options oe;
+    expect(parse_line({"xenithium-server", "--model", "/tmp"}, oe) == -1 && oe.default_thinking == "xhigh", "options: XEN_DEFAULT_THINKING names the same setting");
+    ::unsetenv("XEN_DEFAULT_THINKING");
+  }
+
   if (g_failures) { std::printf("FAILED: %d failure(s)\n", g_failures); return 1; }
   std::printf("OK: 0 failure(s)\n");
   return 0;

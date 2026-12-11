@@ -54,6 +54,10 @@
 //   generation_config.json]: the sampling of requests that send no value of their own
 // --effort-raise 0|1 [0] (Qwen4) "high" and an unset reasoning effort render as xhigh
 //   (XEN_EFFORT_RAISE when the flag is not given; the thinking-budget table still keys on the word sent)
+// --default-thinking on|off|low|high|xhigh [on] what a chat request that does not ask gets: off = a request with neither
+//   enable_thinking nor a reasoning effort answers without thinking; low / high / xhigh = a request with no effort thinks
+//   at that effort (the thinking-budget table keys on it; --effort-raise 1 still renders high as xhigh); a request's own
+//   field wins (XEN_DEFAULT_THINKING when the flag is not given)
 // --preset-default off|fast [off] the "fast" preset (half thinking budget + short voice, never on tool turns or with the
 //   request's own system prompt) as the default of chat requests; a request's "preset": "fast" / "off" wins
 //   (XEN_PRESET_DEFAULT when the flag is not given; docs/fast-preset.md)
@@ -436,6 +440,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--repetition-penalty", "X", str(o.repetition_penalty)},
       {"--effort-raise", "0|1", i32(o.effort_raise)},
       {"--preset-default", "off|fast", str(o.preset_default)},
+      {"--default-thinking", "on|off|low|high|xhigh", str(o.default_thinking)},
       {"--repetition-detection", "SPEC", str(o.repetition_detection)},
       {"--markup-guard", "0|1", [&](const std::string &v) { o.markup_guard = v == "1" ? 1 : v == "0" ? 0 : -2; }},
       // serving loop
@@ -604,6 +609,8 @@ int validate(const serve::Options &o) {
   if (o.thinking_budget < 0)
     return bad("--thinking-budget takes a reasoning-token count >= 0 (0 = off: no request's reasoning block is touched)");
   if (o.effort_raise != 0 && o.effort_raise != 1) return bad("--effort-raise takes 0 or 1 (XEN_EFFORT_RAISE the same)");
+  if (!o.default_thinking.empty() && !one_of(o.default_thinking, {"on", "off", "low", "high", "xhigh"}))
+    return bad("--default-thinking takes on, off, low, high or xhigh (XEN_DEFAULT_THINKING the same)");
   {
     bool pf = false;
     std::string perr;
@@ -773,6 +780,8 @@ int parse(int argc, char **argv, serve::Options &o) {
   }
   if (!given("--preset-default") && o.preset_default.empty())
     if (const char *v = util::env_value("XEN_PRESET_DEFAULT")) o.preset_default = v;
+  if (!given("--default-thinking") && o.default_thinking.empty())
+    if (const char *v = util::env_value("XEN_DEFAULT_THINKING")) o.default_thinking = v;
   // the effort raise the same way; --effort-raise wins
   if (o.effort_raise < 0) {
     const char *v = util::env_value("XEN_EFFORT_RAISE");

@@ -221,6 +221,10 @@ struct Options {
   // The "fast" preset (server/fast_preset.hpp) as the default of chat requests: "" / off (the default) or fast.
   // XEN_PRESET_DEFAULT names the same setting when the flag is not given.
   std::string preset_default;
+  // What a chat request that does not ask gets: "" / on (the template's own default: Qwen4 thinks at high), off (a
+  // request with neither enable_thinking nor an effort: as if it sent enable_thinking: false) or low / high / xhigh (a
+  // request with no effort: that effort). XEN_DEFAULT_THINKING names the same setting when the flag is not given.
+  std::string default_thinking;
   // c171: the n-gram repetition stop of chat requests that send no repetition_detection of their own (production vLLM's
   // B70_DEFAULT_REPETITION_DETECTION): "max=1,min=1,count=128" = one token 128 times in a row ends the choice with
   // finish_reason "repetition". Empty = off. XEN_REPETITION_DETECTION names the same setting when the flag is not given.

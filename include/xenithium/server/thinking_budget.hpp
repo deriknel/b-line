@@ -109,11 +109,18 @@ inline std::string request_effort(const json::Value &r, bool *alias_used = nullp
   return "";
 }
 
+// The effort --default-thinking gives a request that sends none: low / high / xhigh, else "" (on, off and unset name no effort).
+inline std::string default_effort_of(const std::string &default_thinking) {
+  return default_thinking == "low" || default_thinking == "high" || default_thinking == "xhigh" ? default_thinking : "";
+}
+
 // The reasoning-token budget of one request: >= 0 = that many, -1 = none. `thinking_off` = the request's enable_thinking is false.
-inline int thinking_budget_for(const ThinkingTable &t, const json::Value &r, bool thinking_off) {
+// `default_effort` (--default-thinking low / high / xhigh) stands in for the effort when the request sends none.
+inline int thinking_budget_for(const ThinkingTable &t, const json::Value &r, bool thinking_off, const std::string &default_effort = "") {
   if (const json::Value *b = r.get("thinking_token_budget"); b && b->is_number()) return b->num < 0 ? -1 : static_cast<int>(b->num);
   if (!t.on || thinking_off) return -1;
-  const std::string e = request_effort(r);
+  const std::string sent = request_effort(r);
+  const std::string e = sent.empty() ? default_effort : sent;
   if (thinking_effort_off(e)) return -1;
   const std::string key = e.empty() ? "default" : e;
   const auto it = t.by_effort.find(key);

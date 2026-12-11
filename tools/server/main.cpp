@@ -390,6 +390,10 @@ int server_main(int argc, char **argv) {
   }
   scfg.engine_thinking_budget = o.thinking_budget;
   scfg.effort_raise = o.effort_raise == 1;
+  scfg.default_thinking = o.default_thinking == "on" ? "" : o.default_thinking;
+  if (scfg.default_thinking == "off") std::fprintf(stderr, "server: thinking is off unless a request asks for it (--default-thinking off)\n");
+  else if (!scfg.default_thinking.empty())
+    std::fprintf(stderr, "server: a request that sends no reasoning effort thinks at %s (--default-thinking)\n", scfg.default_thinking.c_str());
   if (scfg.effort_raise) std::fprintf(stderr, "server: effort raise on (Qwen4: \"high\" and an unset effort render as xhigh)\n");
   if (!o.repetition_detection.empty()) {  // c171: the default repetition stop of chat requests (validated at option parsing)
     std::string rerr;

@@ -1519,6 +1519,17 @@ struct Server::Impl final : core::EventSink {
       const Value* kw = r.get_object("chat_template_kwargs");
       Value alias_effort;  // shared with the offline token tool (server/chat_request.hpp)
       const Value* et = chat_reasoning_options(r, kw, opt, alias_effort);
+      {  // --default-thinking: what a request that does not ask gets (off, or an effort); its own field wins
+        static const Value kOff = Value::boolean(false), kOn = Value::boolean(true);
+        static const Value kLow = Value::string("low"), kHigh = Value::string("high"), kXhigh = Value::string("xhigh");
+        const std::string& dt = cfg.default_thinking;
+        if (dt == "off") {
+          if (!et) et = &kOff;
+        } else if ((dt == "low" || dt == "high" || dt == "xhigh") && (!opt.reasoning_effort || opt.reasoning_effort->is_null())) {
+          opt.reasoning_effort = dt == "low" ? &kLow : dt == "high" ? &kHigh : &kXhigh;
+          if (!et) et = &kOn;
+        }
+      }
       opt.enable_thinking = text::flag_of(et);
       opt.preserve_thinking = text::flag_of(kw ? kw->get("preserve_thinking") : nullptr);
       opt.kwargs = kw;
@@ -1761,7 +1772,7 @@ struct Server::Impl final : core::EventSink {
     sp.reasoning_open = chat && thinking;
     // the request's reasoning-token budget (per-effort table; a request's own thinking_token_budget wins)
     if (chat && (cfg.thinking.on || (r.get("thinking_token_budget") && r.get("thinking_token_budget")->is_number())))
-      sp.thinking_budget = thinking_budget_for(cfg.thinking, r, !thinking);
+      sp.thinking_budget = thinking_budget_for(cfg.thinking, r, !thinking, default_effort_of(cfg.default_thinking));
     if (fast_on && !(r.get("thinking_token_budget") && r.get("thinking_token_budget")->is_number()))
       sp.thinking_budget = fast_preset_budget(sp.thinking_budget == -2 ? cfg.engine_thinking_budget : sp.thinking_budget, sp.thinking_budget);  // the fast preset: half the thinking budget (an own budget is kept)
     // the prefix cache's mark of a chat request = where its last message header (the generation

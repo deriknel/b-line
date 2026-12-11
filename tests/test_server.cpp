@@ -4440,7 +4440,8 @@ void test_chat_special_markup() {
   const std::string tools = "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"parameters\":{\"type\":\"object\","
                             "\"properties\":{\"city\":{\"type\":\"string\"}}}}}]";
   const std::string msgs = "\"messages\":[{\"role\":\"user\",\"content\":\"x\"}]";
-  auto serve = [&](const char *format, const std::string &script, const std::function<void(Running &, RecEngine &)> &run) {
+  auto serve = [&](const char *format, const std::string &script, const std::function<void(Running &, RecEngine &)> &run,
+                   const std::function<void(xenithium::server::Config &)> &more = {}) {
     // B-Line: Qwen4's format is picked from a checkpoint folder's config.json (arch qwen38), not by a format name
     std::string here = __FILE__;
     here = here.substr(0, here.find_last_of('/')) + "/data/qwen4";
@@ -4457,7 +4458,7 @@ void test_chat_special_markup() {
     core::StubEngine stub(sc);
     RecEngine rec(stub);
     Running r;
-    start_server(r, rec, tok, chat.get());
+    start_server(r, rec, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, more);
     run(r, rec);
   };
   struct Out {
@@ -4568,6 +4569,45 @@ void test_chat_special_markup() {
     expect(prompt.size() > 15 && prompt.compare(prompt.size() - 15, 15, "<think></think>") == 0 && o.content == "The answer is 4." && o.reasoning.empty(),
            "server: reasoning_effort off disables thinking on qwen4 (prompt ends \"" + prompt.substr(prompt.size() > 40 ? prompt.size() - 40 : 0) + "\", content \"" + o.content + "\")");
   });
+  // --default-thinking off: a request that sends no thinking field renders the empty think block; one that asks still thinks
+  const auto last_prompt = [&](RecEngine &rec) {
+    std::string prompt;
+    std::lock_guard<std::mutex> lk(rec.mu);
+    if (!rec.got.empty())
+      for (int32_t t : rec.got.back().first) tok.decode_piece(t, prompt, false);
+    return prompt;
+  };
+  const auto ends_off = [](const std::string &p) { return p.size() > 15 && p.compare(p.size() - 15, 15, "<think></think>") == 0; };
+  const auto thinking_off = [](xenithium::server::Config &c) { c.default_thinking = "off"; };
+  serve("qwen4", "The answer is 4.", [&](Running &r, RecEngine &rec) {
+    const Out o = ask(r, "{" + msgs + ",\"max_tokens\":64}");
+    const std::string prompt = last_prompt(rec);
+    expect(ends_off(prompt) && o.content == "The answer is 4." && o.reasoning.empty(),
+           "server: --default-thinking off answers a request with no thinking field without thinking (prompt ends \"" +
+               prompt.substr(prompt.size() > 40 ? prompt.size() - 40 : 0) + "\", content \"" + o.content + "\")");
+  }, thinking_off);
+  for (const char *asks : {",\"reasoning_effort\":\"high\"", ",\"enable_thinking\":true", ",\"chat_template_kwargs\":{\"enable_thinking\":true}"}) {
+    serve("qwen4", "The answer is 4.", [&](Running &r, RecEngine &rec) {
+      const Out o = ask(r, "{" + msgs + asks + ",\"max_tokens\":64}");
+      const std::string prompt = last_prompt(rec);
+      expect(!prompt.empty() && !ends_off(prompt) && !o.reasoning.empty(),
+             std::string("server: --default-thinking off still thinks when the request asks (") + asks + ", reasoning \"" + o.reasoning + "\")");
+    }, thinking_off);
+  }
+  // --default-thinking low: a request with no effort renders Qwen4's low effort line; its own effort wins, and off stays off
+  const auto effort_line = [](const std::string &p, const char *e) { return p.find(std::string("Reasoning effort is set to ") + e + ".") != std::string::npos; };
+  const auto thinking_low = [](xenithium::server::Config &c) { c.default_thinking = "low"; };
+  struct L { const char *body; const char *effort; bool off; };
+  for (const L &c : {L{"", "low", false}, L{",\"enable_thinking\":true", "low", false}, L{",\"reasoning_effort\":\"xhigh\"", "xhigh", false},
+                     L{",\"reasoning\":{\"effort\":\"high\"}", "high", false}, L{",\"reasoning_effort\":\"off\"", "off", true},
+                     L{",\"enable_thinking\":false", "off", true}}) {
+    serve("qwen4", "The answer is 4.", [&](Running &r, RecEngine &rec) {
+      const Out o = ask(r, "{" + msgs + c.body + ",\"max_tokens\":64}");
+      const std::string prompt = last_prompt(rec);
+      expect(effort_line(prompt, c.effort) && ends_off(prompt) == c.off && o.reasoning.empty() == c.off,
+             std::string("server: --default-thinking low renders effort ") + c.effort + " for {" + c.body + "} (reasoning \"" + o.reasoning + "\")");
+    }, thinking_low);
+  }
 }
 
 // Calls the qwen3_xml reference parser loses (a Hermes JSON body in <tool_call>, a call missing its `<function`

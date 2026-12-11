@@ -95,6 +95,7 @@ drafters and vision off, 16 slots on an explicit 1,048,576-token KV pool.
 | `XEN_QWEN38_MROPE` | on for Qwen4 | M-RoPE positions for image rows; 0 = off |
 | `XEN_MTP` / `XEN_DRAFTER_MODEL` | preset empty | drafters off by default |
 | `--effort-raise` / `XEN_EFFORT_RAISE` | 0 | `high` and an unset effort render as `xhigh` |
+| `--default-thinking` / `XEN_DEFAULT_THINKING` | on | `off`: a request with no `enable_thinking` and no effort answers without thinking; `low` / `high` / `xhigh`: a request with no effort thinks at that effort |
 | `xenithium-bake assemble --act-bits 16 --natives optional` | 8 / required | the RTN flow |
 
 ## Tests

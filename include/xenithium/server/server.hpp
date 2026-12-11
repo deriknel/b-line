@@ -111,6 +111,11 @@ struct Config {
   // Qwen4: "high" and an unset reasoning effort render as xhigh (text::ChatOptions::effort_raise).
   // --effort-raise 1 / XEN_EFFORT_RAISE=1.
   bool effort_raise = false;
+  // --default-thinking / XEN_DEFAULT_THINKING: what a chat request that does not ask gets. "" / on = the template's own
+  // default (Qwen4: thinking on, effort high); off = a request that sends neither enable_thinking nor a reasoning
+  // effort gets thinking off (as if it sent enable_thinking: false); low / high / xhigh = a request that sends no
+  // reasoning effort is rendered with that effort, and the thinking-budget table keys on it. A request's own field wins.
+  std::string default_thinking;
   // the default n-gram repetition stop of chat requests (off = none; a request's own repetition_detection wins; see
   // repetition.hpp). Production vLLM's B70_DEFAULT_REPETITION_DETECTION.
   RepetitionSpec repetition;
