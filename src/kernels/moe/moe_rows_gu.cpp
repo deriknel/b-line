@@ -347,6 +347,7 @@ sycl::event gate_up_blk_ti(sycl::queue &q, const MoeShape &s, int max_blks, cons
     case 10: return two ? gate_up_blk<10, BIAS, 2>(q, s, max_blks, x, w, sc) : gate_up_blk<10, BIAS, 1>(q, s, max_blks, x, w, sc);
     case 16: return two ? gate_up_blk<16, BIAS, 2>(q, s, max_blks, x, w, sc) : gate_up_blk<16, BIAS, 1>(q, s, max_blks, x, w, sc);
     case 20: return two ? gate_up_blk<20, BIAS, 2>(q, s, max_blks, x, w, sc) : gate_up_blk<20, BIAS, 1>(q, s, max_blks, x, w, sc);
+    case 32: return two ? gate_up_blk<32, BIAS, 2>(q, s, max_blks, x, w, sc) : gate_up_blk<32, BIAS, 1>(q, s, max_blks, x, w, sc);  // one card, 512 columns (Qwen4-35B-A3B)
     default: throw std::invalid_argument("moe_rows_gate_up_blk: tile pairs per card");
   }
 }
@@ -986,7 +987,7 @@ sycl::event moe_rows_down2(sycl::queue &q, const MoeShape &s, int max_segs, cons
 
 bool moe_rows_blk_shape(const MoeShape &s) {
   const int I = s.inter_local(), ti = I / kW, PK = moe_tp_piece(I);
-  return I % kW == 0 && (ti == 8 || ti == 10 || ti == 16 || ti == 20) && s.hidden % 32 == 0 && s.hidden % kGroup == 0 && I % PK == 0 && I / PK <= 10;
+  return I % kW == 0 && (ti == 8 || ti == 10 || ti == 16 || ti == 20 || ti == 32) && s.hidden % 32 == 0 && s.hidden % kGroup == 0 && I % PK == 0 && I / PK <= 10;
 }
 sycl::event moe_rows_gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc) {
   return s.w4_bias ? gate_up_blk_ti<true>(q, s, max_blks, x, w, sc) : gate_up_blk_ti<false>(q, s, max_blks, x, w, sc);

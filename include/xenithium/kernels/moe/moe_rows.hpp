@@ -161,7 +161,7 @@ sycl::event moe_rows_gate_up(sycl::queue &q, const MoeShape &s, int max_segs, co
 // The W4A16 down on two tiles per item (moe_rows_gu.cpp, 256 GRF); hidden % 32.
 sycl::event moe_rows_down2(sycl::queue &q, const MoeShape &s, int max_segs, const MoeWeights &w, const MoeRowsScratch &sc);
 // The work-group-per-block W4A16 gate_up and down over MoeRowsScratch:blk (moe_rows_gu.cpp, 256 GRF).
-// moe_rows_blk_shape: this card's columns and k take them (16-column tile pairs per card 8, 10, 16 or 20; hidden % 32;
+// moe_rows_blk_shape: this card's columns and k take them (16-column tile pairs per card 8, 10, 16, 20 or 32; hidden % 32;
 // down pieces of at most 10 per card).
 bool moe_rows_blk_shape(const MoeShape &s);
 sycl::event moe_rows_gate_up_blk(sycl::queue &q, const MoeShape &s, int max_blks, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc);
