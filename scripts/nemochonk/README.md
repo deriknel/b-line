@@ -287,6 +287,8 @@ export XEN_NEMO_BATCH=128 XEN_NEMO_CHUNK=1024
 
 For the server pass `--prefill-chunk 1024`. An explicit chunk takes precedence over the environment. Valid windows are 128 (default), 1,024 and 4,096. With the settings above, the first GPU can prepare the next of eight physical batches while the second finishes the current one. A copy-completion event protects each alternating device buffer. The driver selects the transfer path. A single wide batch can use one direct handoff. Serial mode and detailed event profiling retain host staging.
 
+The alternating device buffers need a card-to-card copy. On a board with no PCI peer-to-peer path between the two slots (the kernel logs `cannot be used for peer-to-peer DMA`) the wide windows stop with `UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY` at the first prompt. `XEN_NEMO_HOST_HANDOFF=1` keeps separate contexts there and moves each batch's residual rows through host memory on the producer thread, so the first GPU still prepares the next batch while the second finishes the current one. It has no effect with the TP2 switches, which need the shared context.
+
 For four physical batches per 4,096-token window try the following with a fresh process. Use `--prefill-chunk 4096` for the server. Include the same environment when checking `--plan`. Dense projections dispatch a grid of 64-row tiles for supported wide shapes. The sparse attention indexer handles at most 128 queries at a time to bound temporary storage. KV and GDP state span the full prompt.
 
 ```bash
