@@ -53,9 +53,11 @@ struct Attention {
   void finish(Layer &l, float *out, int rows);
   static bool reads_index(int pos, int rows);
 
-private:
+  // append() in two parts, as step() is: the key projections over all rows, then one sequence's rows of them.
   void project_keys(Layer &l, const float *x, int rows);
   void store(Layer &l, const Attention &work, int first, int rows, int pos);
+
+private:
   Layer *owner_;
   int next_ = 0;
   HalfKV half_;

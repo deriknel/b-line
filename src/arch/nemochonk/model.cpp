@@ -582,9 +582,10 @@ struct Block {
   }
   void feed(int rows, Phase *profile, std::optional<sycl::event> ready) {
     if (gpu_mtp) {
-      ensure(rows == 1, "MTP experts require one row");
+      // The native kernel takes one row. Rows of several sequences go through it one after the other.
       router(rows);
-      gpu_mtp->step(l.q, z, ids, weights, reduced, l.events);
+      for (int r = 0; r < rows; ++r)
+        gpu_mtp->step(l.q, z + r * latent, ids + r * routes, weights + r * routes, reduced + r * latent, l.events);
     } else if (experts) {
       router(rows);
       experts->step(z, ids, weights, reduced, rows, l.events, expert_peer_events);
@@ -639,6 +640,7 @@ struct Draft {
   const uint16_t *table;
   BF *emb;
   float *concat, *residual, *recursive, *history;
+  float *gathered;  // input rows of several sequences, side by side
   std::vector<uint16_t> staging;
   Draft(Layer &head, const std::string &dir, bool v4) : staging(kRows * dim) {
     const auto tensors = read_mtp_index(dir);
@@ -662,7 +664,8 @@ struct Draft {
     emb = l.alloc<BF>(kRows * dim);
     concat = l.alloc<float>(2 * kRows * dim);
     residual = l.alloc<float>(kRows * dim);
-    recursive = l.alloc<float>(dim);
+    recursive = l.alloc<float>(kRows * dim);
+    gathered = l.alloc<float>(kRows * dim);
     history = l.alloc<float>((kRows + 1) * dim);
   }
   void project(const float *h, const int32_t *tokens, int rows) {
@@ -700,20 +703,32 @@ struct Draft {
     b.l.q.memcpy(history, history + rows * dim, dim * sizeof(float));
   }
   void propose(const float *h, int32_t token, int pos, Phase *phase) {
-    project(h, &token, 1);
+    Attention *own = block->att.get();
+    propose(h, &token, &own, &pos, 1, phase);
+  }
+  // One proposal for each of `rows` sequences: row r continues the sequence whose draft cache is att[r], at pos[r].
+  // The results are the rows of `recursive`.
+  void propose(const float *h, const int32_t *tokens, Attention *const *att, const int *pos, int rows, Phase *phase) {
+    project(h, tokens, rows);
     auto &b = *block;
     auto &l = b.l;
     auto *r = residual, *y = b.y;
-    l.rms(r, l.param("ffn_pre_exp_norm.weight"), b.skip, dim, epsilon);
+    l.rms(r, l.param("ffn_pre_exp_norm.weight"), b.skip, dim, epsilon, rows);
     std::optional<sycl::event> ready;
     if (!b.gpu_mtp)
-      ready = b.readback(1);
-    b.att->step(l, b.x, y, pos);
-    l.q.parallel_for(sycl::range<1>(dim), [=](sycl::id<1> j) { r[j] += y[j]; });
-    l.rms(r, l.param("ffn_norm.weight"), b.x, dim, epsilon);
-    b.feed(1, phase, ready);
-    l.q.parallel_for(sycl::range<1>(dim), [=](sycl::id<1> j) { r[j] += y[j]; });
-    l.rms(r, l.param("nextn.shared_head_norm.weight"), recursive, dim, epsilon);
+      ready = b.readback(rows);
+    bool sparse = false;
+    for (int i = 0; i < rows; ++i)
+      sparse |= Attention::reads_index(pos[i], 1);
+    b.att->project(l, b.x, rows, sparse);
+    for (int i = 0; i < rows; ++i)
+      att[i]->advance(l, *b.att, i, 1, pos[i]);
+    b.att->finish(l, y, rows);
+    l.q.parallel_for(sycl::range<1>(rows * dim), [=](sycl::id<1> j) { r[j] += y[j]; });
+    l.rms(r, l.param("ffn_norm.weight"), b.x, dim, epsilon, rows);
+    b.feed(rows, phase, ready);
+    l.q.parallel_for(sycl::range<1>(rows * dim), [=](sycl::id<1> j) { r[j] += y[j]; });
+    l.rms(r, l.param("nextn.shared_head_norm.weight"), recursive, dim, epsilon, rows);
   }
 };
 } // namespace
@@ -804,6 +819,7 @@ struct Model::Impl {
   double draft_time = 0;
   const float min_margin = draft_margin();
   float margin = 0;
+  std::array<float, kRows> margins{};  // per row of the last pick with confidence
   std::array<int32_t, 4> inputs{}, picks{};
   ~Impl() {
     for (auto &q : queues)
@@ -860,8 +876,8 @@ struct Model::Impl {
       spec.bytes = gathered.size();
       spec.key = "draft_head.weight";
       load_tensor(*head, spec, gathered.data());
-      short_logits = head->alloc<float>(spec.n);
-      short_scratch = head->alloc<int>(spec.n / 256);
+      short_logits = head->alloc<float>(size_t(kRows) * spec.n);
+      short_scratch = head->alloc<int>(kRows * (spec.n / 256));
       std::fprintf(stderr, "NemoChonk draft shortlist %d of %d tokens, target unchanged\n", spec.n, vocab_size);
       return;
     }
@@ -1258,7 +1274,7 @@ struct Model::Impl {
       ensure(winner.id >= 0, "non-finite logit");
       best = winner.id;
       if (confidence)
-        margin = winner.score - winner.second;
+        margins[r] = margin = winner.score - winner.second;
       if (out)
         out[r] = best;
     }
@@ -1271,7 +1287,7 @@ struct Model::Impl {
       for (int r = 0; r < count; ++r) {
         best = winners[r].id;
         if (confidence)
-          margin = winners[r].score - winners[r].second;
+          margins[r] = margin = winners[r].score - winners[r].second;
         ensure(unsigned(best) < vocab_size, "non-finite logit");
         if (out)
           out[r] = best;
@@ -1388,6 +1404,114 @@ struct Model::Impl {
     best = -1;
     return result;
   }
+  // What accept() does after a shared pass, for all its sequences together: the draft cache takes each one's
+  // accepted pairs, then every proposal step runs once with a row per sequence still drafting. The values are
+  // those of prime() and propose() per sequence; only the calls are shared.
+  struct Accepted {
+    int slot, pos, n, depth;
+    int32_t next;
+    std::array<int32_t, 4> inputs;
+  };
+  std::vector<std::vector<int32_t>> draft_shared(const std::vector<Accepted> &list) {
+    const int count = static_cast<int>(list.size());
+    auto &b = *draft->block;
+    auto &q = b.l.q;
+    auto att = [&](int slot) { return slot == active ? b.att.get() : seqs[slot].att[40].get(); };
+    auto history = [&](int slot) { return slot == active ? draft->history : seqs[slot].history; };
+    const auto start = Phase::Clock::now();
+    if (detailed)
+      head->events = b.l.events = &draft_kernels;
+    // prime(): pair h[t] with token[t + 1] over each sequence's accepted rows.
+    std::vector<int32_t> tokens;
+    int rows = 0;
+    for (const auto &a : list) {
+      q.memcpy(draft->gathered + rows * dim, history(a.slot), a.n * dim * sizeof(float));
+      tokens.insert(tokens.end(), a.inputs.begin(), a.inputs.begin() + a.n);
+      rows += a.n;
+    }
+    draft->project(draft->gathered, tokens.data(), rows);
+    b.att->project_keys(b.l, b.x, rows);
+    for (int i = 0, first = 0; i < count; first += list[i++].n) {
+      const auto &a = list[i];
+      att(a.slot)->rewind(a.pos - 1);
+      att(a.slot)->store(b.l, *b.att, first, a.n, a.pos - 1);
+      q.memcpy(history(a.slot), history(a.slot) + a.n * dim, dim * sizeof(float));
+    }
+    // propose(): sequences leave as their depth, the context or a low margin ends their chain.
+    std::vector<std::vector<int32_t>> result(count);
+    std::vector<int> live;
+    std::vector<int32_t> token(count);
+    for (int i = 0; i < count; ++i) {
+      token[i] = list[i].next;
+      if (list[i].depth > 0)
+        live.push_back(i);
+    }
+    for (int step = 0; !live.empty(); ++step) {
+      std::vector<int> now, at;
+      std::vector<int32_t> in;
+      std::vector<Attention *> cache;
+      for (int i : live) {
+        const auto &a = list[i];
+        const int end = a.pos + a.n;  // the sequence's position after this accept
+        if (step >= a.depth || end + step + 1 >= ctx)
+          continue;
+        // The first step reads the last committed row, later ones the sequence's previous proposal.
+        const float *from = step ? draft->recursive + size_t(std::find(live.begin(), live.end(), i) - live.begin()) * dim
+                                 : history(a.slot);
+        q.memcpy(draft->gathered + now.size() * dim, from, dim * sizeof(float));
+        now.push_back(i);
+        at.push_back(end - 1 + step);
+        in.push_back(token[i]);
+        cache.push_back(att(a.slot));
+      }
+      if (now.empty())
+        break;
+      const int n = static_cast<int>(now.size());
+      draft->propose(draft->gathered, in.data(), cache.data(), at.data(), n, detailed ? &draft_phase : nullptr);
+      bool confidence = false;
+      for (int i : now)
+        confidence |= min_margin > 0 && step + 1 < list[i].depth;
+      std::vector<int32_t> picked(n);
+      if (shortlist.empty()) {
+        project_head(draft->recursive, n, picked.data(), confidence);
+      } else {
+        head->mv("draft_head.weight", draft->recursive, short_logits, n);
+        pick_rows(*head, short_logits, n, static_cast<int>(shortlist.size()), short_scratch, d_winners, confidence);
+        queues[1].memcpy(local_results.data(), d_winners, n * sizeof(Winner)).wait_and_throw();
+        for (int r = 0; r < n; ++r) {
+          const int id = local_results[r].id;
+          ensure(unsigned(id) < shortlist.size(), "non-finite draft logit");
+          picked[r] = shortlist[id];
+          margins[r] = local_results[r].score - local_results[r].second;
+        }
+      }
+      live.clear();
+      std::vector<int> keep;
+      for (int r = 0; r < n; ++r) {
+        const int i = now[r];
+        token[i] = picked[r];
+        result[i].push_back(picked[r]);
+        // This proposal is always verified. Skip only its descendants.
+        const bool last = min_margin > 0 && step + 1 < list[i].depth && margins[r] < min_margin;
+        if (!last)
+          keep.push_back(r);
+      }
+      // Rows that go on move to the front, in order, so `recursive` row k is live[k]'s proposal.
+      for (size_t k = 0; k < keep.size(); ++k) {
+        if (keep[k] != static_cast<int>(k))
+          q.memcpy(draft->recursive + k * dim, draft->recursive + size_t(keep[k]) * dim, dim * sizeof(float));
+        live.push_back(now[keep[k]]);
+      }
+    }
+    if (detailed) {
+      for (const auto &r : result)
+        draft_phase.rows += r.size();
+      head->events = b.l.events = &times[1][decoding];
+    }
+    draft_time += Phase::seconds(start);
+    best = -1;
+    return result;
+  }
   void resolve() {
     if (pending < 0)
       return;
@@ -1491,6 +1615,29 @@ std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &a
   m.step_logits.clear();
   m.shared_rows = 0;
   std::vector<std::vector<int32_t>> drafts;
+  if (order.size() > 1 && m.share) {
+    std::vector<Impl::Accepted> list;
+    for (size_t i = 0; i < order.size(); ++i) {
+      auto &a = accepted[i];
+      m.select(order[i]);
+      ensure(m.verifying && !a.path && a.next && a.n >= 1 && a.n <= m.verifying && a.depth >= 0 &&
+                 a.depth <= m.depth,
+             "invalid prefix");
+      ensure(std::equal(a.next, a.next + a.n - 1, m.inputs.begin() + 1), "non-prefix acceptance");
+      if (a.n < m.verifying) {
+        for (auto &b : m.blocks) {
+          if (b->gdp)
+            b->gdp->commit_prefix(a.n, m.pos + a.n);
+          else
+            b->att->rewind(m.pos + a.n);
+        }
+      }
+      list.push_back({order[i], m.pos, a.n, a.depth, a.next[a.n - 1], m.inputs});
+      m.pos += a.n;
+      m.verifying = 0;
+    }
+    return m.draft_shared(list);
+  }
   for (size_t i = 0; i < order.size(); ++i) {
     auto &a = accepted[i];
     m.select(order[i]);
