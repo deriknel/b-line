@@ -1173,7 +1173,14 @@ struct Model::Impl {
     const auto props = detailed ? sycl::property_list{sycl::property::queue::in_order{},
                                                        sycl::property::queue::enable_profiling{}}
                                 : sycl::property_list{sycl::property::queue::in_order{}};
-    if (tp || outer >= 1024) {
+    // XEN_NEMO_HOST_HANDOFF=1 keeps the wide window on separate contexts: the stages exchange residual rows
+    // through host memory, as the 128-token window does, for boards whose cards cannot copy to each other
+    // (no PCI peer-to-peer path between their slots). The first card still prepares the next batch while the
+    // second finishes the current one.
+    const bool host_handoff = !tp && enabled("XEN_NEMO_HOST_HANDOFF");
+    if (host_handoff)
+      std::fprintf(stderr, "NemoChonk prompt handoff through host memory\n");
+    if (tp || (outer >= 1024 && !host_handoff)) {
       if (detailed)
         std::fprintf(stderr, "NemoChonk TP2 kernel profiling uses synchronous host staging for peer transfers\n");
       // Only a shared context can submit cross-device USM copies with
@@ -1312,7 +1319,7 @@ struct Model::Impl {
       load_tensor(*head, s, base.data);
     }
     stream[0] = blocks[0]->l.alloc<float>(row_capacity * dim * 3);
-    if (outer >= 1024 && batch < outer && !serial && !detailed)
+    if (outer >= 1024 && batch < outer && !serial && !detailed && !host_handoff)
       alternate = blocks[0]->l.alloc<float>(row_capacity * dim * 3);
     stream[1] = head->alloc<float>(row_capacity * dim * 3);
     final_norm = head->alloc<float>(dim);
