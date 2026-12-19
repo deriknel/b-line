@@ -12,6 +12,7 @@
 #include "attention.hpp"
 #include "host.hpp"
 #include <openssl/evp.h>
+#include <atomic>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -962,10 +963,54 @@ struct Model::Impl {
         queues.emplace_back(d, props);
     }
     const auto hot = hot_map(idx);
+    // A block's load is host work (read, SHA-256, unpack) followed by its own uploads, and blocks share nothing
+    // but the read-only mapping, so several load at once: XEN_NEMO_LOAD_THREADS (default 12, 1 with TP2 weights,
+    // whose blocks use both cards' queues).
+    {
+      int workers = 12;
+      if (const char *v = std::getenv("XEN_NEMO_LOAD_THREADS")) {
+        char *end = nullptr;
+        const long n = std::strtol(v, &end, 10);
+        ensure(end != v && !*end && n >= 1 && n <= 40, "XEN_NEMO_LOAD_THREADS must be 1..40");
+        workers = static_cast<int>(n);
+      }
+      if (tp)
+        workers = 1;
+      std::atomic<int> next{0};
+      std::atomic<bool> failed{false};
+      auto load = [&] {
+        for (int i; !failed && (i = next++) < 40;) {
+          try {
+            blocks[i] = std::make_unique<Block>(queues[i / 20], i, ctx, dir, base.data, idx[i], false, v4, hot[i],
+                                                tp ? &queues[3 - i / 20] : nullptr);
+          } catch (...) {
+            failed = true;
+            throw;
+          }
+        }
+      };
+      std::vector<std::future<void>> loaders;
+      for (int w = 1; w < workers; ++w)
+        loaders.push_back(std::async(std::launch::async, load));
+      std::exception_ptr error;
+      try {
+        load();
+      } catch (...) {
+        error = std::current_exception();
+      }
+      for (auto &f : loaders) {
+        try {
+          f.get();
+        } catch (...) {
+          if (!error)
+            error = std::current_exception();
+        }
+      }
+      if (error)
+        std::rethrow_exception(error);
+    }
     for (int i = 0; i < 40; i++) {
       auto &b = blocks[i];
-      b = std::make_unique<Block>(queues[i / 20], i, ctx, dir, base.data, idx[i], false, v4, hot[i],
-                                  tp ? &queues[3 - i / 20] : nullptr);
       std::fprintf(stderr, "NemoChonk layer %02d card %d %s %s\n", i, i / 20, b->att ? "DSA" : "GDP",
                    b->experts ? "INT4"
                    : b->moe   ? "MXFP4-host"
