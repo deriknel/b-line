@@ -50,7 +50,8 @@ inline constexpr int64_t device_scratch(int card, int64_t context, int attention
   constexpr int64_t experts = rows * 10 * (4096 * 6 + 768 * 4) + (1 + rows * 10 * 4) * 4;
   constexpr int64_t moe = rows * (2 * 3072 + 2 * 768 + 4096 + 512 + 2 * 10) * 4;
   constexpr int64_t projection = rows * 12288 * 2;
-  constexpr int64_t head = 4 * 12288 * 2 + (3072 + 4 * 262144 + 1025) * 4;
+  // The output head takes a whole pass: the verify rows of every slot.
+  constexpr int64_t head = rows * 12288 * 2 + (3072 + rows * 3072 + rows * 262144 + 1025) * 4;
   return sequence_scratch(context, attention) + gpu_moe * experts +
          (host_moe + gpu_moe) * moe + dense_ff * rows * 12288 * 4 + 20 * (projection + rows * 2 * 3072 * 4) +
          rows * 3 * 3072 * 4 + (card == 0 ? rows * 3072 * 2 : head);

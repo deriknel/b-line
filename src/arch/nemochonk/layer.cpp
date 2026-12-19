@@ -5,7 +5,7 @@ namespace xenithium::nemochonk {
 using bf = sycl::ext::oneapi::bfloat16;
 bf *Layer::cast_input(const float *x, int rows, int k) {
   if (!converted)
-    converted = alloc<bf>((id == 40 ? 4 : kRows) * 12288);
+    converted = alloc<bf>(kRows * 12288);
   auto a = converted;
   record(q.parallel_for(sycl::range<1>(rows * k), [=](sycl::id<1> i) { a[i] = bf(x[i]); }), "cast");
   return a;

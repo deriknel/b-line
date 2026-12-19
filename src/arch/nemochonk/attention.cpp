@@ -267,37 +267,57 @@ void Attention::reset(Layer &l) {
   next_ = 0;
 }
 
-void Attention::append(Layer &l, const float *x, int pos, int rows) {
-  if (&l != owner_ || pos != next_ || rows < 1 || rows > kRows || pos > l.ctx - rows)
-    throw std::out_of_range("attention position");
+void Attention::project_keys(Layer &l, const float *x, int rows) {
+  if (&l != owner_ || rows < 1 || rows > kRows)
+    throw std::out_of_range("attention rows");
   l.mv("attn_k.weight", x, key_, rows);
   l.mv("attn_v.weight", x, value_, rows);
+  l.mv("indexer.attn_k.weight", x, index_key_, rows);
+}
+void Attention::store(Layer &l, const Attention &work, int first, int rows, int pos) {
+  if (&l != owner_ || work.owner_ != owner_ || pos != next_ || rows < 1 || first < 0 || first + rows > kRows ||
+      pos > l.ctx - rows)
+    throw std::out_of_range("attention position");
+  const auto *key = work.key_ + first * kDim;
+  const auto *value = work.value_ + first * kDim;
   if (packed_.keys) {
-    l.record(packed_.append(l.q, key_, value_, pos, rows), "kv_store");
+    l.record(packed_.append(l.q, key, value, pos, rows), "kv_store");
   } else {
     auto *keys = half_.keys + pos * kDim;
     auto *values = half_.values + pos * kDim;
-    const auto *key = key_;
-    const auto *value = value_;
     auto store = l.q.parallel_for(sycl::range<1>(rows * kDim), [=](sycl::id<1> i) {
       keys[i] = sycl::half(key[i]);
       values[i] = sycl::half(value[i]);
     });
     l.record(store, "kv_store");
   }
-  l.mv("indexer.attn_k.weight", x, index_key_, rows);
-  layer_norm<kIndexDim>(l.q, index_key_, l.param("indexer.k_norm.weight"), l.param("indexer.k_norm.bias"),
-                        index_keys_ + pos * kIndexDim, rows);
+  layer_norm<kIndexDim>(l.q, work.index_key_ + first * kIndexDim, l.param("indexer.k_norm.weight"),
+                        l.param("indexer.k_norm.bias"), index_keys_ + pos * kIndexDim, rows);
   next_ += rows;
 }
+void Attention::append(Layer &l, const float *x, int pos, int rows) {
+  project_keys(l, x, rows);
+  store(l, *this, 0, rows, pos);
+}
+bool Attention::reads_index(int pos, int rows) {
+  return pos + rows > kTop;
+}
 void Attention::step(Layer &l, const float *x, float *out, int pos, int rows) {
-  append(l, x, pos, rows);
+  project(l, x, rows, reads_index(pos, rows));
+  advance(l, *this, 0, rows, pos);
+  finish(l, out, rows);
+}
+void Attention::project(Layer &l, const float *x, int rows, bool sparse) {
+  project_keys(l, x, rows);
   l.mv("attn_q.weight", x, query_, rows);
-  if (pos + rows > kTop) {
+  if (sparse) {
     layer_norm<kChannels>(l.q, x, l.param("indexer.q_norm.weight"), l.param("indexer.q_norm.bias"), normal_, rows);
     l.mv("indexer.attn_q_b.weight", normal_, index_query_, rows);
     l.mv("indexer.proj.weight", x, head_weights_, rows);
   }
+}
+void Attention::advance(Layer &l, const Attention &work, int first, int rows, int pos) {
+  store(l, work, first, rows, pos);
   // Batch queries with the same number of causal reduction segments.
   // At most one boundary can fall within a 32-row batch. Rows beyond
   // kTop use a separate, chronological selection list for each query.
@@ -305,15 +325,16 @@ void Attention::step(Layer &l, const float *x, float *out, int pos, int rows) {
     const int start = pos + r;
     const bool sparse = start >= kTop;
     const int n = sparse ? rows - r : std::min(rows - r, kSegment - start % kSegment);
+    const int row = first + r;
     if (sparse) {
-      auto scores = index_scores(l.q, index_query_ + r * kIndexHeads * kIndexDim, index_keys_,
-                                 head_weights_ + r * kIndexHeads, ranks_, start, n, l.ctx);
+      auto scores = index_scores(l.q, work.index_query_ + row * kIndexHeads * kIndexDim, index_keys_,
+                                 work.head_weights_ + row * kIndexHeads, ranks_, start, n, l.ctx);
       l.record(scores, "index_scores");
       l.record(select_tokens(l.q, ranks_, selected_, start, n, l.ctx), "index_select");
     }
     auto run = [&](auto cache) {
-      attend(l.q, query_ + r * kHeads * kDim, cache, sparse ? selected_ : nullptr, start, n, partials_,
-             result_ + r * kHeads * kDim, l.events);
+      attend(l.q, work.query_ + row * kHeads * kDim, cache, sparse ? selected_ : nullptr, start, n, partials_,
+             work.result_ + row * kHeads * kDim, l.events);
     };
     if (packed_.keys)
       run(packed_);
@@ -321,6 +342,8 @@ void Attention::step(Layer &l, const float *x, float *out, int pos, int rows) {
       run(half_);
     r += n;
   }
+}
+void Attention::finish(Layer &l, float *out, int rows) {
   l.mv("attn_output.weight", result_, out, rows);
 }
 

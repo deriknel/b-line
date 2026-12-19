@@ -14,6 +14,12 @@ struct Gdp {
   void save(float *dst) const;
   void restore(const float *src, int pos);
   void step(Layer &l, const float *x, float *out, int pos, int rows = 1, bool verify = false);
+  // The step in three parts, so one pass can carry the rows of several sequences: project() and finish() are
+  // the matrix products over all `rows` (in this object's workspace), advance() moves one sequence's state
+  // over its rows [first, first + count) of `work`'s workspace. step() is project, advance(*this), finish.
+  void project(Layer &l, const float *x, int rows);
+  void advance(Layer &l, const Gdp &work, int first, int count, int total, int pos, bool verify);
+  void finish(Layer &l, float *out, int rows);
   void commit_prefix(int count, int end);
 
 private:

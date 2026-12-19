@@ -44,8 +44,18 @@ struct Attention {
   // Prime the draft cache from known target pairs without computing queries.
   void append(Layer &l, const float *x, int pos, int rows);
   void step(Layer &l, const float *x, float *out, int pos, int rows = 1);
+  // The step in three parts, so one pass can carry the rows of several sequences: project() and finish() are
+  // the matrix products over all `rows` (in this object's workspace; `sparse` when any of them reads past
+  // kTop), advance() stores and attends one sequence's rows [first, first + rows) of `work`'s workspace in
+  // its own cache. step() is project, advance(*this), finish.
+  void project(Layer &l, const float *x, int rows, bool sparse);
+  void advance(Layer &l, const Attention &work, int first, int rows, int pos);
+  void finish(Layer &l, float *out, int rows);
+  static bool reads_index(int pos, int rows);
 
 private:
+  void project_keys(Layer &l, const float *x, int rows);
+  void store(Layer &l, const Attention &work, int first, int rows, int pos);
   Layer *owner_;
   int next_ = 0;
   HalfKV half_;
