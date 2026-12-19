@@ -1213,7 +1213,7 @@ struct Model::Impl {
     }
     // A block's load is host work (read, SHA-256, unpack) followed by its own uploads, and blocks share nothing
     // but the read-only mapping, so several load at once: XEN_NEMO_LOAD_THREADS (default 12; 1 with TP2 weights,
-    // whose blocks use both cards' queues, and with shared stage workspaces).
+    // whose blocks use both cards' queues).
     {
       int threads = 12;
       if (const char *v = std::getenv("XEN_NEMO_LOAD_THREADS")) {
@@ -1222,8 +1222,7 @@ struct Model::Impl {
         ensure(end != v && !*end && n >= 1 && n <= 40, "XEN_NEMO_LOAD_THREADS must be 1..40");
         threads = static_cast<int>(n);
       }
-      // Shared stage workspaces are handed out on first use, so their layers are built in order.
-      if (tp || pools[0])
+      if (tp)
         threads = 1;
       std::atomic<int> next{0};
       std::atomic<bool> failed{false};
