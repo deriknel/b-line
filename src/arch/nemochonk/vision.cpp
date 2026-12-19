@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -58,6 +59,62 @@ sycl::event gate(sycl::queue &q, size_t count, bf16 *a, const bf16 *b) {
   });
 }
 
+// The encoder's shape, from the first line of vision.tsv.
+struct Shape {
+  int hidden = 0, heads = 0, layers = 0, inner = 0, patch = 0, merge = 0, max_side = 0;
+  int32_t image_id = -1, break_id = -1, end_id = -1;
+  float theta = 10000.f;
+  explicit Shape(const std::string &dir) {
+    std::ifstream index(dir + "/vision.tsv");
+    need(static_cast<bool>(index), "cannot open vision.tsv in " + dir + " (scripts/nemochonk/prepare_vision.py writes it)");
+    std::string line, field;
+    std::getline(index, line);
+    std::istringstream in(line);
+    in >> field;
+    need(field == "#", "vision.tsv has no header");
+    while (in >> field) {
+      const auto eq = field.find('=');
+      need(eq != std::string::npos, "bad vision.tsv header");
+      const std::string key = field.substr(0, eq);
+      const double value = std::stod(field.substr(eq + 1));
+      if (key == "hidden") hidden = int(value);
+      else if (key == "heads") heads = int(value);
+      else if (key == "layers") layers = int(value);
+      else if (key == "intermediate") inner = int(value);
+      else if (key == "patch") patch = int(value);
+      else if (key == "merge") merge = int(value);
+      else if (key == "max_image") max_side = int(value);
+      else if (key == "theta") theta = float(value);
+      else if (key == "image_token") image_id = int32_t(value);
+      else if (key == "break_token") break_id = int32_t(value);
+      else if (key == "end_token") end_id = int32_t(value);
+    }
+    const bool usable = hidden > 0 && heads > 0 && layers > 0 && inner > 0 && patch > 0 && merge == 2 && hidden % heads == 0 &&
+                        (hidden / heads) % 4 == 0 && max_side >= patch * merge && image_id >= 0 && break_id >= 0 && end_id >= 0;
+    need(usable, "vision.tsv has no usable header");
+  }
+  int64_t pixels(int64_t asked) const {
+    const int64_t unit = int64_t(patch) * merge;
+    return std::clamp<int64_t>(asked, unit * unit, int64_t(max_side) * max_side);
+  }
+  // Most patches of one image. A grid of merged tokens covers the image, so a side can round up by almost one token.
+  int capacity(int64_t asked) const {
+    const int64_t unit = int64_t(patch) * merge, cap = pixels(asked);
+    int most = 0;
+    for (int64_t gw = 1; gw * unit <= max_side; ++gw) {
+      const int64_t gh = std::min<int64_t>(cap / (gw * unit * unit) + 1, max_side / unit);
+      most = std::max<int>(most, int(gw * gh * merge * merge));
+    }
+    return most;
+  }
+  // Device bytes of the workspaces for n patches into a model `width` wide.
+  size_t workspace(size_t n, int width) const {
+    const size_t hd = hidden / heads;
+    return 2 * (n * 3 * patch * patch + 4 * n * hidden + n * 3 * hidden + 2 * n * inner + n / 4 * hidden + 2 * (n / 4) * width) +
+           4 * (n * hidden + 2 * n * (hd / 2) + 1);
+  }
+};
+
 uint64_t fingerprint(const util::Image &img) {
   uint64_t h = 1469598103934665603ull;
   auto mix = [&](const uint8_t *p, size_t n) {
@@ -88,9 +145,11 @@ struct Vision::Impl {
   std::unordered_map<std::string, Tensor> tensors;
   std::vector<void *> owned;
   size_t bytes = 0;
-  int hidden = 0, heads = 0, layers = 0, inner = 0, patch = 0, merge = 0, max_side = 0, width = 0;
-  int32_t image_id = -1, break_id = -1, end_id = -1;
-  float theta = 10000.f;
+  const Shape shape;
+  const int hidden, heads, layers, inner, patch, merge, max_side;
+  const int32_t image_id, break_id, end_id;
+  const float theta;
+  int width = 0;
   int64_t vocab = 0, pixels = 0;
   int capacity = 0;  // most patches of one image
   size_t keep = 16;
@@ -116,7 +175,9 @@ struct Vision::Impl {
   const float *g(const std::string &name) const { return static_cast<const float *>(tensors.at(name).data); }
 
   Impl(const std::string &dir, int card, int64_t vocab_size, int model_width, int64_t max_pixels, int images)
-      : width(model_width), vocab(vocab_size), keep(static_cast<size_t>(std::max(images, 1))), next_base(vocab_size) {
+      : shape(dir), hidden(shape.hidden), heads(shape.heads), layers(shape.layers), inner(shape.inner), patch(shape.patch),
+        merge(shape.merge), max_side(shape.max_side), image_id(shape.image_id), break_id(shape.break_id), end_id(shape.end_id),
+        theta(shape.theta), width(model_width), vocab(vocab_size), keep(static_cast<size_t>(std::max(images, 1))), next_base(vocab_size) {
     auto gpus = sycl::device::get_devices(sycl::info::device_type::gpu);
     need(card >= 0 && card < static_cast<int>(gpus.size()), "no such card");
     q = sycl::queue(gpus[card], sycl::property::queue::in_order{});
@@ -128,27 +189,8 @@ struct Vision::Impl {
     while (std::getline(index, line)) {
       std::istringstream in(line);
       std::string name, dtype;
-      if (line.rfind("#", 0) == 0) {
-        std::string field;
-        in >> field;
-        while (in >> field) {
-          const auto eq = field.find('=');
-          const std::string key = field.substr(0, eq);
-          const double value = std::stod(field.substr(eq + 1));
-          if (key == "hidden") hidden = int(value);
-          else if (key == "heads") heads = int(value);
-          else if (key == "layers") layers = int(value);
-          else if (key == "intermediate") inner = int(value);
-          else if (key == "patch") patch = int(value);
-          else if (key == "merge") merge = int(value);
-          else if (key == "max_image") max_side = int(value);
-          else if (key == "theta") theta = float(value);
-          else if (key == "image_token") image_id = int32_t(value);
-          else if (key == "break_token") break_id = int32_t(value);
-          else if (key == "end_token") end_id = int32_t(value);
-        }
+      if (line.rfind("#", 0) == 0)
         continue;
-      }
       long long rows = 0, cols = 0, offset = 0, size = 0;
       in >> name >> dtype >> rows >> cols >> offset >> size;
       need(!in.fail() && (dtype == "BF16" || dtype == "F32") && size == rows * cols * (dtype == "BF16" ? 2 : 4), "bad index line: " + line);
@@ -160,17 +202,10 @@ struct Vision::Impl {
       q.memcpy(dst, buffer.data(), size).wait();
       tensors[name] = {dst, int(rows), int(cols)};
     }
-    need(hidden > 0 && heads > 0 && layers > 0 && inner > 0 && patch > 0 && merge == 2 && hidden % heads == 0 && (hidden / heads) % 4 == 0 &&
-             image_id >= 0 && break_id >= 0 && end_id >= 0, "vision.tsv has no usable header");
     need(tensors.at("w_out").rows == width && tensors.at("patch").cols == 3 * patch * patch, "encoder does not match this model");
-    const int64_t unit = int64_t(patch) * merge;
-    pixels = std::clamp<int64_t>(max_pixels, unit * unit, int64_t(max_side) * max_side);
-    // A grid of merged tokens covers the image, so a side can round up by almost one token.
-    capacity = 0;
-    for (int64_t gw = 1; gw * unit <= max_side; ++gw) {
-      const int64_t gh = std::min<int64_t>(pixels / (gw * unit * unit) + 1, max_side / unit);
-      capacity = std::max<int>(capacity, int(gw * gh * merge * merge));
-    }
+    pixels = shape.pixels(max_pixels);
+    capacity = shape.capacity(max_pixels);
+    const size_t weights = bytes;
     const size_t n = capacity, hd = hidden / heads;
     pix = device<bf16>(n * 3 * patch * patch);
     x = device<float>(n * hidden), y = device<bf16>(n * hidden), normed = device<bf16>(n * hidden);
@@ -180,6 +215,7 @@ struct Vision::Impl {
     wide = device<bf16>(n / 4 * width), out = device<bf16>(n / 4 * width);
     cs = device<float>(n * hd / 2), sn = device<float>(n * hd / 2);
     scale = device<float>(1);
+    need(bytes - weights == shape.workspace(n, width), "workspace plan out of step with the load");
     const float s = 1.f / std::sqrt(float(hd));
     q.memcpy(scale, &s, sizeof s).wait();
   }
@@ -303,6 +339,15 @@ Vision::~Vision() = default;
 int32_t Vision::image_token() const { return impl->image_id; }
 int64_t Vision::max_pixels() const { return impl->pixels; }
 size_t Vision::device_bytes() const { return impl->bytes; }
+size_t Vision::plan_bytes(const std::string &dir, int64_t max_pixels) {
+  const Shape shape(dir);
+  std::error_code failed;
+  const auto weights = std::filesystem::file_size(dir + "/vision.bin", failed);
+  need(!failed, "cannot open vision.bin in " + dir);
+  const size_t n = shape.capacity(max_pixels);
+  // The attention kernel keeps FP32 scores of [heads][patches][patches] for the image in hand.
+  return weights + shape.workspace(n, 3072) + size_t(shape.heads) * n * n * sizeof(float);
+}
 
 bool Vision::add_image(const util::Image &img, Tokens &out, int &status, std::string &err, uint64_t) {
   auto &m = *impl;

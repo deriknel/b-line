@@ -33,6 +33,9 @@ public:
   const uint16_t *row(int32_t id, int32_t &token) const override;
 
   size_t device_bytes() const;  // weights and workspaces on the card
+  // What a load will hold on the card, for --plan: the weights file, the workspaces and the attention scores of
+  // the largest image. Throws when dir has no encoder.
+  static size_t plan_bytes(const std::string &dir, int64_t max_pixels);
 
 private:
   struct Impl;
