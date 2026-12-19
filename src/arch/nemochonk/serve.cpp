@@ -11,6 +11,8 @@
 #include <cstdio>
 #include "gdp.hpp"
 #include "mtp_experts.hpp"
+#include "vision.hpp"
+#include <cstdlib>
 namespace xenithium::arch::nemochonk {
 namespace {
 constexpr double snapshot_gib(bool mtp) {
@@ -35,20 +37,31 @@ void check(const serve::Options &o) {
     throw serve::OptionError("NemoChonk with several slots needs --graphs 0");
   if (!o.mtp.empty() && (o.mtp_depth < 1 || o.mtp_depth > 3 || o.graphs || o.lookup))
     throw serve::OptionError("NemoChonk MTP needs --mtp-depth 1..3 --graphs 0 --lookup 0");
-  if (o.drafter || o.vision || !o.drafter_model.empty() || !o.kv_spill_dir.empty() || o.prefill_graphs ||
+  if (o.drafter || !o.drafter_model.empty() || !o.kv_spill_dir.empty() || o.prefill_graphs ||
       (o.prefill_chunk && o.prefill_chunk != 128 && o.prefill_chunk != 1024 && o.prefill_chunk != 4096))
-    throw serve::OptionError("NemoChonk Preview is text only. Set --drafter 0 --prefill-chunk 128, 1024 or 4096. No external "
-                             "drafter, vision or KV spill.");
+    throw serve::OptionError("NemoChonk Preview: set --drafter 0 --prefill-chunk 128, 1024 or 4096. No external drafter or "
+                             "KV spill.");
   if (o.kv_pool_tokens > 0 && o.kv_pool_tokens != o.context * o.slots)
     throw serve::OptionError("NemoChonk has one fixed KV cache of --context per slot");
 }
 class Backend final : public serve::Backend {
   ::xenithium::nemochonk::Model model_;
+  std::unique_ptr<::xenithium::nemochonk::Vision> vision_;
 
 public:
   explicit Backend(const serve::Options &o)
       : model_(o.model_dir, int(o.context), snapshots(o), o.graphs, o.mtp, o.mtp.empty() ? 0 : o.mtp_depth,
-               o.kv == "int8-v4", o.prefill_chunk, int(o.slots)) {}
+               o.kv == "int8-v4", o.prefill_chunk, int(o.slots)) {
+    if (o.vision) {
+      // --vision 1: the encoder cut by scripts/nemochonk/prepare_vision.py, from XEN_NEMO_VISION or <model>/vision,
+      // on the card XEN_NEMO_VISION_CARD names (0: the first stage's card, which holds less than the second).
+      const char *dir = std::getenv("XEN_NEMO_VISION"), *card = std::getenv("XEN_NEMO_VISION_CARD");
+      vision_ = std::make_unique<::xenithium::nemochonk::Vision>(dir && *dir ? dir : o.model_dir + "/vision", card ? std::atoi(card) : 0,
+                                                                 model_.vocab(), 3072, o.vision_max_pixels, o.vision_images);
+      model_.set_images(vision_.get());
+    }
+  }
+  server::MediaHook *media() override { return vision_.get(); }
   core::StepModel &step_model() override { return model_; }
   int64_t vocab() const override { return model_.vocab(); }
   double prefill_part_ms() const override { return 0.; }
