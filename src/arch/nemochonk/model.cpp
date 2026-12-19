@@ -15,6 +15,7 @@
 #include "host_worker.hpp"
 #include "staging.hpp"
 #include <openssl/evp.h>
+#include <atomic>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -61,7 +62,7 @@ float draft_margin() {
 
 void pick_rows(Layer &l, const float *logits, int rows, int cols, int *scratch, Winner *winners,
                bool runner_up) {
-  ensure(cols > 0 && cols <= vocab_size && cols % 256 == 0 && rows >= 1 && rows <= 4, "invalid pick shape");
+  ensure(cols > 0 && cols <= vocab_size && cols % 256 == 0 && rows >= 1 && rows <= kRows, "invalid pick shape");
   const int groups = cols / 256;
   auto first = l.q.parallel_for(sycl::nd_range<1>(rows * cols, 256), [=](sycl::nd_item<1> it) {
     const int i = it.get_global_id(0);
@@ -619,7 +620,20 @@ struct Block {
       }));
     }
   }
+  // One sequence's part of a pass: its state for this block, and its rows' first position and count. The rows of
+  // the sequences follow each other in the stream buffers.
+  struct Rows {
+    Gdp *gdp;
+    Attention *att;
+    int pos, rows;
+  };
   void forward(float *streams, int pos, int rows, Phase *profile, bool verify = false) {
+    const Rows one{gdp.get(), att.get(), pos, rows};
+    forward(streams, &one, 1, rows, profile, verify);
+  }
+  // The matrix products run once over all `rows`; each sequence's recurrent state or cache then moves over its
+  // own rows. This block's own gdp / att (the active slot's) lends the workspace.
+  void forward(float *streams, const Rows *seq, int count, int rows, Phase *profile, bool verify) {
     // Start the host expert readback before scheduling attention.
     HostRequest request;
     std::optional<sycl::event> expert_done;
@@ -642,10 +656,20 @@ struct Block {
       }
     }
     read_streams(l, streams, "hc_attn_read.weight", "attn_norm.weight", x, rows);
-    if (gdp)
-      gdp->step(l, x, y, pos, rows, verify);
-    else
-      att->step(l, x, y, pos, rows);
+    if (gdp) {
+      gdp->project(l, x, rows);
+      for (int i = 0, first = 0; i < count; first += seq[i++].rows)
+        seq[i].gdp->advance(l, *gdp, first, seq[i].rows, rows, seq[i].pos, verify);
+      gdp->finish(l, y, rows);
+    } else {
+      bool sparse = false;
+      for (int i = 0; i < count; ++i)
+        sparse |= Attention::reads_index(seq[i].pos, seq[i].rows);
+      att->project(l, x, rows, sparse);
+      for (int i = 0, first = 0; i < count; first += seq[i++].rows)
+        seq[i].att->advance(l, *att, first, seq[i].rows, seq[i].pos);
+      att->finish(l, y, rows);
+    }
     if (ff && fuse_streams) {
       write_streams<true>(l, streams, "hc_attn_mix.weight", "hc_attn_write.weight", y, rows,
                           l.param("hc_ffn_read.weight"), x);
@@ -661,9 +685,10 @@ struct Block {
   }
   void feed(int rows, Phase *profile, HostRequest &request, const std::optional<sycl::event> &expert_done = {}) {
     if (gpu_mtp) {
-      ensure(rows == 1, "MTP experts require one row");
+      // The native kernel takes one row. Rows of several sequences go through it one after the other.
       router(rows);
-      gpu_mtp->step(l.q, z, ids, weights, reduced, l.events);
+      for (int r = 0; r < rows; ++r)
+        gpu_mtp->step(l.q, z + r * latent, ids + r * routes, weights + r * routes, reduced + r * latent, l.events);
     } else if (experts && !expert_done) {
       router(rows);
       experts->step(z, ids, weights, reduced, rows, l.events, expert_peer_events, l.prefill);
@@ -716,6 +741,7 @@ struct Draft {
   const uint16_t *table;
   BF *emb;
   float *concat, *residual, *recursive, *history;
+  float *gathered;  // input rows of several sequences, side by side
   std::vector<uint16_t> staging;
   Draft(Layer &head, const std::string &dir, bool v4) : staging(head.capacity * dim) {
     const auto tensors = read_mtp_index(dir);
@@ -740,7 +766,8 @@ struct Draft {
     emb = l.alloc<BF>(head.capacity * dim);
     concat = l.alloc<float>(2 * head.capacity * dim);
     residual = l.alloc<float>(head.capacity * dim);
-    recursive = l.alloc<float>(dim);
+    recursive = l.alloc<float>(kRows * dim);
+    gathered = l.alloc<float>(kRows * dim);
     history = l.alloc<float>((head.capacity + 1) * dim);
   }
   void project(const float *h, const int32_t *tokens, int rows) {
@@ -778,20 +805,32 @@ struct Draft {
     b.l.q.memcpy(history, history + rows * dim, dim * sizeof(float));
   }
   void propose(const float *h, int32_t token, int pos, Phase *phase) {
-    project(h, &token, 1);
+    Attention *own = block->att.get();
+    propose(h, &token, &own, &pos, 1, phase);
+  }
+  // One proposal for each of `rows` sequences: row r continues the sequence whose draft cache is att[r], at pos[r].
+  // The results are the rows of `recursive`.
+  void propose(const float *h, const int32_t *tokens, Attention *const *att, const int *pos, int rows, Phase *phase) {
+    project(h, tokens, rows);
     auto &b = *block;
     auto &l = b.l;
     auto *r = residual, *y = b.y;
-    l.rms(r, l.param("ffn_pre_exp_norm.weight"), b.skip, dim, epsilon);
+    l.rms(r, l.param("ffn_pre_exp_norm.weight"), b.skip, dim, epsilon, rows);
     HostRequest request;
     if (!b.gpu_mtp)
-      b.readback(request, 1, phase);
-    b.att->step(l, b.x, y, pos);
-    l.q.parallel_for(sycl::range<1>(dim), [=](sycl::id<1> j) { r[j] += y[j]; });
-    l.rms(r, l.param("ffn_norm.weight"), b.x, dim, epsilon);
-    b.feed(1, phase, request);
-    l.q.parallel_for(sycl::range<1>(dim), [=](sycl::id<1> j) { r[j] += y[j]; });
-    l.rms(r, l.param("nextn.shared_head_norm.weight"), recursive, dim, epsilon);
+      b.readback(request, rows, phase);
+    bool sparse = false;
+    for (int i = 0; i < rows; ++i)
+      sparse |= Attention::reads_index(pos[i], 1);
+    b.att->project(l, b.x, rows, sparse);
+    for (int i = 0; i < rows; ++i)
+      att[i]->advance(l, *b.att, i, 1, pos[i]);
+    b.att->finish(l, y, rows);
+    l.q.parallel_for(sycl::range<1>(rows * dim), [=](sycl::id<1> j) { r[j] += y[j]; });
+    l.rms(r, l.param("ffn_norm.weight"), b.x, dim, epsilon, rows);
+    b.feed(rows, phase, request);
+    l.q.parallel_for(sycl::range<1>(rows * dim), [=](sycl::id<1> j) { r[j] += y[j]; });
+    l.rms(r, l.param("nextn.shared_head_norm.weight"), recursive, dim, epsilon, rows);
   }
 };
 } // namespace
@@ -840,10 +879,43 @@ struct Model::Impl {
   // Both KV prefixes stay in place. The host stores GDP state and, for
   // MTP, the last committed target hidden row, never a draft prediction.
   struct Snapshot {
-    int pos = 0;
+    int pos = 0, slot = 0;
     std::vector<float> data;
   };
   std::vector<Snapshot> cache;
+  // One set of sequence state per slot: the recurrent state of the GDP layers, the caches of the attention layers
+  // and of the draft block, the draft's history rows and the counters. The weights are shared. The active slot's
+  // set sits in the blocks, the others wait here, and select() swaps pointers, so everything below still runs
+  // one sequence. A step of several sequences runs them one after the other.
+  struct Seq {
+    std::array<std::unique_ptr<Gdp>, 40> gdp;
+    std::array<std::unique_ptr<Attention>, 41> att;  // [40]: the draft block's
+    float *history = nullptr;
+    int pos = 0, verifying = 0, best = -1, pending = -1;
+    std::array<int32_t, 4> inputs{}, picks{};
+  };
+  std::vector<Seq> seqs = std::vector<Seq>(1);
+  int active = 0;
+  // The slots of the verify that awaits its accept, and the rows of the last step of several sequences (picks,
+  // and logits on the host since the device rows are overwritten by the next sequence).
+  std::vector<int> order;
+  std::vector<int32_t> step_picks;
+  std::vector<float> step_logits;
+  // A decode step of several sequences runs as one pass: their rows sit one after the other in the stream
+  // buffers, so every matrix product reads its weights once for all of them (XEN_NEMO_SHARED_PASS=0 runs the
+  // sequences one after the other instead). `parts` is set while such a pass runs, `shared_rows` while its
+  // logits are the current ones.
+  struct Part {
+    int slot, pos, rows;
+  };
+  std::vector<Part> parts;
+  bool shared_verify = false, shared_seen = false;
+  int shared_rows = 0;
+  float *shared_hidden = nullptr;
+  const bool share = [] {
+    const char *v = std::getenv("XEN_NEMO_SHARED_PASS");
+    return !(v && v[0] == '0');
+  }();
   const bool detailed = enabled("XEN_NEMO_EVENTS");
   const bool trace = enabled("XEN_NEMO_PREFILL_TRACE");
   const bool sync_copies = enabled("XEN_NEMO_SYNC_COPIES");
@@ -857,6 +929,7 @@ struct Model::Impl {
   double draft_time = 0;
   const float min_margin = draft_margin();
   float margin = 0;
+  std::array<float, kRows> margins{};  // per row of the last pick with confidence
   std::array<int32_t, 4> inputs{}, picks{};
   ~Impl() {
     for (auto &q : queues)
@@ -918,8 +991,8 @@ struct Model::Impl {
   float *peer_input = nullptr, *peer_logits = nullptr;
   int *peer_scratch = nullptr;
   Winner *peer_winners = nullptr;
-  std::array<float, 4 * dim> head_transfer;
-  std::array<Winner, 4> peer_results{}, local_results{};
+  std::array<float, kRows * dim> head_transfer;
+  std::array<Winner, kRows> peer_results{}, local_results{};
   std::unique_ptr<Draft> draft;
   std::vector<int> shortlist;
   void init_shortlist(const std::string &dir) {
@@ -943,8 +1016,8 @@ struct Model::Impl {
       spec.bytes = gathered.size();
       spec.key = "draft_head.weight";
       load_tensor(*head, spec, gathered.data());
-      short_logits = head->alloc<float>(spec.n);
-      short_scratch = head->alloc<int>(spec.n / 256);
+      short_logits = head->alloc<float>(size_t(kRows) * spec.n);
+      short_scratch = head->alloc<int>(kRows * (spec.n / 256));
       std::fprintf(stderr, "NemoChonk draft shortlist %d of %d tokens, target unchanged\n", spec.n, vocab_size);
       return;
     }
@@ -988,6 +1061,19 @@ struct Model::Impl {
       const auto &b = blocks[i];
       return b->gdp && (!b->moe || b->experts);
     };
+    if (!parts.empty()) {
+      std::vector<Block::Rows> seq(parts.size());
+      for (int i = card * 20; i < end; ++i) {
+        for (size_t p = 0; p < parts.size(); ++p) {
+          const auto &part = parts[p];
+          const bool live = part.slot == active;
+          seq[p] = {live ? blocks[i]->gdp.get() : seqs[part.slot].gdp[i].get(),
+                    live ? blocks[i]->att.get() : seqs[part.slot].att[i].get(), part.pos, part.rows};
+        }
+        blocks[i]->forward(x, seq.data(), static_cast<int>(seq.size()), rows, phase, shared_verify);
+      }
+      return;
+    }
     auto &q = queues[card];
     for (int i = card * 20; i < end;) {
       if (!use_graphs || !decoding || rows != 1 || !eligible(i)) {
@@ -1125,11 +1211,56 @@ struct Model::Impl {
       std::fprintf(stderr, "NemoChonk GPU prefill staging, 2 x 16 experts per stage, %zu scratch bytes each\n",
                    PrefillStage::scratch(row_capacity));
     }
+    // A block's load is host work (read, SHA-256, unpack) followed by its own uploads, and blocks share nothing
+    // but the read-only mapping, so several load at once: XEN_NEMO_LOAD_THREADS (default 12; 1 with TP2 weights,
+    // whose blocks use both cards' queues, and with shared stage workspaces).
+    {
+      int threads = 12;
+      if (const char *v = std::getenv("XEN_NEMO_LOAD_THREADS")) {
+        char *end = nullptr;
+        const long n = std::strtol(v, &end, 10);
+        ensure(end != v && !*end && n >= 1 && n <= 40, "XEN_NEMO_LOAD_THREADS must be 1..40");
+        threads = static_cast<int>(n);
+      }
+      // Shared stage workspaces are handed out on first use, so their layers are built in order.
+      if (tp || pools[0])
+        threads = 1;
+      std::atomic<int> next{0};
+      std::atomic<bool> failed{false};
+      auto load = [&] {
+        for (int i; !failed && (i = next++) < 40;) {
+          try {
+            blocks[i] = std::make_unique<Block>(queues[i / 20], i, ctx, dir, base.data, idx[i], false, v4, hot[i],
+                                                tp ? &queues[3 - i / 20] : nullptr, pools[i / 20].get(),
+                                                pools[3 - i / 20].get(), expert_stages[i / 20].get());
+          } catch (...) {
+            failed = true;
+            throw;
+          }
+        }
+      };
+      std::vector<std::future<void>> loaders;
+      for (int w = 1; w < threads; ++w)
+        loaders.push_back(std::async(std::launch::async, load));
+      std::exception_ptr error;
+      try {
+        load();
+      } catch (...) {
+        error = std::current_exception();
+      }
+      for (auto &f : loaders) {
+        try {
+          f.get();
+        } catch (...) {
+          if (!error)
+            error = std::current_exception();
+        }
+      }
+      if (error)
+        std::rethrow_exception(error);
+    }
     for (int i = 0; i < 40; i++) {
       auto &b = blocks[i];
-      b = std::make_unique<Block>(queues[i / 20], i, ctx, dir, base.data, idx[i], false, v4, hot[i],
-                                  tp ? &queues[3 - i / 20] : nullptr, pools[i / 20].get(), pools[3 - i / 20].get(),
-                                  expert_stages[i / 20].get());
       if (!b->h_in.empty() && !b->hot && enabled("XEN_NEMO_STAGE")) {
         auto &stage = staging[i / 20];
         if (!stage)
@@ -1168,10 +1299,10 @@ struct Model::Impl {
         ensure(device_pick, "TP head requires device picks");
         ensure(s.n == vocab_size && s.k == dim && s.type == "BF16", "unsupported output matrix");
         peer_head = std::make_unique<Layer>(queues[0], 40, ctx);
-        peer_input = peer_head->alloc<float>(4 * dim);
-        peer_logits = peer_head->alloc<float>(4 * half_vocab);
-        peer_scratch = peer_head->alloc<int>(4 * (half_vocab / 256));
-        peer_winners = peer_head->alloc<Winner>(4);
+        peer_input = peer_head->alloc<float>(kRows * dim);
+        peer_logits = peer_head->alloc<float>(kRows * half_vocab);
+        peer_scratch = peer_head->alloc<int>(kRows * (half_vocab / 256));
+        peer_winners = peer_head->alloc<Winner>(kRows);
         // Split original rows before VNNI packing and per-row quantization.
         s.n /= 2;
         s.bytes /= 2;
@@ -1186,13 +1317,72 @@ struct Model::Impl {
       alternate = blocks[0]->l.alloc<float>(row_capacity * dim * 3);
     stream[1] = head->alloc<float>(row_capacity * dim * 3);
     final_norm = head->alloc<float>(dim);
-    gpu_logits = head->alloc<float>(4 * (peer_head ? half_vocab : vocab_size));
+    gpu_logits = head->alloc<float>(kRows * (peer_head ? half_vocab : vocab_size));
+    shared_hidden = head->alloc<float>(kRows * dim);
     emb = blocks[0]->l.alloc<sycl::ext::oneapi::bfloat16>(row_capacity * dim);
-    d_pick = head->alloc<int>(4 * (vocab_size / 256));
-    d_winners = head->alloc<Winner>(4);
+    d_pick = head->alloc<int>(kRows * (vocab_size / 256));
+    d_winners = head->alloc<Winner>(kRows);
     std::fprintf(stderr, "NemoChonk rows=%d pick=%s\n", batch, device_pick ? "device" : "host");
     for (auto &q : queues)
       q.wait_and_throw();
+  }
+  void stash(Seq &s) {
+    for (int i = 0; i < 40; ++i) {
+      s.gdp[i] = std::move(blocks[i]->gdp);
+      s.att[i] = std::move(blocks[i]->att);
+    }
+    if (draft) {
+      s.att[40] = std::move(draft->block->att);
+      s.history = draft->history;
+    }
+    s.pos = pos, s.verifying = verifying, s.best = best, s.pending = pending;
+    s.inputs = inputs, s.picks = picks;
+  }
+  void load(Seq &s) {
+    for (int i = 0; i < 40; ++i) {
+      blocks[i]->gdp = std::move(s.gdp[i]);
+      blocks[i]->att = std::move(s.att[i]);
+    }
+    if (draft) {
+      draft->block->att = std::move(s.att[40]);
+      draft->history = s.history;
+    }
+    pos = s.pos, verifying = s.verifying, best = s.best, pending = s.pending;
+    inputs = s.inputs, picks = s.picks;
+  }
+  void select(int slot) {
+    ensure(slot >= 0 && slot < static_cast<int>(seqs.size()), "slot");
+    if (slot == active)
+      return;
+    // A pending prediction reads the shared stream: take it before another sequence writes there.
+    resolve();
+    stash(seqs[active]);
+    load(seqs[slot]);
+    active = slot;
+  }
+  int pos_of(int slot) const { return slot == active ? pos : seqs[slot].pos; }
+  int verifying_of(int slot) const { return slot == active ? verifying : seqs[slot].verifying; }
+  // After the draft block is loaded: the state sets of slots 1 .. n - 1 (slot 0's were made with the blocks).
+  void add_slots(int n, bool v4) {
+    ensure(n >= 1 && n <= 8 && seqs.size() == 1 && !pos, "1..8 slots, before the first prefill");
+    seqs.resize(n);
+    for (int s = 1; s < n; ++s) {
+      auto &q = seqs[s];
+      for (int i = 0; i < 40; ++i) {
+        if (blocks[i]->gdp)
+          q.gdp[i] = std::make_unique<Gdp>(blocks[i]->l);
+        else
+          q.att[i] = std::make_unique<Attention>(blocks[i]->l, v4);
+      }
+      if (draft) {
+        q.att[40] = std::make_unique<Attention>(draft->block->l, v4);
+        q.history = draft->block->l.alloc<float>((kRows + 1) * dim);
+      }
+    }
+    for (auto &q : queues)
+      q.wait_and_throw();
+    if (n > 1)
+      std::fprintf(stderr, "NemoChonk %d sequence slots, served in turns\n", n);
   }
   void reset() {
     verifying = 0;
@@ -1235,7 +1425,7 @@ struct Model::Impl {
     if (in)
       queues[1].memcpy(stream[1], in, rows * sizeof(Streams)).wait_and_throw();
     stage(1, position, rows, phase);
-    if (depth) {
+    if (depth && parts.empty()) {
       read_streams(*head, stream[1], "hc_head_read.weight", "output_norm.weight", draft->history + dim, rows);
       if (!verifying)
         draft->prime(position, tokens, rows);
@@ -1244,6 +1434,29 @@ struct Model::Impl {
     if (phase) {
       phase->rows += rows;
       phase->elapsed += Phase::seconds(before);
+    }
+  }
+  // The rows of `parts` through both cards and the head. Each sequence's output rows go to its draft history,
+  // as second_card leaves them for one sequence.
+  void shared_pass(const int32_t *tokens, int rows, bool verify, int32_t *picked) {
+    ensure(rows >= 1 && rows <= kRows && !parts.empty(), "shared pass rows");
+    shared_verify = verify;
+    first_card(tokens, 0, transfer.data(), rows);
+    second_card(transfer.data(), 0, rows, tokens);
+    read_streams(*head, stream[1], "hc_head_read.weight", "output_norm.weight", shared_hidden, rows);
+    if (depth) {
+      int first = 0;
+      for (const auto &part : parts) {
+        float *history = part.slot == active ? draft->history : seqs[part.slot].history;
+        queues[1].memcpy(history + dim, shared_hidden + first * dim, part.rows * dim * sizeof(float));
+        first += part.rows;
+      }
+    }
+    project_head(shared_hidden, rows, picked);
+    shared_rows = rows;
+    if (!shared_seen) {
+      shared_seen = true;
+      std::fprintf(stderr, "NemoChonk shared decode pass: %zu sequences, %d rows\n", parts.size(), rows);
     }
   }
   void predict(int last) {
@@ -1281,20 +1494,20 @@ struct Model::Impl {
       ensure(winner.id >= 0, "non-finite logit");
       best = winner.id;
       if (confidence)
-        margin = winner.score - winner.second;
+        margins[r] = margin = winner.score - winner.second;
       if (out)
         out[r] = best;
     }
   }
   void select(const float *logits, int count, int32_t *out, bool confidence) {
     if (device_pick) {
-      std::array<Winner, 4> winners;
+      std::array<Winner, kRows> winners;
       pick_rows(*head, logits, count, vocab_size, d_pick, d_winners, confidence);
       queues[1].memcpy(winners.data(), d_winners, count * sizeof(Winner)).wait_and_throw();
       for (int r = 0; r < count; ++r) {
         best = winners[r].id;
         if (confidence)
-          margin = winners[r].score - winners[r].second;
+          margins[r] = margin = winners[r].score - winners[r].second;
         ensure(unsigned(best) < vocab_size, "non-finite logit");
         if (out)
           out[r] = best;
@@ -1313,7 +1526,7 @@ struct Model::Impl {
         out[r] = best;
     }
   }
-  void copy_logits(std::vector<float> &out, int rows = 1) {
+  void copy_logits(std::vector<float> &out, int rows = 1, bool device = false) {
     if (peer_head) {
       out.resize(size_t(rows) * vocab_size);
       for (int i = 0; i < rows; ++i) {
@@ -1323,7 +1536,7 @@ struct Model::Impl {
       }
       return;
     }
-    if (!device_pick && !verifying) {
+    if (!device_pick && !verifying && !device) {
       out = row;
       return;
     }
@@ -1469,6 +1682,114 @@ struct Model::Impl {
     best = -1;
     return result;
   }
+  // What accept() does after a shared pass, for all its sequences together: the draft cache takes each one's
+  // accepted pairs, then every proposal step runs once with a row per sequence still drafting. The values are
+  // those of prime() and propose() per sequence; only the calls are shared.
+  struct Accepted {
+    int slot, pos, n, depth;
+    int32_t next;
+    std::array<int32_t, 4> inputs;
+  };
+  std::vector<std::vector<int32_t>> draft_shared(const std::vector<Accepted> &list) {
+    const int count = static_cast<int>(list.size());
+    auto &b = *draft->block;
+    auto &q = b.l.q;
+    auto att = [&](int slot) { return slot == active ? b.att.get() : seqs[slot].att[40].get(); };
+    auto history = [&](int slot) { return slot == active ? draft->history : seqs[slot].history; };
+    const auto start = Phase::Clock::now();
+    if (detailed)
+      head->events = b.l.events = &draft_kernels;
+    // prime(): pair h[t] with token[t + 1] over each sequence's accepted rows.
+    std::vector<int32_t> tokens;
+    int rows = 0;
+    for (const auto &a : list) {
+      q.memcpy(draft->gathered + rows * dim, history(a.slot), a.n * dim * sizeof(float));
+      tokens.insert(tokens.end(), a.inputs.begin(), a.inputs.begin() + a.n);
+      rows += a.n;
+    }
+    draft->project(draft->gathered, tokens.data(), rows);
+    b.att->project_keys(b.l, b.x, rows);
+    for (int i = 0, first = 0; i < count; first += list[i++].n) {
+      const auto &a = list[i];
+      att(a.slot)->rewind(a.pos - 1);
+      att(a.slot)->store(b.l, *b.att, first, a.n, a.pos - 1);
+      q.memcpy(history(a.slot), history(a.slot) + a.n * dim, dim * sizeof(float));
+    }
+    // propose(): sequences leave as their depth, the context or a low margin ends their chain.
+    std::vector<std::vector<int32_t>> result(count);
+    std::vector<int> live;
+    std::vector<int32_t> token(count);
+    for (int i = 0; i < count; ++i) {
+      token[i] = list[i].next;
+      if (list[i].depth > 0)
+        live.push_back(i);
+    }
+    for (int step = 0; !live.empty(); ++step) {
+      std::vector<int> now, at;
+      std::vector<int32_t> in;
+      std::vector<Attention *> cache;
+      for (int i : live) {
+        const auto &a = list[i];
+        const int end = a.pos + a.n;  // the sequence's position after this accept
+        if (step >= a.depth || end + step + 1 >= ctx)
+          continue;
+        // The first step reads the last committed row, later ones the sequence's previous proposal.
+        const float *from = step ? draft->recursive + size_t(std::find(live.begin(), live.end(), i) - live.begin()) * dim
+                                 : history(a.slot);
+        q.memcpy(draft->gathered + now.size() * dim, from, dim * sizeof(float));
+        now.push_back(i);
+        at.push_back(end - 1 + step);
+        in.push_back(token[i]);
+        cache.push_back(att(a.slot));
+      }
+      if (now.empty())
+        break;
+      const int n = static_cast<int>(now.size());
+      draft->propose(draft->gathered, in.data(), cache.data(), at.data(), n, detailed ? &draft_phase : nullptr);
+      bool confidence = false;
+      for (int i : now)
+        confidence |= min_margin > 0 && step + 1 < list[i].depth;
+      std::vector<int32_t> picked(n);
+      if (shortlist.empty()) {
+        project_head(draft->recursive, n, picked.data(), confidence);
+      } else {
+        head->mv("draft_head.weight", draft->recursive, short_logits, n);
+        pick_rows(*head, short_logits, n, static_cast<int>(shortlist.size()), short_scratch, d_winners, confidence);
+        queues[1].memcpy(local_results.data(), d_winners, n * sizeof(Winner)).wait_and_throw();
+        for (int r = 0; r < n; ++r) {
+          const int id = local_results[r].id;
+          ensure(unsigned(id) < shortlist.size(), "non-finite draft logit");
+          picked[r] = shortlist[id];
+          margins[r] = local_results[r].score - local_results[r].second;
+        }
+      }
+      live.clear();
+      std::vector<int> keep;
+      for (int r = 0; r < n; ++r) {
+        const int i = now[r];
+        token[i] = picked[r];
+        result[i].push_back(picked[r]);
+        // This proposal is always verified. Skip only its descendants.
+        const bool last = min_margin > 0 && step + 1 < list[i].depth && margins[r] < min_margin;
+        if (!last)
+          keep.push_back(r);
+      }
+      // Rows that go on move to the front, in order, so `recursive` row k is live[k]'s proposal.
+      for (size_t k = 0; k < keep.size(); ++k) {
+        if (keep[k] != static_cast<int>(k))
+          q.memcpy(draft->recursive + k * dim, draft->recursive + size_t(keep[k]) * dim, dim * sizeof(float));
+        live.push_back(now[keep[k]]);
+      }
+    }
+    if (detailed) {
+      for (const auto &r : result)
+        draft_phase.rows += r.size();
+      head->events = b.l.events = &times[1][decoding];
+    }
+    draft_time += Phase::seconds(start);
+    best = -1;
+    return result;
+  }
   void resolve() {
     if (pending < 0)
       return;
@@ -1477,8 +1798,9 @@ struct Model::Impl {
   }
 };
 Model::Model(const std::string &dir, int context, int snapshots, bool graphs, const std::string &mtp, int depth,
-             bool v4, int chunk)
+             bool v4, int chunk, int slots)
     : impl(std::make_unique<Impl>(dir, context, snapshots, graphs, v4, chunk)) {
+  ensure(slots == 1 || !graphs, "several slots require eager execution");
   if (!mtp.empty()) {
     ensure(!graphs, "MTP requires eager execution");
     impl->draft = std::make_unique<Draft>(*impl->head, mtp, v4);
@@ -1490,7 +1812,14 @@ Model::Model(const std::string &dir, int context, int snapshots, bool graphs, co
     }
     impl->init_shortlist(dir);
   }
+  impl->add_slots(slots, v4);
   set_depth(depth);
+}
+int Model::slots() const {
+  return static_cast<int>(impl->seqs.size());
+}
+int Model::seg_rows_max() const {
+  return impl->depth ? 4 : 1;
 }
 double Model::draft_seconds() const {
   return impl->draft_time;
@@ -1499,70 +1828,142 @@ int Model::prefill_chunk() const {
   return impl->outer;
 }
 int Model::max_rows() const {
-  return impl->depth ? 4 : 1;
+  return (impl->depth ? 4 : 1) * slots();
 }
 int Model::draft_depth(int sequences) const {
-  return sequences == 1 ? impl->depth : 0;
+  return sequences >= 1 && sequences <= slots() ? impl->depth : 0;
 }
 void Model::set_depth(int depth) {
   ensure(depth >= 0 && depth <= 3 && (!depth || impl->draft) && !impl->pos, "set depth after begin, before prefill");
   impl->depth = depth;
 }
 std::vector<int32_t> Model::first_drafts(int slot, int32_t first, int depth, int sequences) {
-  ensure(slot == 0 && sequences == 1, "single sequence required");
+  ensure(sequences >= 1 && sequences <= slots(), "sequence count");
+  impl->select(slot);
   impl->resolve();
   return impl->propose(first, depth);
 }
 void Model::verify(const std::vector<SpecSeg> &segments) {
   auto &m = *impl;
-  ensure(segments.size() == 1 && m.depth && m.pos > 0 && !m.verifying, "single MTP segment required");
-  auto &s = segments.front();
-  ensure(!s.slot && !s.parent && s.tokens && s.rows >= 1 && s.rows <= 4 && s.rows <= m.ctx - m.pos,
-         "invalid verify chain");
-  m.decoding = true;
+  ensure(!segments.empty() && segments.size() <= m.seqs.size() && m.depth && m.order.empty(), "MTP segments");
   m.place_experts(true);
-  m.verifying = s.rows;
-  std::copy_n(s.tokens, s.rows, m.inputs.begin());
-  if (m.device_verify) {
-    // As in prompt pipelining, the consumer queue waits for the producer.
-    // Verification always resolves all picks before the next embedding upload.
-    auto ready = m.first_card(s.tokens, m.pos, nullptr, s.rows);
-    m.queues[1].memcpy(m.stream[1], m.stream[0], s.rows * sizeof(Impl::Streams), ready);
-    m.second_card(nullptr, m.pos, s.rows, s.tokens);
-  } else {
-    m.first_card(s.tokens, m.pos, m.transfer.data(), s.rows);
-    m.second_card(m.transfer.data(), m.pos, s.rows, s.tokens);
+  m.step_picks.clear();
+  m.step_logits.clear();
+  m.shared_rows = 0;
+  if (segments.size() > 1 && m.share) {
+    std::vector<int32_t> tokens;
+    m.parts.clear();
+    for (auto &s : segments) {
+      ensure(std::find(m.order.begin(), m.order.end(), s.slot) == m.order.end(), "one segment per slot");
+      m.select(s.slot);
+      ensure(m.pos > 0 && !m.verifying && !s.parent && s.tokens && s.rows >= 1 && s.rows <= 4 &&
+                 s.rows <= m.ctx - m.pos,
+             "invalid verify chain");
+      m.decoding = true;
+      m.verifying = s.rows;
+      std::copy_n(s.tokens, s.rows, m.inputs.begin());
+      m.pending = m.best = -1;
+      m.parts.push_back({s.slot, m.pos, s.rows});
+      m.order.push_back(s.slot);
+      tokens.insert(tokens.end(), s.tokens, s.tokens + s.rows);
+    }
+    m.step_picks.resize(tokens.size());
+    m.shared_pass(tokens.data(), static_cast<int>(tokens.size()), true, m.step_picks.data());
+    m.parts.clear();
+    return;
   }
-  m.project_head(m.draft->history + dim, s.rows, m.picks.data());
-  m.pending = m.best = -1;
+  std::vector<float> rows;
+  for (auto &s : segments) {
+    ensure(std::find(m.order.begin(), m.order.end(), s.slot) == m.order.end(), "one segment per slot");
+    m.select(s.slot);
+    ensure(m.pos > 0 && !m.verifying && !s.parent && s.tokens && s.rows >= 1 && s.rows <= 4 &&
+               s.rows <= m.ctx - m.pos,
+           "invalid verify chain");
+    m.decoding = true;
+    m.verifying = s.rows;
+    std::copy_n(s.tokens, s.rows, m.inputs.begin());
+    if (m.device_verify) {
+      // As in prompt pipelining, the consumer queue waits for the producer.
+      // Verification always resolves all picks before the next embedding upload.
+      auto ready = m.first_card(s.tokens, m.pos, nullptr, s.rows);
+      m.queues[1].memcpy(m.stream[1], m.stream[0], s.rows * sizeof(Impl::Streams), ready);
+      m.second_card(nullptr, m.pos, s.rows, s.tokens);
+    } else {
+      m.first_card(s.tokens, m.pos, m.transfer.data(), s.rows);
+      m.second_card(m.transfer.data(), m.pos, s.rows, s.tokens);
+    }
+    m.project_head(m.draft->history + dim, s.rows, m.picks.data());
+    m.pending = m.best = -1;
+    m.order.push_back(s.slot);
+    m.step_picks.insert(m.step_picks.end(), m.picks.begin(), m.picks.begin() + s.rows);
+    if (segments.size() > 1) {
+      m.copy_logits(rows, s.rows);
+      m.step_logits.insert(m.step_logits.end(), rows.begin(), rows.end());
+    }
+  }
 }
 std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &accepted) {
   auto &m = *impl;
-  ensure(accepted.size() == 1 && m.verifying, "no verify pending");
-  auto &a = accepted.front();
-  ensure(!a.path && a.next && a.n >= 1 && a.n <= m.verifying && a.depth >= 0 && a.depth <= m.depth, "invalid prefix");
-  ensure(std::equal(a.next, a.next + a.n - 1, m.inputs.begin() + 1), "non-prefix acceptance");
-  if (a.n < m.verifying) {
-    for (auto &b : m.blocks) {
-      if (b->gdp)
-        b->gdp->commit_prefix(a.n, m.pos + a.n);
-      else
-        b->att->rewind(m.pos + a.n);
+  ensure(!m.order.empty() && accepted.size() == m.order.size(), "no verify pending");
+  const auto order = std::move(m.order);
+  m.order.clear();
+  m.step_picks.clear();
+  m.step_logits.clear();
+  m.shared_rows = 0;
+  std::vector<std::vector<int32_t>> drafts;
+  if (order.size() > 1 && m.share) {
+    std::vector<Impl::Accepted> list;
+    for (size_t i = 0; i < order.size(); ++i) {
+      auto &a = accepted[i];
+      m.select(order[i]);
+      ensure(m.verifying && !a.path && a.next && a.n >= 1 && a.n <= m.verifying && a.depth >= 0 &&
+                 a.depth <= m.depth,
+             "invalid prefix");
+      ensure(std::equal(a.next, a.next + a.n - 1, m.inputs.begin() + 1), "non-prefix acceptance");
+      if (a.n < m.verifying) {
+        for (auto &b : m.blocks) {
+          if (b->gdp)
+            b->gdp->commit_prefix(a.n, m.pos + a.n);
+          else
+            b->att->rewind(m.pos + a.n);
+        }
+      }
+      list.push_back({order[i], m.pos, a.n, a.depth, a.next[a.n - 1], m.inputs});
+      m.pos += a.n;
+      m.verifying = 0;
     }
+    return m.draft_shared(list);
   }
-  m.draft->prime(m.pos, m.inputs.data(), a.n);
-  m.pos += a.n;
-  m.verifying = 0;
-  return {m.propose(a.next[a.n - 1], a.depth)};
+  for (size_t i = 0; i < order.size(); ++i) {
+    auto &a = accepted[i];
+    m.select(order[i]);
+    ensure(m.verifying && !a.path && a.next && a.n >= 1 && a.n <= m.verifying && a.depth >= 0 && a.depth <= m.depth,
+           "invalid prefix");
+    ensure(std::equal(a.next, a.next + a.n - 1, m.inputs.begin() + 1), "non-prefix acceptance");
+    if (a.n < m.verifying) {
+      for (auto &b : m.blocks) {
+        if (b->gdp)
+          b->gdp->commit_prefix(a.n, m.pos + a.n);
+        else
+          b->att->rewind(m.pos + a.n);
+      }
+    }
+    m.draft->prime(m.pos, m.inputs.data(), a.n);
+    m.pos += a.n;
+    m.verifying = 0;
+    drafts.push_back(m.propose(a.next[a.n - 1], a.depth));
+  }
+  return drafts;
 }
 int Model::snap_capacity() const {
   return static_cast<int>(impl->cache.size());
 }
 bool Model::snap_live(int slot) const {
-  return slot == 0 && snap_capacity() > 0 && impl->pos > 0 && !impl->verifying;
+  return slot >= 0 && slot < slots() && snap_capacity() > 0 && impl->pos_of(slot) > 0 && !impl->verifying_of(slot);
 }
 void Model::resume(int slot) {
   ensure(snap_live(slot), "no live prefix");
+  impl->select(slot);
   // Proposals may have appended speculative rows even if none were
   // committed. The first new token must pair with history[0] again.
   if (impl->depth)
@@ -1571,7 +1972,8 @@ void Model::resume(int slot) {
   impl->best = impl->pending = -1;
 }
 int Model::snap_save(int slot) {
-  ensure(slot == 0 && impl->pos > 0 && !impl->verifying, "invalid snapshot position");
+  impl->select(slot);
+  ensure(impl->pos > 0 && !impl->verifying, "invalid snapshot position");
   for (int id = 0; id < snap_capacity(); ++id) {
     auto &snap = impl->cache[id];
     if (snap.pos)
@@ -1588,14 +1990,16 @@ int Model::snap_save(int slot) {
     for (auto &q : impl->queues)
       q.wait_and_throw();
     snap.pos = impl->pos;
+    snap.slot = slot;
     return id;
   }
   return -1;
 }
 void Model::snap_restore(int slot, int id) {
-  ensure(slot == 0 && id >= 0 && id < snap_capacity(), "invalid snapshot id");
+  ensure(id >= 0 && id < snap_capacity(), "invalid snapshot id");
   const auto &snap = impl->cache[id];
-  ensure(snap.pos > 0 && snap.pos <= impl->pos, "snapshot past live prefix");
+  impl->select(slot);
+  ensure(snap.slot == slot && snap.pos > 0 && snap.pos <= impl->pos, "snapshot past live prefix");
   ensure(snap.data.size() == snapshot_floats(impl->depth > 0), "snapshot draft mode mismatch");
   const float *src = snap.data.data();
   for (const auto &block : impl->blocks) {
@@ -1613,6 +2017,35 @@ void Model::snap_restore(int slot, int id) {
   impl->verifying = 0;
   resume(slot);
 }
+// The snapshot's prefix onto another slot: the source's committed cache rows are copied (it may be running), the
+// recurrent state and the draft row come from the snapshot.
+void Model::snap_fork(int dst, int src, int id) {
+  ensure(id >= 0 && id < snap_capacity() && dst != src && src >= 0 && src < slots(), "invalid snapshot fork");
+  const auto &snap = impl->cache[id];
+  ensure(snap.slot == src && snap.pos > 0 && snap.pos <= impl->pos_of(src), "snapshot past the source's prefix");
+  ensure(snap.data.size() == snapshot_floats(impl->depth > 0), "snapshot draft mode mismatch");
+  impl->select(dst);
+  ensure(!impl->verifying, "fork onto a verifying slot");
+  const auto &from = impl->seqs[src];
+  const float *data = snap.data.data();
+  for (int i = 0; i < 40; ++i) {
+    auto &block = *impl->blocks[i];
+    if (block.gdp) {
+      block.gdp->restore(data, snap.pos);
+      data += Gdp::snapshot_floats;
+    } else
+      block.att->copy_prefix(*from.att[i], snap.pos);
+  }
+  if (impl->depth) {
+    impl->draft->block->att->copy_prefix(*from.att[40], snap.pos - 1);
+    impl->queues[1].memcpy(impl->draft->history, data, dim * sizeof(float));
+  }
+  for (auto &q : impl->queues)
+    q.wait_and_throw();
+  impl->pos = snap.pos;
+  impl->draft_time = 0;
+  impl->best = impl->pending = -1;
+}
 void Model::snap_free(int id) {
   ensure(id >= 0 && id < snap_capacity(), "invalid snapshot id");
   impl->cache[id].pos = 0;
@@ -1622,11 +2055,15 @@ int64_t Model::capacity() const {
   return impl->ctx;
 }
 void Model::begin(int slot) {
-  ensure(slot == 0, "slot");
+  impl->select(slot);
   impl->reset();
 }
 void Model::prefill(int slot, const int32_t *tokens, int n, int32_t) {
-  ensure(slot == 0 && n > 0 && n <= prefill_chunk() && n <= capacity() - impl->pos, "prefill limits");
+  impl->select(slot);
+  ensure(n > 0 && n <= prefill_chunk() && n <= capacity() - impl->pos, "prefill limits");
+  impl->step_picks.clear();
+  impl->step_logits.clear();
+  impl->shared_rows = 0;
   impl->decoding = false;
   impl->forward(tokens, n);
 }
@@ -1640,20 +2077,68 @@ void Model::prefill_logits(std::vector<float> &row) {
   impl->copy_logits(row);
 }
 void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
-  ensure(slots.size() == 1 && slots[0] == 0, "single sequence required");
-  impl->decoding = true;
-  impl->forward(tokens, 1);
+  auto &m = *impl;
+  ensure(!slots.empty() && slots.size() <= m.seqs.size() && m.order.empty(), "sequence count");
+  m.step_picks.clear();
+  m.step_logits.clear();
+  m.shared_rows = 0;
+  if (slots.size() > 1 && m.share) {
+    const int n = static_cast<int>(slots.size());
+    m.parts.clear();
+    for (int i = 0; i < n; ++i) {
+      for (const auto &part : m.parts)
+        ensure(part.slot != slots[i], "one row per slot");
+      m.select(slots[i]);
+      ensure(!m.verifying && m.pos < m.ctx, "context exhausted");
+      m.decoding = true;
+      m.parts.push_back({slots[i], m.pos, 1});
+    }
+    m.step_picks.resize(n);
+    m.shared_pass(tokens, n, false, m.step_picks.data());
+    const auto parts = std::move(m.parts);
+    m.parts.clear();
+    for (int i = 0; i < n; ++i) {
+      m.select(parts[i].slot);
+      if (m.depth)
+        m.draft->prime(m.pos, tokens + i, 1);
+      ++m.pos;
+      m.best = m.pending = -1;
+    }
+    return;
+  }
+  std::vector<float> row;
+  for (size_t i = 0; i < slots.size(); ++i) {
+    m.select(slots[i]);
+    m.decoding = true;
+    m.forward(tokens + i, 1);
+    if (slots.size() == 1)
+      break;  // picks and logits read this sequence's device row
+    ensure(m.best >= 0, "no prediction");
+    m.step_picks.push_back(m.best);
+    m.copy_logits(row);
+    m.step_logits.insert(m.step_logits.end(), row.begin(), row.end());
+  }
 }
 void Model::picks(int n, int32_t *out) {
-  if (impl->verifying) {
-    ensure(n == impl->verifying, "verify pick rows");
-    std::copy_n(impl->picks.data(), n, out);
+  if (!impl->step_picks.empty()) {
+    ensure(n == static_cast<int>(impl->step_picks.size()), "step pick rows");
+    std::copy_n(impl->step_picks.data(), n, out);
     return;
   }
   ensure(n == 1, "pick rows");
   *out = prefill_pick();
 }
 void Model::logits(int n, std::vector<float> &out) {
+  if (impl->shared_rows) {
+    ensure(n == impl->shared_rows, "shared pass logit rows");
+    impl->copy_logits(out, n, true);
+    return;
+  }
+  if (!impl->step_logits.empty()) {
+    ensure(size_t(n) * vocab_size == impl->step_logits.size(), "step logit rows");
+    out = impl->step_logits;
+    return;
+  }
   if (impl->verifying) {
     ensure(n == impl->verifying, "verify logit rows");
     impl->copy_logits(out, n);

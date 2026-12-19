@@ -10,18 +10,20 @@ class Model final : public core::StepModel {
 
 public:
   Model(const std::string &dir, int context, int snapshots = 0, bool graphs = false, const std::string &mtp = {},
-        int depth = 0, bool v4 = false, int chunk = 0);
+        int depth = 0, bool v4 = false, int chunk = 0, int slots = 1);
   // Draft::prime consumes only committed pairs. The next token can differ
   // immediately after a cached prefix, even with MTP enabled.
   bool prefix_strict() const override { return false; }
   int snap_capacity() const override;
   int snap_save(int slot) override;
   void snap_restore(int slot, int id) override;
+  void snap_fork(int dst, int src, int id) override;
   void snap_free(int id) override;
   bool snap_live(int slot) const override;
   void resume(int slot) override;
   ~Model() override;
-  int slots() const override { return 1; }
+  int slots() const override;
+  int seg_rows_max() const override;
   int64_t capacity() const override;
   int64_t vocab() const override { return 262144; }
   int max_rows() const override;
