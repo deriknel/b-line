@@ -17,6 +17,7 @@ mkdir -p "$(dirname "$out")"
 "$cxx" -O3 -march=native -std=c++20 -I "$here/include" \
   "$here/src/arch/muse/config.cpp" "$here/src/arch/muse/weights.cpp" "$here/src/arch/muse/model.cpp" \
   "$here/src/model/checkpoint.cpp" "$here/src/model/config.cpp" "$here/src/util/json.cpp" \
+  "$here/src/util/image.cpp" "$here/src/util/image_jpeg.cpp" "$here/src/util/image_png.cpp" \
   "$here/src/text/tokenizer.cpp" "$here/src/text/unicode.cpp" "$here/src/text/jinja.cpp" \
   "$here/tools/muse-forward/main.cpp" -o "$out" -pthread
 echo "built $out"
