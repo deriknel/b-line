@@ -239,6 +239,26 @@ Attention::Attention(Layer &l, bool v4) : owner_(&l) {
   selected_ = l.alloc<int32_t>(kRows * (kTop + 1));
 }
 
+void Attention::copy_prefix(const Attention &src, int pos) {
+  if (src.owner_ != owner_ || &src == this || pos < 0 || pos > src.next_ || !packed_.keys != !src.packed_.keys)
+    throw std::logic_error("attention prefix copy outside the source's live prefix");
+  auto &q = owner_->q;
+  const size_t n = static_cast<size_t>(pos);
+  if (n) {
+    if (packed_.keys) {
+      q.memcpy(packed_.keys, src.packed_.keys, n * kDim);
+      q.memcpy(packed_.values, src.packed_.values, n * kDim / 2);
+      q.memcpy(packed_.ks, src.packed_.ks, n * sizeof(float));
+      q.memcpy(packed_.vs, src.packed_.vs, n * (kDim / 32) * sizeof(PackedKV::bf16));
+    } else {
+      q.memcpy(half_.keys, src.half_.keys, n * kDim * sizeof(sycl::half));
+      q.memcpy(half_.values, src.half_.values, n * kDim * sizeof(sycl::half));
+    }
+    q.memcpy(index_keys_, src.index_keys_, n * kIndexDim * sizeof(sycl::half));
+  }
+  next_ = pos;
+}
+
 void Attention::reset(Layer &l) {
   if (&l != owner_)
     throw std::invalid_argument("attention layer mismatch");

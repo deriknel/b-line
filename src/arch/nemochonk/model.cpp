@@ -732,10 +732,28 @@ struct Model::Impl {
   // Both KV prefixes stay in place. The host stores GDP state and, for
   // MTP, the last committed target hidden row, never a draft prediction.
   struct Snapshot {
-    int pos = 0;
+    int pos = 0, slot = 0;
     std::vector<float> data;
   };
   std::vector<Snapshot> cache;
+  // One set of sequence state per slot: the recurrent state of the GDP layers, the caches of the attention layers
+  // and of the draft block, the draft's history rows and the counters. The weights are shared. The active slot's
+  // set sits in the blocks, the others wait here, and select() swaps pointers, so everything below still runs
+  // one sequence. A step of several sequences runs them one after the other.
+  struct Seq {
+    std::array<std::unique_ptr<Gdp>, 40> gdp;
+    std::array<std::unique_ptr<Attention>, 41> att;  // [40]: the draft block's
+    float *history = nullptr;
+    int pos = 0, verifying = 0, best = -1, pending = -1;
+    std::array<int32_t, 4> inputs{}, picks{};
+  };
+  std::vector<Seq> seqs = std::vector<Seq>(1);
+  int active = 0;
+  // The slots of the verify that awaits its accept, and the rows of the last step of several sequences (picks,
+  // and logits on the host since the device rows are overwritten by the next sequence).
+  std::vector<int> order;
+  std::vector<int32_t> step_picks;
+  std::vector<float> step_logits;
   const bool detailed = enabled("XEN_NEMO_EVENTS");
   const bool profile = detailed || enabled("XEN_NEMO_PROFILE");
   KernelTimes times[2][2], draft_kernels;
@@ -984,6 +1002,64 @@ struct Model::Impl {
     for (auto &q : queues)
       q.wait_and_throw();
   }
+  void stash(Seq &s) {
+    for (int i = 0; i < 40; ++i) {
+      s.gdp[i] = std::move(blocks[i]->gdp);
+      s.att[i] = std::move(blocks[i]->att);
+    }
+    if (draft) {
+      s.att[40] = std::move(draft->block->att);
+      s.history = draft->history;
+    }
+    s.pos = pos, s.verifying = verifying, s.best = best, s.pending = pending;
+    s.inputs = inputs, s.picks = picks;
+  }
+  void load(Seq &s) {
+    for (int i = 0; i < 40; ++i) {
+      blocks[i]->gdp = std::move(s.gdp[i]);
+      blocks[i]->att = std::move(s.att[i]);
+    }
+    if (draft) {
+      draft->block->att = std::move(s.att[40]);
+      draft->history = s.history;
+    }
+    pos = s.pos, verifying = s.verifying, best = s.best, pending = s.pending;
+    inputs = s.inputs, picks = s.picks;
+  }
+  void select(int slot) {
+    ensure(slot >= 0 && slot < static_cast<int>(seqs.size()), "slot");
+    if (slot == active)
+      return;
+    // A pending prediction reads the shared stream: take it before another sequence writes there.
+    resolve();
+    stash(seqs[active]);
+    load(seqs[slot]);
+    active = slot;
+  }
+  int pos_of(int slot) const { return slot == active ? pos : seqs[slot].pos; }
+  int verifying_of(int slot) const { return slot == active ? verifying : seqs[slot].verifying; }
+  // After the draft block is loaded: the state sets of slots 1 .. n - 1 (slot 0's were made with the blocks).
+  void add_slots(int n, bool v4) {
+    ensure(n >= 1 && n <= 8 && seqs.size() == 1 && !pos, "1..8 slots, before the first prefill");
+    seqs.resize(n);
+    for (int s = 1; s < n; ++s) {
+      auto &q = seqs[s];
+      for (int i = 0; i < 40; ++i) {
+        if (blocks[i]->gdp)
+          q.gdp[i] = std::make_unique<Gdp>(blocks[i]->l);
+        else
+          q.att[i] = std::make_unique<Attention>(blocks[i]->l, v4);
+      }
+      if (draft) {
+        q.att[40] = std::make_unique<Attention>(draft->block->l, v4);
+        q.history = draft->block->l.alloc<float>((kRows + 1) * dim);
+      }
+    }
+    for (auto &q : queues)
+      q.wait_and_throw();
+    if (n > 1)
+      std::fprintf(stderr, "NemoChonk %d sequence slots, served in turns\n", n);
+  }
   void reset() {
     verifying = 0;
     draft_time = 0;
@@ -1200,74 +1276,107 @@ struct Model::Impl {
   }
 };
 Model::Model(const std::string &dir, int context, int snapshots, bool graphs, const std::string &mtp, int depth,
-             bool v4)
+             bool v4, int slots)
     : impl(std::make_unique<Impl>(dir, context, snapshots, graphs, v4)) {
+  ensure(slots == 1 || !graphs, "several slots require eager execution");
   if (!mtp.empty()) {
     ensure(!graphs, "MTP requires eager execution");
     impl->draft = std::make_unique<Draft>(*impl->head, mtp, v4);
     impl->init_shortlist(dir);
   }
+  impl->add_slots(slots, v4);
   set_depth(depth);
+}
+int Model::slots() const {
+  return static_cast<int>(impl->seqs.size());
+}
+int Model::seg_rows_max() const {
+  return impl->depth ? 4 : 1;
 }
 double Model::draft_seconds() const {
   return impl->draft_time;
 }
 int Model::max_rows() const {
-  return impl->depth ? 4 : 1;
+  return (impl->depth ? 4 : 1) * slots();
 }
 int Model::draft_depth(int sequences) const {
-  return sequences == 1 ? impl->depth : 0;
+  return sequences >= 1 && sequences <= slots() ? impl->depth : 0;
 }
 void Model::set_depth(int depth) {
   ensure(depth >= 0 && depth <= 3 && (!depth || impl->draft) && !impl->pos, "set depth after begin, before prefill");
   impl->depth = depth;
 }
 std::vector<int32_t> Model::first_drafts(int slot, int32_t first, int depth, int sequences) {
-  ensure(slot == 0 && sequences == 1, "single sequence required");
+  ensure(sequences >= 1 && sequences <= slots(), "sequence count");
+  impl->select(slot);
   impl->resolve();
   return impl->propose(first, depth);
 }
 void Model::verify(const std::vector<SpecSeg> &segments) {
   auto &m = *impl;
-  ensure(segments.size() == 1 && m.depth && m.pos > 0 && !m.verifying, "single MTP segment required");
-  auto &s = segments.front();
-  ensure(!s.slot && !s.parent && s.tokens && s.rows >= 1 && s.rows <= 4 && s.rows <= m.ctx - m.pos,
-         "invalid verify chain");
-  m.decoding = true;
-  m.verifying = s.rows;
-  std::copy_n(s.tokens, s.rows, m.inputs.begin());
-  m.first_card(s.tokens, m.pos, m.transfer.data(), s.rows);
-  m.second_card(m.transfer.data(), m.pos, s.rows, s.tokens);
-  m.project_head(m.draft->history + dim, s.rows, m.picks.data());
-  m.pending = m.best = -1;
+  ensure(!segments.empty() && segments.size() <= m.seqs.size() && m.depth && m.order.empty(), "MTP segments");
+  m.step_picks.clear();
+  m.step_logits.clear();
+  std::vector<float> rows;
+  for (auto &s : segments) {
+    ensure(std::find(m.order.begin(), m.order.end(), s.slot) == m.order.end(), "one segment per slot");
+    m.select(s.slot);
+    ensure(m.pos > 0 && !m.verifying && !s.parent && s.tokens && s.rows >= 1 && s.rows <= 4 &&
+               s.rows <= m.ctx - m.pos,
+           "invalid verify chain");
+    m.decoding = true;
+    m.verifying = s.rows;
+    std::copy_n(s.tokens, s.rows, m.inputs.begin());
+    m.first_card(s.tokens, m.pos, m.transfer.data(), s.rows);
+    m.second_card(m.transfer.data(), m.pos, s.rows, s.tokens);
+    m.project_head(m.draft->history + dim, s.rows, m.picks.data());
+    m.pending = m.best = -1;
+    m.order.push_back(s.slot);
+    m.step_picks.insert(m.step_picks.end(), m.picks.begin(), m.picks.begin() + s.rows);
+    if (segments.size() > 1) {
+      m.copy_logits(rows, s.rows);
+      m.step_logits.insert(m.step_logits.end(), rows.begin(), rows.end());
+    }
+  }
 }
 std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &accepted) {
   auto &m = *impl;
-  ensure(accepted.size() == 1 && m.verifying, "no verify pending");
-  auto &a = accepted.front();
-  ensure(!a.path && a.next && a.n >= 1 && a.n <= m.verifying && a.depth >= 0 && a.depth <= m.depth, "invalid prefix");
-  ensure(std::equal(a.next, a.next + a.n - 1, m.inputs.begin() + 1), "non-prefix acceptance");
-  if (a.n < m.verifying) {
-    for (auto &b : m.blocks) {
-      if (b->gdp)
-        b->gdp->commit_prefix(a.n, m.pos + a.n);
-      else
-        b->att->rewind(m.pos + a.n);
+  ensure(!m.order.empty() && accepted.size() == m.order.size(), "no verify pending");
+  const auto order = std::move(m.order);
+  m.order.clear();
+  m.step_picks.clear();
+  m.step_logits.clear();
+  std::vector<std::vector<int32_t>> drafts;
+  for (size_t i = 0; i < order.size(); ++i) {
+    auto &a = accepted[i];
+    m.select(order[i]);
+    ensure(m.verifying && !a.path && a.next && a.n >= 1 && a.n <= m.verifying && a.depth >= 0 && a.depth <= m.depth,
+           "invalid prefix");
+    ensure(std::equal(a.next, a.next + a.n - 1, m.inputs.begin() + 1), "non-prefix acceptance");
+    if (a.n < m.verifying) {
+      for (auto &b : m.blocks) {
+        if (b->gdp)
+          b->gdp->commit_prefix(a.n, m.pos + a.n);
+        else
+          b->att->rewind(m.pos + a.n);
+      }
     }
+    m.draft->prime(m.pos, m.inputs.data(), a.n);
+    m.pos += a.n;
+    m.verifying = 0;
+    drafts.push_back(m.propose(a.next[a.n - 1], a.depth));
   }
-  m.draft->prime(m.pos, m.inputs.data(), a.n);
-  m.pos += a.n;
-  m.verifying = 0;
-  return {m.propose(a.next[a.n - 1], a.depth)};
+  return drafts;
 }
 int Model::snap_capacity() const {
   return static_cast<int>(impl->cache.size());
 }
 bool Model::snap_live(int slot) const {
-  return slot == 0 && snap_capacity() > 0 && impl->pos > 0 && !impl->verifying;
+  return slot >= 0 && slot < slots() && snap_capacity() > 0 && impl->pos_of(slot) > 0 && !impl->verifying_of(slot);
 }
 void Model::resume(int slot) {
   ensure(snap_live(slot), "no live prefix");
+  impl->select(slot);
   // Proposals may have appended speculative rows even if none were
   // committed. The first new token must pair with history[0] again.
   if (impl->depth)
@@ -1276,7 +1385,8 @@ void Model::resume(int slot) {
   impl->best = impl->pending = -1;
 }
 int Model::snap_save(int slot) {
-  ensure(slot == 0 && impl->pos > 0 && !impl->verifying, "invalid snapshot position");
+  impl->select(slot);
+  ensure(impl->pos > 0 && !impl->verifying, "invalid snapshot position");
   for (int id = 0; id < snap_capacity(); ++id) {
     auto &snap = impl->cache[id];
     if (snap.pos)
@@ -1293,14 +1403,16 @@ int Model::snap_save(int slot) {
     for (auto &q : impl->queues)
       q.wait_and_throw();
     snap.pos = impl->pos;
+    snap.slot = slot;
     return id;
   }
   return -1;
 }
 void Model::snap_restore(int slot, int id) {
-  ensure(slot == 0 && id >= 0 && id < snap_capacity(), "invalid snapshot id");
+  ensure(id >= 0 && id < snap_capacity(), "invalid snapshot id");
   const auto &snap = impl->cache[id];
-  ensure(snap.pos > 0 && snap.pos <= impl->pos, "snapshot past live prefix");
+  impl->select(slot);
+  ensure(snap.slot == slot && snap.pos > 0 && snap.pos <= impl->pos, "snapshot past live prefix");
   ensure(snap.data.size() == snapshot_floats(impl->depth > 0), "snapshot draft mode mismatch");
   const float *src = snap.data.data();
   for (const auto &block : impl->blocks) {
@@ -1318,6 +1430,35 @@ void Model::snap_restore(int slot, int id) {
   impl->verifying = 0;
   resume(slot);
 }
+// The snapshot's prefix onto another slot: the source's committed cache rows are copied (it may be running), the
+// recurrent state and the draft row come from the snapshot.
+void Model::snap_fork(int dst, int src, int id) {
+  ensure(id >= 0 && id < snap_capacity() && dst != src && src >= 0 && src < slots(), "invalid snapshot fork");
+  const auto &snap = impl->cache[id];
+  ensure(snap.slot == src && snap.pos > 0 && snap.pos <= impl->pos_of(src), "snapshot past the source's prefix");
+  ensure(snap.data.size() == snapshot_floats(impl->depth > 0), "snapshot draft mode mismatch");
+  impl->select(dst);
+  ensure(!impl->verifying, "fork onto a verifying slot");
+  const auto &from = impl->seqs[src];
+  const float *data = snap.data.data();
+  for (int i = 0; i < 40; ++i) {
+    auto &block = *impl->blocks[i];
+    if (block.gdp) {
+      block.gdp->restore(data, snap.pos);
+      data += Gdp::snapshot_floats;
+    } else
+      block.att->copy_prefix(*from.att[i], snap.pos);
+  }
+  if (impl->depth) {
+    impl->draft->block->att->copy_prefix(*from.att[40], snap.pos - 1);
+    impl->queues[1].memcpy(impl->draft->history, data, dim * sizeof(float));
+  }
+  for (auto &q : impl->queues)
+    q.wait_and_throw();
+  impl->pos = snap.pos;
+  impl->draft_time = 0;
+  impl->best = impl->pending = -1;
+}
 void Model::snap_free(int id) {
   ensure(id >= 0 && id < snap_capacity(), "invalid snapshot id");
   impl->cache[id].pos = 0;
@@ -1327,11 +1468,14 @@ int64_t Model::capacity() const {
   return impl->ctx;
 }
 void Model::begin(int slot) {
-  ensure(slot == 0, "slot");
+  impl->select(slot);
   impl->reset();
 }
 void Model::prefill(int slot, const int32_t *tokens, int n, int32_t) {
-  ensure(slot == 0 && n > 0 && n <= prefill_chunk() && n <= capacity() - impl->pos, "prefill limits");
+  impl->select(slot);
+  ensure(n > 0 && n <= prefill_chunk() && n <= capacity() - impl->pos, "prefill limits");
+  impl->step_picks.clear();
+  impl->step_logits.clear();
   impl->decoding = false;
   impl->forward(tokens, n);
 }
@@ -1345,20 +1489,38 @@ void Model::prefill_logits(std::vector<float> &row) {
   impl->copy_logits(row);
 }
 void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
-  ensure(slots.size() == 1 && slots[0] == 0, "single sequence required");
-  impl->decoding = true;
-  impl->forward(tokens, 1);
+  auto &m = *impl;
+  ensure(!slots.empty() && slots.size() <= m.seqs.size() && m.order.empty(), "sequence count");
+  m.step_picks.clear();
+  m.step_logits.clear();
+  std::vector<float> row;
+  for (size_t i = 0; i < slots.size(); ++i) {
+    m.select(slots[i]);
+    m.decoding = true;
+    m.forward(tokens + i, 1);
+    if (slots.size() == 1)
+      break;  // picks and logits read this sequence's device row
+    ensure(m.best >= 0, "no prediction");
+    m.step_picks.push_back(m.best);
+    m.copy_logits(row);
+    m.step_logits.insert(m.step_logits.end(), row.begin(), row.end());
+  }
 }
 void Model::picks(int n, int32_t *out) {
-  if (impl->verifying) {
-    ensure(n == impl->verifying, "verify pick rows");
-    std::copy_n(impl->picks.data(), n, out);
+  if (!impl->step_picks.empty()) {
+    ensure(n == static_cast<int>(impl->step_picks.size()), "step pick rows");
+    std::copy_n(impl->step_picks.data(), n, out);
     return;
   }
   ensure(n == 1, "pick rows");
   *out = prefill_pick();
 }
 void Model::logits(int n, std::vector<float> &out) {
+  if (!impl->step_logits.empty()) {
+    ensure(size_t(n) * vocab_size == impl->step_logits.size(), "step logit rows");
+    out = impl->step_logits;
+    return;
+  }
   if (impl->verifying) {
     ensure(n == impl->verifying, "verify logit rows");
     impl->copy_logits(out, n);
