@@ -135,6 +135,32 @@ struct Model::Impl {
 // y = M @ x over the checkpoint's F32 values. INT4: w = bf16((q + offset) * scale) per 256-wide group.
 void Model::Impl::matvec(const Dense &M, const float *x, float *y) {
   const int rows = M.rows, cols = M.cols;
+  if (M.kind == Dense::Kind::w4g32) {
+    // The CPU reference of the GPU path: w = bf16((q - z) * scale) per 32-wide group, F32 accumulation.
+    const uint32_t *codes = M.codes.data(), *zero = M.zero.data();
+    const uint16_t *scale = M.scale.data();
+    pool->run(rows, [&](int r) {
+      const uint32_t *c = codes + static_cast<size_t>(r) * (cols / 8);
+      const uint16_t *sc = scale + static_cast<size_t>(r) * (cols / 32);
+      const uint32_t *zp = zero + static_cast<size_t>(r / 8) * (cols / 32);
+      const int shift = 4 * (r % 8);
+      float acc = 0.0f;
+      for (int g = 0; g < cols / 32; ++g) {
+        const float s = f16_to_f32(sc[g]);
+        const int z = static_cast<int>((zp[g] >> shift) & 15u);
+        const float *xg = x + g * 32;
+        float gacc = 0.0f;
+        for (int w = 0; w < 4; ++w) {
+          const uint32_t word = c[g * 4 + w];
+          for (int i = 0; i < 8; ++i)
+            gacc += bf16_round_fast(static_cast<float>(static_cast<int>((word >> (4 * i)) & 15u) - z) * s) * xg[w * 8 + i];
+        }
+        acc += gacc;
+      }
+      y[r] = acc;
+    });
+    return;
+  }
 #if defined(XEN_MUSE_X86)
   if (cpu_has_avx2()) {
     if (M.kind == Dense::Kind::bf16) {

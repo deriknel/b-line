@@ -7,6 +7,10 @@
 //    `weight_offset` (F16 [N, K/256], a fractional zero point); w = (q + offset) * scale, rounded to BF16
 //    (qat_quantization_spec.json: "dequantizes bit for bit to the trained bfloat16 values").
 //  - BF16 (`Muse-Glimmer-1.5-30B`, ~60 GB): the weights as BF16.
+//  - W4-g32 (`Muse-Glimmer-1.5-30B-B-Line-W4-g32`, ~16 GB): the pack the GPU preview runs, B-Line's dense W4 ct_zp
+//    layout: `weight_packed` (I32 [N, K/8], code i of word j at bits 4i), `weight_scale` (F16 [N, K/32]) and
+//    `weight_zero_point` (I32 [N/8, K/32], nibble r % 8 = row r); w = (q - z) * scale, rounded to BF16. Read here so
+//    the host forward is the CPU reference of the GPU path over the same pack.
 // The forward uses the trained BF16 values and F32 arithmetic in both cases (the M1 quality reference path);
 // the INT4 serving recipe (dynamic per-token INT8 activations, INT4 group-32 global KV) is M2 work.
 #pragma once
@@ -80,15 +84,17 @@ inline float f16_to_f32(uint16_t h) {
 
 // One linear weight matrix [rows = out, cols = in].
 struct Dense {
-  enum class Kind : uint8_t { bf16, int4 };
+  enum class Kind : uint8_t { bf16, int4, w4g32 };
   int rows = 0, cols = 0;
   Kind kind = Kind::bf16;
   std::vector<uint16_t> bits;    // bf16: [rows * cols]
   std::vector<uint8_t> packed;   // int4: [rows, cols / 2], low nibble = even column
   std::vector<uint16_t> scale;   // int4: [rows, cols / 256] F16
   std::vector<uint16_t> offset;  // int4: [rows, cols / 256] F16
+  std::vector<uint32_t> codes;   // w4g32: [rows, cols / 8], code i of a word at bits 4i; its scale is [rows, cols / 32]
+  std::vector<uint32_t> zero;    // w4g32: [rows / 8, cols / 32], nibble r % 8 = row r
   size_t bytes() const;
-  // Row r as the checkpoint's F32 values; int4 dequant: bf16((q + offset) * scale).
+  // Row r as the checkpoint's F32 values; int4 dequant: bf16((q + offset) * scale), w4g32: bf16((q - z) * scale).
   void row_f32(int r, float *out) const;
 };
 

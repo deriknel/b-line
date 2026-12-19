@@ -73,7 +73,11 @@ class Reader {
   mutable std::vector<int> fds_;
 };
 
-bool is_q4_checkpoint(const Reader &r) { return r.find("lm_head.weight_packed") != nullptr; }
+bool is_w4g32_pack(const Reader &r) { return r.find("lm_head.weight_zero_point") != nullptr; }
+bool is_q4_checkpoint(const Reader &r) { return !is_w4g32_pack(r) && r.find("lm_head.weight_packed") != nullptr; }
+Dense::Kind kind_of(const Reader &r) {
+  return is_w4g32_pack(r) ? Dense::Kind::w4g32 : is_q4_checkpoint(r) ? Dense::Kind::int4 : Dense::Kind::bf16;
+}
 
 // A tensor's shape as [rows, cols] (a 1-D tensor: rows = 1) or throws.
 void need_2d(const model::TensorInfo &t, int rows, int cols, const char *what) {
@@ -87,10 +91,32 @@ void need_1d(const model::TensorInfo &t, int n, const char *what) {
 }
 
 // One [rows, cols] linear matrix. INT4: packed [rows, cols/2] U8, scale/offset [rows, cols/256] F16.
-Dense load_dense(const Reader &r, const std::string &name, int rows, int cols, bool int4) {
+Dense load_dense(const Reader &r, const std::string &name, int rows, int cols, Dense::Kind kind) {
   Dense d;
   d.rows = rows;
   d.cols = cols;
+  if (kind == Dense::Kind::w4g32) {
+    d.kind = kind;
+    if (cols % 32 != 0 || rows % 8 != 0) fail(name + ": W4-g32 needs cols % 32 == 0 and rows % 8 == 0");
+    const model::TensorInfo &p = r.at(name + ".weight_packed");
+    const model::TensorInfo &s = r.at(name + ".weight_scale");
+    const model::TensorInfo &z = r.at(name + ".weight_zero_point");
+    need_2d(p, rows, cols / 8, "weight_packed");
+    if (p.dtype != model::DType::i32) fail(p.name + ": expected I32, got " + p.dtype_str);
+    need_2d(s, rows, cols / 32, "weight_scale");
+    if (s.dtype != model::DType::f16) fail(s.name + ": expected F16, got " + s.dtype_str);
+    need_2d(z, rows / 8, cols / 32, "weight_zero_point");
+    if (z.dtype != model::DType::i32) fail(z.name + ": expected I32, got " + z.dtype_str);
+    const std::vector<uint8_t> pb = r.bytes_of(p.name), sb = r.bytes_of(s.name), zb = r.bytes_of(z.name);
+    d.codes.resize(pb.size() / 4);
+    d.scale.resize(sb.size() / 2);
+    d.zero.resize(zb.size() / 4);
+    std::memcpy(d.codes.data(), pb.data(), pb.size());
+    std::memcpy(d.scale.data(), sb.data(), sb.size());
+    std::memcpy(d.zero.data(), zb.data(), zb.size());
+    return d;
+  }
+  const bool int4 = kind == Dense::Kind::int4;
   if (int4) {
     d.kind = Dense::Kind::int4;
     if (cols % 256 != 0) fail(name + ": INT4 group size 256 needs cols % 256 == 0, got " + std::to_string(cols));
@@ -153,6 +179,7 @@ std::string layer_name(int layer, const std::string &rest) {
 }  // namespace
 
 size_t Dense::bytes() const {
+  if (kind == Kind::w4g32) return codes.size() * 4 + scale.size() * 2 + zero.size() * 4;
   if (kind == Kind::int4) return packed.size() + scale.size() * 2 + offset.size() * 2;
   return bits.size() * 2;
 }
@@ -162,6 +189,19 @@ void Dense::row_f32(int r, float *out) const {
   if (kind == Kind::bf16) {
     const uint16_t *row = bits.data() + static_cast<size_t>(r) * cols;
     for (int j = 0; j < cols; ++j) out[j] = bf16_to_f32(row[j]);
+    return;
+  }
+  if (kind == Kind::w4g32) {
+    // W4 ct_zp g32: w = (q - z) * scale per 32-wide group, rounded to BF16 (the GPU path's contract).
+    const uint32_t *c = codes.data() + static_cast<size_t>(r) * (cols / 8);
+    const uint16_t *sc = scale.data() + static_cast<size_t>(r) * (cols / 32);
+    const uint32_t *zp = zero.data() + static_cast<size_t>(r / 8) * (cols / 32);
+    for (int g = 0; g < cols / 32; ++g) {
+      const float s = f16_to_f32(sc[g]);
+      const int z = static_cast<int>((zp[g] >> (4 * (r % 8))) & 15u);
+      for (int j = 0; j < 32; ++j)
+        out[g * 32 + j] = bf16_round(static_cast<float>(static_cast<int>((c[g * 4 + j / 8] >> (4 * (j % 8))) & 15u) - z) * s);
+    }
     return;
   }
   // fractional_q4: w = (q + offset) * scale per 256-wide group, rounded to BF16 (the trained values).
@@ -184,9 +224,9 @@ void Dense::row_f32(int r, float *out) const {
 Weights load_weights(const std::string &model_dir, const Config &cfg) {
   Reader r(model_dir);
   Weights w;
-  const bool int4 = is_q4_checkpoint(r);
-  w.format = int4 ? "int4" : "bf16";
-  auto dense = [&](const std::string &name, int rows, int cols) { return load_dense(r, name, rows, cols, int4); };
+  const Dense::Kind kind = kind_of(r);
+  w.format = kind == Dense::Kind::w4g32 ? "w4g32" : kind == Dense::Kind::int4 ? "int4" : "bf16";
+  auto dense = [&](const std::string &name, int rows, int cols) { return load_dense(r, name, rows, cols, kind); };
 
   w.embed = dense(std::string(kPrefix) + "embed_tokens", cfg.vocab, cfg.hidden);
   w.head = dense("lm_head", cfg.vocab, cfg.hidden);
@@ -235,8 +275,13 @@ std::vector<std::string> validate(const std::string &model_dir, const Config &cf
       if (t->shape != shape) errs.push_back(name + ": shape " + shape_str(t->shape) + ", expected " + shape_str(shape));
       if (t->dtype != dt) errs.push_back(name + ": dtype " + t->dtype_str + ", expected " + std::string(model::dtype_name(dt)));
     };
+    const bool w4g32 = is_w4g32_pack(r);
     auto want_dense = [&](const std::string &name, int rows, int cols) {
-      if (int4) {
+      if (w4g32) {
+        want(name + ".weight_packed", {rows, cols / 8}, model::DType::i32);
+        want(name + ".weight_scale", {rows, cols / 32}, model::DType::f16);
+        want(name + ".weight_zero_point", {rows / 8, cols / 32}, model::DType::i32);
+      } else if (int4) {
         want(name + ".weight_packed", {rows, cols / 2}, model::DType::u8);
         want(name + ".weight_scale", {rows, cols / 256}, model::DType::f16);
         want(name + ".weight_offset", {rows, cols / 256}, model::DType::f16);
