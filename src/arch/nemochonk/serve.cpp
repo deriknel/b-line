@@ -29,16 +29,18 @@ void check(const serve::Options &o) {
     throw serve::OptionError("NemoChonk requires a fixed layer split over devices 0 and 1");
   if (o.kv != "fp16" && o.kv != "int8-v4")
     throw serve::OptionError("NemoChonk Preview supports --kv fp16 or int8-v4");
-  if (o.slots != 1 || !context_supported(o.context, 128))
-    throw serve::OptionError("NemoChonk Preview needs --slots 1 and --context 128..262144");
+  if (o.slots < 1 || o.slots > kMaxSlots || !context_supported(o.context, 128))
+    throw serve::OptionError("NemoChonk Preview needs --slots 1..8 and --context 128..262144");
+  if (o.slots > 1 && o.graphs)
+    throw serve::OptionError("NemoChonk with several slots needs --graphs 0");
   if (!o.mtp.empty() && (o.mtp_depth < 1 || o.mtp_depth > 3 || o.graphs || o.lookup))
     throw serve::OptionError("NemoChonk MTP needs --mtp-depth 1..3 --graphs 0 --lookup 0");
   if (o.drafter || o.vision || !o.drafter_model.empty() || !o.kv_spill_dir.empty() || o.prefill_graphs ||
       (o.prefill_chunk && o.prefill_chunk != 128 && o.prefill_chunk != 1024 && o.prefill_chunk != 4096))
     throw serve::OptionError("NemoChonk Preview is text only. Set --drafter 0 --prefill-chunk 128, 1024 or 4096. No external "
                              "drafter, vision or KV spill.");
-  if (o.kv_pool_tokens > 0 && o.kv_pool_tokens != o.context)
-    throw serve::OptionError("NemoChonk has one fixed KV cache at --context");
+  if (o.kv_pool_tokens > 0 && o.kv_pool_tokens != o.context * o.slots)
+    throw serve::OptionError("NemoChonk has one fixed KV cache of --context per slot");
 }
 class Backend final : public serve::Backend {
   ::xenithium::nemochonk::Model model_;
@@ -46,7 +48,7 @@ class Backend final : public serve::Backend {
 public:
   explicit Backend(const serve::Options &o)
       : model_(o.model_dir, int(o.context), snapshots(o), o.graphs, o.mtp, o.mtp.empty() ? 0 : o.mtp_depth,
-               o.kv == "int8-v4", o.prefill_chunk) {}
+               o.kv == "int8-v4", o.prefill_chunk, int(o.slots)) {}
   core::StepModel &step_model() override { return model_; }
   int64_t vocab() const override { return model_.vocab(); }
   double prefill_part_ms() const override { return 0.; }
@@ -84,24 +86,28 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   p.arch = "nemochonk";
   p.exact = false;
   p.cards = 2;
-  p.slots = 1;
+  p.slots = int(o.slots);
   p.card_gib = util::plan_free_gib();
-  p.context = p.kv_tokens = o.context;
+  p.context = o.context;
+  p.kv_tokens = o.context * o.slots;
   p.weights_gib = std::max(placement.dense[0], placement.dense[1]) / gib;
   p.hot_experts = 2 * gpu * 512 + placement.hot[0] + placement.hot[1];
   p.experts_total = 28 * 512;
   p.moe_layers = 28;
   p.hot_gib = 2. * gpu * 792. / 1024 + std::max(placement.hot[0], placement.hot[1]) * (1632. / 512 / 1024);
-  const double layer_kv = double(cache_bytes(o.kv == "int8-v4")) * o.context / gib;
+  // Every slot has its own caches, recurrent state and per-sequence workspaces.
+  const double layer_kv = double(cache_bytes(o.kv == "int8-v4")) * o.context * o.slots / gib;
   p.kv_gib = 4 * layer_kv;
-  p.state_gib = 16. * (24 * 64 * 128 + 3 * 16896) * 4 / gib;
+  // Every slot has its own caches, recurrent state and per-sequence workspaces.
+  p.state_gib = o.slots * 16. * (24 * 64 * 128 + 3 * 16896) * 4 / gib;
   const int rows = std::max(kPrefillRows, ::xenithium::nemochonk::configured_prefill_rows());
   const bool shared = rows > kPrefillRows;
   const int expert_buffers = shared ? 1 : gpu;
   const int keep = ::xenithium::nemochonk::configured_stage_keep();
   const bool exchange = ::xenithium::nemochonk::configured_expert_switch();
   const int wide_ranks = placement.tp_experts && !exchange ? 2 : 1;
-  p.scratch_gib = std::max(0.5, o.reserve_gib) + device_scratch(1, o.context, 4, gpu, cpu, 2, rows) / gib;
+  p.scratch_gib = std::max(0.5, o.reserve_gib) + device_scratch(1, o.context, 4, gpu, cpu, 2, rows) / gib +
+                  (o.slots - 1) * sequence_scratch(o.context, 4) / gib;
   // Count the prefill-only cache separately from always-resident decode experts.
   p.scratch_gib += cpu * ::xenithium::nemochonk::PrefillStage::cache_bytes(rows, keep) / gib;
   const int window = ::xenithium::nemochonk::configured_chunk(o.prefill_chunk);

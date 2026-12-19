@@ -350,17 +350,14 @@ void Gdp::commit_prefix(int count, int end) {
   restore(tape_ + (count - 1) * snapshot_floats, end);
 }
 void Gdp::step(Layer &l, const float *x, float *out, int pos, int rows, bool verify) {
-  if (verify && rows > 4)
-    throw std::logic_error("verify width");
-  if (verify && rows > 1 && !tape_)
-    tape_ = l.alloc<float>(3 * snapshot_floats);
-  auto *tape = verify ? tape_ : nullptr;
-  if (&l != owner_ || pos != next_ || rows < 1 || rows > l.capacity || pos > l.ctx - rows)
-    throw std::logic_error("GDP expects consecutive positions after reset");
-  float *qkv = qkv_, *history = history_, *state = state_, *decay = decay_;
-  float *beta = beta_, *gate = gate_, *result = result_;
-  const float *conv = conv_, *a = a_, *dt = dt_, *norm = norm_;
-
+  project(l, x, rows);
+  advance(l, *this, 0, rows, rows, pos, verify);
+  finish(l, out, rows);
+}
+void Gdp::project(Layer &l, const float *x, int rows) {
+  if (&l != owner_ || rows < 1 || rows > l.capacity)
+    throw std::logic_error("GDP projection rows");
+  float *qkv = qkv_, *decay = decay_, *beta = beta_, *gate = gate_;
   if (fuse_) {
     const auto *input = l.cast_input(x, rows, q_width);
     if (l.peer && !l.local_prompt()) {
@@ -394,6 +391,21 @@ void Gdp::step(Layer &l, const float *x, float *out, int pos, int rows, bool ver
   l.mv("ssm_alpha.weight", x, decay, rows);
   l.mv("ssm_beta.weight", x, beta, rows);
 
+}
+void Gdp::advance(Layer &l, const Gdp &work, int first, int count, int total, int pos, bool verify) {
+  if (verify && count > 4)
+    throw std::logic_error("verify width");
+  if (verify && count > 1 && !tape_)
+    tape_ = l.alloc<float>(3 * snapshot_floats);
+  auto *tape = verify ? tape_ : nullptr;
+  if (&l != owner_ || work.owner_ != owner_ || pos != next_ || count < 1 || first < 0 || first + count > total ||
+      total > l.capacity || pos > l.ctx - count)
+    throw std::logic_error("GDP expects consecutive positions after reset");
+  const int end = first + count;
+  float *qkv = work.qkv_, *history = history_, *state = state_, *decay = work.decay_;
+  float *beta = work.beta_, *gate = work.gate_, *result = work.result_;
+  const float *conv = conv_, *a = a_, *dt = dt_;
+
   // Three raw samples per channel. The newest sample uses tap 3. Each
   // Q/K group spans one head, so the normalization is entirely local.
   auto conv_event = l.q.parallel_for(sycl::nd_range<1>(channels, key), [=](sycl::nd_item<1> it) {
@@ -404,8 +416,8 @@ void Gdp::step(Layer &l, const float *x, float *out, int pos, int rows, bool ver
     float x0 = history[i], x1 = history[channels + i], x2 = history[2 * channels + i];
     const int start = i < q_width ? 0 : i < v_offset ? q_width : v_offset;
     const int stride = i < q_width ? q_width : i < v_offset ? updates * q_width : updates * v_width;
-    for (int r = 0; r < rows; ++r) {
-      const int off = start * rows + r * stride + i - start;
+    for (int r = first; r < end; ++r) {
+      const int off = start * total + r * stride + i - start;
       const float x3 = qkv[off];
       const float z = x0 * w[0] + x1 * w[1] + x2 * w[2] + x3 * w[3];
       float y = z * sigmoid(z);
@@ -417,8 +429,8 @@ void Gdp::step(Layer &l, const float *x, float *out, int pos, int rows, bool ver
       x0 = x1;
       x1 = x2;
       x2 = x3;
-      if (tape && r + 1 < rows) {
-        auto *p = tape + r * snapshot_floats + i;
+      if (tape && r + 1 < end) {
+        auto *p = tape + (r - first) * snapshot_floats + i;
         p[0] = x0;
         p[channels] = x1;
         p[2 * channels] = x2;
@@ -438,8 +450,9 @@ void Gdp::step(Layer &l, const float *x, float *out, int pos, int rows, bool ver
   });
   l.record(conv_event, "gdp_conv");
 
-  if (l.prefill && !verify && gram_ && rows > 4) {
-    chunk_gdp(l, rows, qkv, decay, beta, gate, state, result, gram_);
+  // The chunked solver takes a whole pass of one sequence.
+  if (l.prefill && !verify && gram_ && count > 4 && count == total) {
+    chunk_gdp(l, count, qkv, decay, beta, gate, state, result, gram_);
   } else {
     // Each subgroup owns one [head, value] row. Keep the 128 coefficients
     // in registers across all three updates. Padding V to a square state
@@ -455,17 +468,17 @@ void Gdp::step(Layer &l, const float *x, float *out, int pos, int rows, bool ver
       float acc[span];
       for (int i = 0; i < span; ++i)
         acc[i] = s[i * lanes];
-      for (int r = 0; r < rows; ++r) {
+      for (int r = first; r < end; ++r) {
         for (int i = 0; i < span; ++i)
           acc[i] *= decay[r * heads + h];
         for (int t = 0; t < updates; ++t) {
-          const float *k = qkv + (rows + r * updates + t) * q_width + h * key + lane;
+          const float *k = qkv + (total + r * updates + t) * q_width + h * key + lane;
           float dot = 0;
           for (int i = 0; i < span; ++i)
             dot += acc[i] * k[i * lanes];
           dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
           const float delta =
-              beta[(r * updates + t) * heads + h] * (qkv[rows * v_offset + (r * updates + t) * v_width + row] - dot);
+              beta[(r * updates + t) * heads + h] * (qkv[total * v_offset + (r * updates + t) * v_width + row] - dot);
           for (int i = 0; i < span; ++i)
             acc[i] += delta * k[i * lanes];
         }
@@ -474,9 +487,9 @@ void Gdp::step(Layer &l, const float *x, float *out, int pos, int rows, bool ver
           dot += acc[i] * qkv[r * q_width + h * key + i * lanes + lane];
         }
         dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
-        if (tape && r + 1 < rows)
+        if (tape && r + 1 < end)
           for (int i = 0; i < span; ++i)
-            tape[r * snapshot_floats + history_size + row * key + lane + i * lanes] = acc[i];
+            tape[(r - first) * snapshot_floats + history_size + row * key + lane + i * lanes] = acc[i];
         if (lane == 0)
           result[r * v_width + row] =
               (dot * 0.08838834764831845f) * (gate[r * v_width + row] * sigmoid(gate[r * v_width + row]));
@@ -487,6 +500,11 @@ void Gdp::step(Layer &l, const float *x, float *out, int pos, int rows, bool ver
     l.record(state_event, "gdp_state");
   }
 
+  next_ += count;
+}
+void Gdp::finish(Layer &l, float *out, int rows) {
+  float *result = result_;
+  const float *norm = norm_;
   // Apply the output gate before per-head RMS normalization.
   auto norm_event = l.q.parallel_for(sycl::nd_range<1>(rows * v_width, value), [=](sycl::nd_item<1> it) {
     const int i = it.get_global_linear_id();
@@ -496,6 +514,5 @@ void Gdp::step(Layer &l, const float *x, float *out, int pos, int rows, bool ver
   });
   l.record(norm_event, "gdp_norm");
   l.mv("attn_output.weight", result, out, rows);
-  next_ += rows;
 }
 } // namespace xenithium::nemochonk
