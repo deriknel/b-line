@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <mutex>
 #include <stdexcept>
 #include <sycl/sycl.hpp>
 
@@ -31,6 +32,8 @@ struct StageScratch {
   }
 
   template <typename T> T *get(sycl::queue &q, Slot id, size_t count) {
+    // Layers of one stage may be built on several threads at load.
+    const std::lock_guard<std::mutex> lock(mutex);
     auto &s = buffers[static_cast<size_t>(id)];
     if (q != queue || (s.data && s.bytes != count * sizeof(T)))
       throw std::logic_error("incompatible NemoChonk stage scratch");
@@ -49,5 +52,6 @@ private:
     size_t bytes{};
   };
   std::array<Buffer, static_cast<size_t>(Slot::count)> buffers{};
+  std::mutex mutex;
 };
 } // namespace xenithium::nemochonk

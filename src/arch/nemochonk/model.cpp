@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <array>
+#include <atomic>
 #include <future>
 #include <optional>
 #include <numeric>
@@ -1125,11 +1126,55 @@ struct Model::Impl {
       std::fprintf(stderr, "NemoChonk GPU prefill staging, 2 x 16 experts per stage, %zu scratch bytes each\n",
                    PrefillStage::scratch(row_capacity));
     }
+    // A block's load is host work (read, SHA-256, unpack) followed by its own uploads, and blocks share nothing
+    // but the read-only mapping, so several load at once: XEN_NEMO_LOAD_THREADS (default 12; 1 with TP2 weights,
+    // whose blocks use both cards' queues).
+    {
+      int threads = 12;
+      if (const char *v = std::getenv("XEN_NEMO_LOAD_THREADS")) {
+        char *end = nullptr;
+        const long n = std::strtol(v, &end, 10);
+        ensure(end != v && !*end && n >= 1 && n <= 40, "XEN_NEMO_LOAD_THREADS must be 1..40");
+        threads = static_cast<int>(n);
+      }
+      if (tp)
+        threads = 1;
+      std::atomic<int> next{0};
+      std::atomic<bool> failed{false};
+      auto load = [&] {
+        for (int i; !failed && (i = next++) < 40;) {
+          try {
+            blocks[i] = std::make_unique<Block>(queues[i / 20], i, ctx, dir, base.data, idx[i], false, v4, hot[i],
+                                                tp ? &queues[3 - i / 20] : nullptr, pools[i / 20].get(),
+                                                pools[3 - i / 20].get(), expert_stages[i / 20].get());
+          } catch (...) {
+            failed = true;
+            throw;
+          }
+        }
+      };
+      std::vector<std::future<void>> loaders;
+      for (int w = 1; w < threads; ++w)
+        loaders.push_back(std::async(std::launch::async, load));
+      std::exception_ptr error;
+      try {
+        load();
+      } catch (...) {
+        error = std::current_exception();
+      }
+      for (auto &f : loaders) {
+        try {
+          f.get();
+        } catch (...) {
+          if (!error)
+            error = std::current_exception();
+        }
+      }
+      if (error)
+        std::rethrow_exception(error);
+    }
     for (int i = 0; i < 40; i++) {
       auto &b = blocks[i];
-      b = std::make_unique<Block>(queues[i / 20], i, ctx, dir, base.data, idx[i], false, v4, hot[i],
-                                  tp ? &queues[3 - i / 20] : nullptr, pools[i / 20].get(), pools[3 - i / 20].get(),
-                                  expert_stages[i / 20].get());
       if (!b->h_in.empty() && !b->hot && enabled("XEN_NEMO_STAGE")) {
         auto &stage = staging[i / 20];
         if (!stage)
