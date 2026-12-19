@@ -1382,7 +1382,7 @@ struct Model::Impl {
       }
       if (draft) {
         q.att[40] = std::make_unique<Attention>(draft->block->l, v4);
-        q.history = draft->block->l.alloc<float>((kRows + 1) * dim);
+        q.history = draft->block->l.alloc<float>((head->capacity + 1) * dim);
       }
     }
     for (auto &q : queues)
