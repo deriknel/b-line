@@ -348,3 +348,19 @@ With `--mtp "$MTP"`, insert a depth from 0 through 3 immediately after mode 5 in
 * `stages` counts physical batches, CPU expert jobs, host payload bytes and individual expert uploads. `join_ms` is the time the submitting thread waited for CPU results, which may include earlier GPU work. `stage_ms` includes waiting for route IDs, forming worklists and waiting for available staging buffers. The two stages overlap.
 * `peer_copies` counts explicit cross-card copy requests from dense projections, GDP, experts and the pipeline handoff. It excludes implicit migration and transfers via host buffers. Normal asynchronous timings are null. In a separate output directory, add `--sync-copies` to wait for dependencies and time each copy to completion. This also drains independent attention and shared FFN work before measuring the remaining CPU wait. Synchronization changes the schedule. Do not use that run for throughput.
 * `engine` estimates compute (`ccs`) and copy (`bcs`) activity from deltas of the process's Xe DRM client cycle counters. Sampling uses the first and last observations inside the prompt interval. Missing counters or short intervals can yield null. Busy cycles can include waits and do not measure EU occupancy or link bandwidth.
+
+## Image input
+
+`prepare_vision.py SNAPSHOT OUT` cuts the checkpoint's vision encoder (30 blocks, 2,048 wide, 3.3 GB in BF16) into
+`OUT/vision.bin` and `OUT/vision.tsv`. Start the server with `--vision 1` and `XEN_NEMO_VISION=OUT` (default
+`<model>/vision`); `--vision-max-pixels` caps an image (one prompt token per 28 x 28 pixels plus one per token row),
+`XEN_NEMO_VISION_CARD` picks the card (default 0). The encoder runs on that card with the engine's ViT kernels; its
+rows enter the prompt where the chat format puts `[IMG]`, laid out as mistral_common does (a break token after each
+token row, an end token after the last).
+
+Checked on 2 x Arc Pro B70 against the reference math of mistral_inference 1.6.0 in FP32 (which agrees with
+transformers' `PixtralVisionModel` to cosine 0.999999): mean cosine 0.991 over the 345 tokens of a 644 x 420 image.
+A few tokens differ more; the reference differs from itself by more on those when its values are stored as BF16
+(mean cosine 0.988), because some patches carry activations near 2e5. The encoder's residual stream is FP32 for
+that reason.
+

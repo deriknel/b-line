@@ -1,4 +1,5 @@
 // NemoChonk Nano, text-only Tekken v15 (mistral_common 1.13.1).
+#include <algorithm>
 #include "chat_internal.hpp"
 #include "xenithium/text/chat_formats.hpp"
 
@@ -155,7 +156,7 @@ class NemoChat final : public ChatFormat {
     out.clear();
     if (opt.spans) opt.spans->clear();
     std::vector<Message> msgs;
-    if (!normalise_messages(messages, msgs, err, true, false)) return false;
+    if (!normalise_messages(messages, msgs, err, true, opt.images)) return false;
     string_view effort = default_reasoning_effort();
     Value alias;
     if (const Value *e = effort_for(opt, alias); e && !e->is_null())
@@ -209,10 +210,23 @@ class NemoChat final : public ChatFormat {
         token("[INST]");
         bool seen = false;
         for (;; ++i) {
-          const std::string text = msgs[i].content();
-          if (!text.empty()) {
+          const auto &user = msgs[i];
+          if (std::find(user.image.begin(), user.image.end(), 1) == user.image.end()) {
+            const std::string text = user.content();
+            if (!text.empty()) {
+              if (seen) data("\n\n");
+              data(text);
+              seen = true;
+            }
+          } else {
+            // Content chunks in the order sent, as mistral_common encodes them: text as data, an image as
+            // its placeholder (the server replaces each [IMG] by the image's rows and break / end tokens).
             if (seen) data("\n\n");
-            data(text);
+            for (size_t k = 0; k < user.parts.size(); ++k) {
+              if (k < user.image.size() && user.image[k] == 1) token("[IMG]");
+              else if (k < user.image.size() && user.image[k]) return fail(err, "NemoChonk takes images, not video.");
+              else data(user.parts[k]);
+            }
             seen = true;
           }
           if (i + 1 == msgs.size() || msgs[i + 1].role != "user") break;
