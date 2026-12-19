@@ -168,6 +168,12 @@ int main() try {
   }
   unsetenv("XEN_NEMO_BATCH");
   check(rejected_rows, "physical capacity overflow");
+  // A further slot adds one sequence's workspaces: 16 GDP and 4 attention layers per card.
+  check(device_scratch(1, 32768, 4, 14, 0, 2) - device_scratch(1, 32768, 4, 0, 0, 2) ==
+            device_scratch(0, 32768, 4, 14, 0, 2) - device_scratch(0, 32768, 4, 0, 0, 2) &&
+            arch::nemochonk::sequence_scratch(32768, 4) > 4 * int64_t(kPrefillRows) * 32768 * 4 &&
+            arch::nemochonk::kMaxSlots == 8,
+        "per-sequence scratch");
   check_cpu_routes();
   check_worker();
   const auto &entries = model::arch_registry();

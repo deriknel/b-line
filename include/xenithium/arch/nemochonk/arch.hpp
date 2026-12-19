@@ -30,9 +30,21 @@ inline constexpr int64_t cache_bytes(bool v4) {
   return 128 * 2 + (v4 ? 256 + 4 + 128 + 8 * 2 : 2 * 256 * 2);
 }
 
+// Most sequence slots. Each slot has its own GDP state, KV / index caches and per-sequence workspaces. The
+// slots are served in turns, so a step of several sequences costs the sum of its sequences.
+inline constexpr int kMaxSlots = 8;
+
 // USM workspaces, excluding model weights, GDP state and the KV/index cache.
 // Each query has its own rank buffer and segmented attention partials.
 inline constexpr int kPrefillRows = 32;
+// The part of it one sequence owns on a card with `attention` sparse layers of its 20, at the default row
+// count: a further slot adds it again.
+inline constexpr int64_t sequence_scratch(int64_t context, int attention) {
+  constexpr int64_t rows = kPrefillRows;
+  constexpr int64_t gdp = rows * (16896 + 24 + 72 + 2 * 1536) * 4;
+  constexpr int64_t att = rows * (2 * 4096 + 2 * 256 + 128 + 3072 + 512 + 4 + 2049) * 4;
+  return (20 - attention) * gdp + attention * (att + rows * (16 * 16 * 258 + context) * 4);
+}
 inline constexpr int64_t device_scratch(int card, int64_t context, int attention, int gpu_moe, int host_moe,
                                         int dense_ff, int64_t rows = kPrefillRows) {
   const bool shared = rows > kPrefillRows;
@@ -42,7 +54,8 @@ inline constexpr int64_t device_scratch(int card, int64_t context, int attention
   const int64_t experts = rows * 10 * (4096 * 6 + 768 * 4) + (1 + rows * 10 * 4) * 4;
   const int64_t moe = rows * (2 * 3072 + 2 * 768 + 4096 + 512 + 2 * 10) * 4;
   const int64_t projection = rows * 12288 * 2;
-  constexpr int64_t head = 4 * 12288 * 2 + (3072 + 4 * 262144 + 1025) * 4;
+  // The output head takes a whole decode pass: the verify rows of every slot.
+  constexpr int64_t head = kPrefillRows * 12288 * 2 + (3072 + kPrefillRows * 3072 + kPrefillRows * 262144 + 1025) * 4;
   return (shared ? 1 : 20 - attention) * gdp + (shared ? 1 : attention) * att + (shared ? 1 : attention) * sparse +
          (shared ? 1 : gpu_moe) * experts + (shared ? 1 : 20) * projection +
          (shared ? 1 : host_moe + gpu_moe) * moe + (shared ? 1 : dense_ff) * rows * 12288 * 4 +
