@@ -734,7 +734,21 @@ struct Block {
 
 // One native NextN layer, with independent sparse KV and the target embedding
 // and output tables. Pair h[t] with token[t+1], never with token[t].
+// A prompt token's BF16 embedding row: the table's, or for an id at or above the vocabulary what the image
+// store says it stands for (an image row, or the break / end token of an image's grid).
+const uint16_t *embedding(const uint16_t *table, const ImageRows *images, int32_t token) {
+  if (unsigned(token) >= unsigned(vocab_size)) {
+    int32_t real = -1;
+    const uint16_t *row = images ? images->row(token, real) : nullptr;
+    if (row)
+      return row;
+    token = real;
+  }
+  ensure(unsigned(token) < unsigned(vocab_size), "token outside vocabulary");
+  return table + size_t(token) * dim;
+}
 struct Draft {
+  const ImageRows *images = nullptr;
   using BF = sycl::ext::oneapi::bfloat16;
   std::vector<uint8_t> data;
   std::unique_ptr<Block> block;
@@ -774,8 +788,7 @@ struct Draft {
     auto &b = *block;
     auto &l = b.l;
     for (int i = 0; i < rows; i++) {
-      ensure(unsigned(tokens[i]) < vocab_size, "MTP token");
-      std::memcpy(staging.data() + i * dim, table + size_t(tokens[i]) * dim, 2 * dim);
+      std::memcpy(staging.data() + i * dim, embedding(table, images, tokens[i]), 2 * dim);
     }
     auto *e = emb;
     auto *a = b.x, *u = b.y, *c = concat;
@@ -1124,6 +1137,7 @@ struct Model::Impl {
   float *stream[2], *final_norm, *gpu_logits;
   sycl::ext::oneapi::bfloat16 *emb;
   using Streams = std::array<float, dim * 3>;
+  const ImageRows *images = nullptr;
   const int outer;
   float *alternate = nullptr;
   const int batch = configured_prefill_rows();
@@ -1405,8 +1419,7 @@ struct Model::Impl {
     const auto before = phase ? Phase::Clock::now() : Phase::Clock::time_point{};
     const auto *table = static_cast<const uint16_t *>(head->tensors.at("token_embd.weight").data);
     for (int i = 0; i < rows; ++i) {
-      ensure(unsigned(tokens[i]) < vocab_size, "token outside vocabulary");
-      std::memcpy(embedding_rows.data() + (offset + i) * dim, table + size_t(tokens[i]) * dim, dim * 2);
+      std::memcpy(embedding_rows.data() + (offset + i) * dim, embedding(table, images, tokens[i]), dim * 2);
     }
     auto *e = emb;
     auto *first = stream[0];
@@ -2057,6 +2070,11 @@ void Model::snap_free(int id) {
   impl->cache[id].pos = 0;
 }
 Model::~Model() = default;
+void Model::set_images(const ImageRows *images) {
+  impl->images = images;
+  if (impl->draft)
+    impl->draft->images = images;
+}
 int64_t Model::capacity() const {
   return impl->ctx;
 }

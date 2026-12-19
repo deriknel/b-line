@@ -4,6 +4,14 @@
 #include <string>
 
 namespace xenithium::nemochonk {
+// What a prompt id at or above the vocabulary stands for (image input, src/arch/nemochonk/vision.hpp).
+struct ImageRows {
+  virtual ~ImageRows() = default;
+  // An image position: its BF16 row of the model's width. A break or end position: nullptr and `token` set to
+  // the real token. An id no held image owns: nullptr and token = -1.
+  virtual const uint16_t *row(int32_t id, int32_t &token) const = 0;
+};
+
 class Model final : public core::StepModel {
   struct Impl;
   std::unique_ptr<Impl> impl;
@@ -26,6 +34,8 @@ public:
   int seg_rows_max() const override;
   int64_t capacity() const override;
   int64_t vocab() const override { return 262144; }
+  // Prompt ids >= vocab() are looked up here (nullptr: such ids are refused). Not owned; set before serving.
+  void set_images(const ImageRows *images);
   int max_rows() const override;
   int draft_depth(int sequences) const override;
   void set_depth(int depth);
