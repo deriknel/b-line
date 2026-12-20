@@ -40,6 +40,11 @@ struct EngineOptions {
   // The same bits as one card. split 0 = half the layers.
   Fabric *fab2 = nullptr;
   int split = 0;
+  // Two cards, a verify or a step: each layer's MLP runs on both cards at once, the layer's own card on the first
+  // columns of the hidden width and the other on the last tp_far x 128 (it starts later: its input crosses first),
+  // their two partial sums added. Costs VRAM (the MLP once more over the two cards). The sum's order differs from one
+  // card's, so the bits can. 0 = off.
+  int tp_far = 0;
   bool quiet = false;
 };
 

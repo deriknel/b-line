@@ -63,6 +63,11 @@ void gate_apply(sycl::queue &q, bf16 *attn, const float *gate, int n);
 // h = bf16(silu(bf16(g)) * bf16(u)) from the fp32 [rows][2 inter] gate | up projection.
 void swiglu(sycl::queue &q, const float *gu, int inter, int rows, bf16 *h);
 
+// swiglu with the gate and the up rows in two buffers ([rows][inter] each): the same bits per element.
+void swiglu2(sycl::queue &q, const float *g, const float *u, int inter, int rows, bf16 *h);
+// o[i] += part[i] (fp32), n elements: the other card's share of a column-split product. Submits only.
+sycl::event add_part(sycl::queue &q, float *o, const float *part, int n);
+
 // logits = cap * tanh(logits * mult / cap), in place.
 void softcap(sycl::queue &q, float *logits, int n, float mult, float cap);
 

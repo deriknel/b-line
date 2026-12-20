@@ -23,7 +23,8 @@ namespace xenithium::arch::muse {
 namespace {
 
 void check(const serve::Options &o) {
-  if (o.tp != 1 || o.card != 0) throw serve::OptionError("Muse runs on one card: use --tp 1 --card 0 (TP2 is a later step)");
+  // (--card 1 with XEN_MUSE_CARD2=0: the first layers on device 1, the head and the drafter on device 0)
+  if (o.tp != 1 || o.card < 0 || o.card > 1) throw serve::OptionError("Muse runs with --tp 1 (a second card: XEN_MUSE_CARD2) and --card 0 or 1");
   if (o.kv != "bf16") throw serve::OptionError("Muse serves --kv bf16 KV only for now (int8 KV for 1M context is the follow-up)");
   if (o.slots != 1) throw serve::OptionError("Muse currently serves --slots 1 only");
   // (--drafter defaults to 1 for the MTP-carrying archs; Muse has no MTP layer and ignores it. --drafter-model: the
@@ -104,6 +105,8 @@ class Backend final : public serve::Backend {
       fab2_ = std::make_unique<Fabric>(*loader_, std::vector<size_t>{static_cast<size_t>(r)}, false);
       eo.fab2 = fab2_.get();
       if (const char *sp = std::getenv("XEN_MUSE_SPLIT")) eo.split = std::atoi(sp);
+      // XEN_MUSE_TP=<n>: a verify's MLPs on both cards at once, the other card on n x 128 of the hidden columns (0 = off)
+      if (const char *tp = std::getenv("XEN_MUSE_TP")) eo.tp_far = std::atoi(tp);
     }
     model_ = std::make_unique<EngineModel>(*fab_, o.model_dir, eo);
     if (model_->cards() == 2)

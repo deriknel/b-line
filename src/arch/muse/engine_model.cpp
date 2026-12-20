@@ -76,11 +76,15 @@ struct EngineModel::Impl {
     float *inv_freq = nullptr;
     int32_t *page_table = nullptr, *pos_word_d = nullptr;
     bf16 *tap_d = nullptr;   // side 1: a side-0 feature row block on its way to the drafter
+    float *o2_f = nullptr;   // the split MLP: the other card's partial sum
+    bf16 *x_h = nullptr;     // pinned host: this side's MLP input on its way to the other card
+    float *o_h = nullptr;    // pinned host: this side's partial sum on its way back
     size_t ring_elems = 0;   // its sliding layers' rings (K and V)
     sycl::queue &q() const { return fab->compute(0); }
   };
   Side sides[2];
   int nsides = 1, split = 0;  // layers [0, split) on side 0
+  int tp_far = 0, tp_own = 0; // the split MLP's hidden columns on the other card / the layer's own (0 = off)
   int side_of(int l) const { return l < split ? 0 : 1; }
   Side &last() { return sides[nsides - 1]; }
   // host staging of a call's rows between the sides, two sets (a prompt call's set is read while the next is written)
@@ -161,6 +165,7 @@ struct EngineModel::Impl {
   W4E embed, embed_d, head;  // embed_d: the embedding on the drafter's side
   struct LayerW {
     W4E q, k, v, gate, o, mlp_gu, mlp_down;
+    W4E tg[2], tu[2], td[2];  // the split MLP: [0] the layer's own card's part (gate rows, up rows, down columns), [1] the other's
     const bf16 *in_norm = nullptr, *post_attn = nullptr, *pre_ffn = nullptr, *post_ffn = nullptr;
   };
   std::vector<LayerW> layers;
@@ -266,6 +271,11 @@ struct EngineModel::Impl {
       sides[1].fab = opts.fab2;
       split = opts.split > 0 ? opts.split : cfg.layers / 2;
       if (split < 1 || split >= cfg.layers) fail("the second card takes layers from 1.." + std::to_string(cfg.layers - 1) + " (split " + std::to_string(split) + ")");
+      if (opts.tp_far > 0) {
+        tp_far = opts.tp_far * 128;
+        tp_own = cfg.intermediate - tp_far;
+        if (tp_own < 128 || cfg.intermediate % 128) fail("the split MLP gives the other card 1.." + std::to_string(cfg.intermediate / 128 - 1) + " groups of 128 columns");
+      }
     }
     stats.layers = cfg.layers;
     stats.local_layers = cfg.n_local;
@@ -295,10 +305,10 @@ struct EngineModel::Impl {
     if (nsides == 2) {
       const size_t bytes = static_cast<size_t>(rows_max) * static_cast<size_t>(cfg.hidden) * sizeof(bf16);
       for (int s = 0; s < 2; ++s) {
-        hand_h[s] = static_cast<bf16 *>(std::aligned_alloc(4096, (bytes + 4095) / 4096 * 4096));
+        hand_h[s] = static_cast<bf16 *>(sides[0].fab->alloc_host(bytes));
         if (df)
           for (int l = 0; l < split; ++l)
-            if (feat_of[static_cast<size_t>(l)] >= 0) tap_h[s].push_back(static_cast<bf16 *>(std::aligned_alloc(4096, (bytes + 4095) / 4096 * 4096)));
+            if (feat_of[static_cast<size_t>(l)] >= 0) tap_h[s].push_back(static_cast<bf16 *>(sides[0].fab->alloc_host(bytes)));
       }
       worker = std::make_unique<Worker>();
       worker->start();
@@ -315,10 +325,6 @@ struct EngineModel::Impl {
       } catch (...) {
       }
       worker.reset();
-    }
-    for (int s = 0; s < 2; ++s) {
-      std::free(hand_h[s]);
-      for (bf16 *t : tap_h[s]) std::free(t);
     }
   }
   template <class T>
@@ -380,6 +386,29 @@ struct EngineModel::Impl {
         const bool mine = sp.layer >= 0 ? side_of(sp.layer) == sd
                                         : key == "embed" ? (sd == 0 || (sd == ds && !opts.drafter_dir.empty())) : sd == ds;
         if (mine) part.push_back(sp);
+        // the split MLP: this side's part of every layer's gate | up rows and down columns
+        if (tp_far && sp.layer >= 0 && (key.ends_with(".mlp_gu") || key.ends_with(".mlp_down"))) {
+          const bool own = side_of(sp.layer) == sd;
+          const int64_t c0 = own ? 0 : tp_own, cn = own ? tp_own : tp_far;
+          const std::string P = "l" + std::to_string(sp.layer) + ".";
+          model::DenseSpec t = sp;
+          t.append.clear();
+          if (key.ends_with(".mlp_down")) {
+            t.split = model::DenseSpec::Split::replicate;
+            t.col_first = c0, t.col_count = cn;
+            t.key = P + "td";
+            part.push_back(t);
+          } else {
+            t.split = model::DenseSpec::Split::rows;
+            t.row_ranges = {{c0, c0 + cn}};
+            t.key = P + "tg";
+            part.push_back(t);
+            if (sp.append.size() != 1) fail("the split MLP expects [gate | up] as one appended matrix");
+            t.name = sp.append[0];
+            t.key = P + "tu";
+            part.push_back(t);
+          }
+        }
       }
       sides[sd].dense = std::make_unique<load::DenseStore>(*sides[sd].fab);
       sides[sd].dense->load(ck, part, opts.threads);
@@ -404,6 +433,13 @@ struct EngineModel::Impl {
       w.post_attn = raw_of(sd, (P + "post_attn").c_str());
       w.pre_ffn = raw_of(sd, (P + "pre_ffn").c_str());
       w.post_ffn = raw_of(sd, (P + "post_ffn").c_str());
+      if (tp_far)
+        for (int f = 0; f < 2; ++f) {
+          const int ts = f ? 1 - sd : sd;
+          w.tg[f] = w4_of(ts, (P + "tg").c_str());
+          w.tu[f] = w4_of(ts, (P + "tu").c_str());
+          w.td[f] = w4_of(ts, (P + "td").c_str());
+        }
     }
     std::vector<float> inv(static_cast<size_t>(cfg.head_dim / 2));
     for (int j = 0; j < cfg.head_dim / 2; ++j)
@@ -464,6 +500,11 @@ struct EngineModel::Impl {
       s.o_f = alloc<float>(sd, R * D);
       s.gu_f = alloc<float>(sd, R * 2 * I);
       s.pos_word_d = alloc<int32_t>(sd, 1);
+      if (tp_far) {
+        s.o2_f = alloc<float>(sd, 32 * static_cast<size_t>(D));
+        s.x_h = static_cast<bf16 *>(s.fab->alloc_host(32 * static_cast<size_t>(D) * sizeof(bf16)));
+        s.o_h = static_cast<float *>(s.fab->alloc_host(32 * static_cast<size_t>(D) * sizeof(float)));
+      }
     }
     const int ls = nsides - 1;
     logits_d = alloc<float>(ls, static_cast<size_t>(V) * static_cast<size_t>(seg_rows));
@@ -656,12 +697,35 @@ struct EngineModel::Impl {
       gpu::post_norm_add_norm(q, s.o_f, s.res, w.post_attn, D, cfg.post_norm_eps, rows, w.pre_ffn, cfg.rms_eps, s.xn, true);
       if (p0 == 0 && l == 0) tap(q, "res_post", s.res, static_cast<size_t>(rows) * D, true);
       if (pv) stage(q, kPNorm, ts);
+      if (tp_far && verifying && rows <= 32) {
+        // The MLP on both cards: this one on the first tp_own hidden columns, the other on the rest. Its input crosses
+        // (host) while this card starts; the other's partial sum comes back and is added before the norm.
+        Side &o = sides[1 - sd];
+        sycl::queue &oq = o.q();
+        const size_t xb = static_cast<size_t>(rows) * D * sizeof(bf16), ob = static_cast<size_t>(rows) * D * sizeof(float);
+        sycl::event ex = q.memcpy(s.x_h, s.xn, xb);
+        gemm(q, w.tg[0], s.xn, s.gu_f, rows);
+        gemm(q, w.tu[0], s.xn, s.gu_f + static_cast<size_t>(rows) * tp_own, rows);
+        gpu::swiglu2(q, s.gu_f, s.gu_f + static_cast<size_t>(rows) * tp_own, tp_own, rows, s.ffn_b);
+        gemm(q, w.td[0], s.ffn_b, s.o_f, rows);
+        ex.wait();
+        oq.memcpy(o.xn, s.x_h, xb);
+        gemm(oq, w.tg[1], o.xn, o.gu_f, rows);
+        gemm(oq, w.tu[1], o.xn, o.gu_f + static_cast<size_t>(rows) * tp_far, rows);
+        gpu::swiglu2(oq, o.gu_f, o.gu_f + static_cast<size_t>(rows) * tp_far, tp_far, rows, o.ffn_b);
+        gemm(oq, w.td[1], o.ffn_b, o.o_f, rows);
+        oq.memcpy(o.o_h, o.o_f, ob).wait();
+        q.memcpy(s.o2_f, o.o_h, ob);
+        gpu::add_part(q, s.o_f, s.o2_f, rows * D);
+        if (pv) stage(q, kPDown, ts);
+      } else {
       gemm(q, w.mlp_gu, s.xn, s.gu_f, rows);
       if (pv) stage(q, kPMlpGu, ts);
       gpu::swiglu(q, s.gu_f, I, rows, s.ffn_b);
       if (pv) stage(q, kPSwiglu, ts);
       gemm(q, w.mlp_down, s.ffn_b, s.o_f, rows);
       if (pv) stage(q, kPDown, ts);
+      }
       {
         const bool last = l + 1 == cfg.layers;
         if (!last && l + 1 == l1)  // the next layer is the other side's: its input norm runs there (back_begin)

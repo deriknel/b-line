@@ -143,6 +143,9 @@ struct DenseSpec {
   // taken, in order, as one matrix of their total count, split over the cards in contiguous 1/cards (the total must
   // divide by the cards). Empty = every row.
   std::vector<std::pair<int64_t, int64_t>> row_ranges;
+  // Split:replicate / a rows split of one card: only columns [col_first, col_first + col_count) of the source (w4: k
+  // elements, whole 128-k groups). 0 = every column.
+  int64_t col_first = 0, col_count = 0;
   std::string key;  // the store's name for it (empty = name): one tensor stored twice under two names
   bool w4_mse = false;  // w4r: the scale by an MSE clip search (alpha 0.70..1.0 of the RTN scale), not plain RTN
   // w4r: each row's 128-k blocks rotated by the normalised Hadamard H128 before RTN (kernels::hadamard128_bf16_row);

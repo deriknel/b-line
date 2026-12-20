@@ -296,6 +296,13 @@ void DenseStore::load(const model::Checkpoint &ck, const std::vector<DenseSpec> 
           it.src_rows = {{0, d0}};
           it.cols = cols_all;
       }
+      if (sp.col_count > 0) {  // a column range of the whole k
+        if (sp.split == DenseSpec::Split::cols || sp.col_first < 0 || sp.col_first + sp.col_count > cols_all || sp.col_first % kernels::kW4Group ||
+            sp.col_count % kernels::kW4Group)
+          throw std::runtime_error("dense store: " + sp.name + ": a column range is whole 128-k groups of an unsplit k");
+        it.cols = sp.col_count;
+        it.col0 = sp.col_first;
+      }
       it.src_t.assign(it.src_rows.size(), &t);
       if (w4 || w4d) it.src_s.assign(it.src_rows.size(), &ck.at(w4_scale_name(sp.name, layout)));
       if ((w4 || w4d) && layout == W4L::gptq) it.src_z.assign(it.src_rows.size(), &ck.at(w4_zeros_name(sp.name)));

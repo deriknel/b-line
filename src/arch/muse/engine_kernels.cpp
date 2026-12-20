@@ -363,6 +363,23 @@ void swiglu(sycl::queue &q, const float *gu, int inter, int rows, bf16 *h) {
   });
 }
 
+namespace {
+class SwiGlu2K;
+class AddPartK;
+}
+void swiglu2(sycl::queue &q, const float *g_in, const float *u_in, int inter, int rows, bf16 *h) {
+  const int64_t total = static_cast<int64_t>(inter) * rows;
+  q.parallel_for<SwiGlu2K>(sycl::range<1>(static_cast<size_t>(total)), [=](sycl::id<1> id) {
+    const int64_t i = static_cast<int64_t>(id[0]);
+    const float g = bf16_round(g_in[i]);
+    const float u = bf16_round(u_in[i]);
+    h[i] = f2b(bf16_round(g * sigmoidf(g)) * u);
+  });
+}
+sycl::event add_part(sycl::queue &q, float *o, const float *part, int n) {
+  return q.parallel_for<AddPartK>(sycl::range<1>(static_cast<size_t>(n)), [=](sycl::id<1> id) { o[id[0]] += part[id[0]]; });
+}
+
 void softcap(sycl::queue &q, float *logits, int n, float mult, float cap) {
   q.parallel_for<SoftcapK>(sycl::range<1>(static_cast<size_t>(n)), [=](sycl::id<1> id) {
     const int64_t i = static_cast<int64_t>(id[0]);
