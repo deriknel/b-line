@@ -70,6 +70,15 @@ class Backend final : public serve::Backend {
                    static_cast<double>(EngineModel::snapshot_bytes(c, eo.prefill_chunk)) / 1048576.0, o.prefix_mark_min);
     else
       std::fprintf(stderr, "server: prefix cache off\n");
+    // --kv-spill-dir / --kv-spill-gib: a directory that will not open is not fatal, the server runs without the tier
+    if (!o.kv_spill_dir.empty()) {
+      std::string serr;
+      if (model_->spill_init(o.kv_spill_dir, static_cast<uint64_t>(o.kv_spill_gib * 1073741824.0), &serr))
+        std::fprintf(stderr, "server: Tier-2 KV spill on: %s (%s); a sequence of 100,000 tokens is %.2f GiB\n", o.kv_spill_dir.c_str(), serr.c_str(),
+                     static_cast<double>(model_->spill_record_bytes(100000)) / 1073741824.0);
+      else
+        std::fprintf(stderr, "server: Tier-2 KV spill OFF (%s): the prefix cache on the card is the only tier\n", serr.c_str());
+    }
   }
   core::StepModel &step_model() override { return *model_; }
   int64_t vocab() const override { return model_->vocab(); }
