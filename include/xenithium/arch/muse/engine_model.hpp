@@ -19,6 +19,10 @@ namespace xenithium {
 class Fabric;
 }
 
+namespace xenithium::arch {
+class VisionStore;
+}
+
 namespace xenithium::arch::muse {
 
 struct EngineOptions {
@@ -71,6 +75,9 @@ class EngineModel final : public core::StepModel {
   std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override;
   void verify(const std::vector<SpecSeg> &segs) override;
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override;
+  // Image input: prompt ids from the vocabulary's end on name rows of the store (the server's image ids). Without a
+  // store such an id is refused.
+  void set_vision(arch::VisionStore *store);
   // Tier-2 spill (--kv-spill-dir). A record is a snapshot's whole sequence state: the sliding layers' rings and the
   // drafter's as the snapshot holds them, and the full-context layers' pages below its position, which the slot still
   // holds when the engine asks (a slot owns its KV, so there is no separate page image: kv_spill stays the default).

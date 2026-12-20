@@ -27,6 +27,7 @@
 #include "xenithium/arch/common/dflash.hpp"
 #include "xenithium/arch/common/lm_mat.hpp"
 #include "xenithium/arch/muse/arch.hpp"
+#include "xenithium/arch/common/vision.hpp"
 #include "xenithium/model/kv_spill.hpp"
 #include "xenithium/kernels/attention/gqa.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
@@ -78,6 +79,11 @@ struct EngineModel::Impl {
   bf16 *res = nullptr, *xn = nullptr, *q_b = nullptr, *attn_b = nullptr, *ffn_b = nullptr;
   float *q_f = nullptr, *k_f = nullptr, *v_f = nullptr, *gate_f = nullptr, *o_f = nullptr, *gu_f = nullptr, *logits_d = nullptr;
   int32_t *ids_d = nullptr;
+  // image input: the store, and per row of a call the store row it reads in place of an embedding (-1 = a token)
+  arch::VisionStore *vis = nullptr;
+  int32_t *vid_d = nullptr;
+  std::vector<int32_t> ids_h, vid_h;
+  bool has_image = false;
   std::vector<float> row_host;
   int64_t pos = 0;
   int32_t last_pick = -1;
@@ -308,6 +314,7 @@ struct EngineModel::Impl {
     gu_f = alloc<float>(R * 2 * I);
     logits_d = alloc<float>(static_cast<size_t>(V) * static_cast<size_t>(seg_rows));
     ids_d = alloc<int32_t>(R);
+    vid_d = alloc<int32_t>(R);
     pos_word_d = alloc<int32_t>(1);
     row_host.assign(static_cast<size_t>(V) * static_cast<size_t>(seg_rows), 0.0f);
     picks_h.assign(static_cast<size_t>(seg_rows), -1);
@@ -398,6 +405,10 @@ struct EngineModel::Impl {
     auto ts = t_run;
     const bool pv = prof >= 2 && verifying;
     gpu::embed_norm(q, embed, ids_d, rows, cfg.rms_eps, res);
+    if (has_image) {
+      q.memcpy(vid_d, vid_h.data(), static_cast<size_t>(rows) * sizeof(int32_t));
+      gpu::embed_overlay(q, vid_d, rows, D, vis->pool(card), res);
+    }
     if (pos == 0) tap("embed", res, static_cast<size_t>(rows) * D, true);
     // xn = the layer's input norm of res: layer 0's here, every later one (and the final norm) in the launch that adds
     // the layer before's MLP to res (post_norm_add_norm: the two launches' bits in one)
@@ -754,6 +765,8 @@ bool EngineModel::snap_restore_disk(int slot, uint64_t key) {
   return true;
 }
 
+void EngineModel::set_vision(arch::VisionStore *store) { impl_->vis = store; }
+
 void EngineModel::begin(int slot) {
   if (slot != 0) fail("slot " + std::to_string(slot) + " (one slot)");
   impl_->prof_print();
@@ -767,11 +780,29 @@ void EngineModel::prefill(int slot, const int32_t *tokens, int n, int32_t next) 
   (void)next;
   if (slot != 0) fail("slot " + std::to_string(slot) + " (one slot)");
   if (n < 1 || n > impl_->rows_max) fail("prefill rows " + std::to_string(n) + " outside 1.." + std::to_string(impl_->rows_max));
-  for (int i = 0; i < n; ++i)
-    if (tokens[i] < 0 || tokens[i] >= impl_->cfg.vocab) fail("token id out of range: " + std::to_string(tokens[i]));
+  Impl &m = *impl_;
+  const int32_t V = static_cast<int32_t>(m.cfg.vocab);
+  bool image = false;
+  for (int i = 0; i < n; ++i) {
+    if (tokens[i] < 0 || (tokens[i] >= V && !m.vis)) fail("token id out of range: " + std::to_string(tokens[i]));
+    image = image || tokens[i] >= V;
+  }
   check_context(impl_->pos, n, impl_->max_ctx);
   impl_->vrows = 0;
-  impl_->run(tokens, n);
+  if (image) {  // the store encodes the images these ids name (once each) and answers vocab + its row per id
+    m.ids_h.resize(static_cast<size_t>(n)), m.vid_h.resize(static_cast<size_t>(n));
+    m.vis->prepare(tokens, n, m.ids_h.data());
+    for (int i = 0; i < n; ++i) {
+      const int32_t t = m.ids_h[static_cast<size_t>(i)];
+      m.vid_h[static_cast<size_t>(i)] = t >= V ? t - V : -1;
+      if (t >= V) m.ids_h[static_cast<size_t>(i)] = 0;  // the embedding read of that row is overwritten
+    }
+    m.has_image = true;
+    impl_->run(m.ids_h.data(), n);
+    m.has_image = false;
+  } else {
+    impl_->run(tokens, n);
+  }
   if (impl_->df) {  // every row of the call into the drafter's context
     impl_->df->prefill_ctx(n, impl_->pos, 0, {arch::DFlash::Lend{impl_->lend_t, impl_->lend_tn, impl_->lend_part, impl_->lend_ykv, nullptr}}, impl_->pf_parity);
     impl_->pf_parity ^= 1;

@@ -28,6 +28,9 @@ struct W4E {
 void embed_norm(sycl::queue &q, const W4E &embed, const int32_t *ids, int rows, float eps, bf16 *res);
 // out[row] = embed row ids[row] dequantised from W4, no norm (the drafter's block rows read the raw table). Submits only.
 sycl::event embed_rows(sycl::queue &q, const W4E &embed, const int32_t *ids, int rows, bf16 *out);
+// Image rows: where vid[row] >= 0, res's row becomes row vid[row] of pool ([.][D] bf16, the image encoder's output,
+// already normed as an embedding is).
+sycl::event embed_overlay(sycl::queue &q, const int32_t *vid, int rows, int D, const void *pool, bf16 *res);
 
 // out[row] = bf16(y * gain + y) (centered, 1 + w) or bf16(y * gain) (plain), y = x * rsqrt(mean(x^2) + eps).
 void rmsnorm_rows(sycl::queue &q, const bf16 *x, const bf16 *gain, int n, float eps, int rows, bf16 *out, bool centered);

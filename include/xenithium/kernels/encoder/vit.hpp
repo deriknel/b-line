@@ -43,5 +43,8 @@ enum class VitAct : int { none = 0, gelu_tanh = 1, gelu_erf = 2 };
 sycl::event vit_linear(sycl::queue &q, int m, int n, int k, const vit_bf16 *a, int lda, const vit_bf16 *w, const vit_bf16 *bias, VitAct act,
                        const vit_bf16 *res, vit_bf16 *out, int ldo);
 sycl::event vit_attention(sycl::queue &q, int seq, int heads, int hd, const vit_bf16 *qkv, const float *scale, vit_bf16 *o);
+// The same for query rows [q0, q0 + qn) only, against all seq keys: o's rows [q0, q0 + qn). A caller that walks the
+// rows in parts holds qn x seq scores at a time instead of seq x seq (a 16,384-patch image: 1.6 GiB a part of 1,024).
+sycl::event vit_attention_rows(sycl::queue &q, int seq, int q0, int qn, int heads, int hd, const vit_bf16 *qkv, const float *scale, vit_bf16 *o);
 
 }  // namespace xenithium::kernels
