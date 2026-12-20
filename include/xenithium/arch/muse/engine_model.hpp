@@ -8,7 +8,9 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
+#include <vector>
 
 #include "xenithium/arch/muse/config.hpp"
 #include "xenithium/core/batch_engine.hpp"
@@ -23,6 +25,11 @@ struct EngineOptions {
   int64_t context = 8192;    // KV rows: the 13 global layers hold context rows, the 39 sliding layers a 2048 ring
   int prefill_chunk = 256;   // prompt rows per prefill call
   int threads = 16;          // loader threads
+  // The DFlash 2 drafter (Muse-Glimmer-1.5-30B-assistant, a `DFlash2DraftModel` checkpoint); empty = none.
+  std::string drafter_dir;
+  int drafter_dense_bytes = 4;  // arch::DFlashOptions::dense_bytes: 1 int8, 2 bf16, 4 int4 by round-to-nearest at load
+  int seg_rows = 8;             // rows of one verify (the fed token + its drafts): 8 or 16
+  double drafter_cut = 0.02;    // DFlashOptions::conf_cut
   int snapshots = 0;         // prefix-cache snapshots (each a copy of the sliding layers' KV rings, on the card)
   bool quiet = false;
 };
@@ -47,7 +54,7 @@ class EngineModel final : public core::StepModel {
   int slots() const override { return 1; }
   int64_t capacity() const override;
   int64_t vocab() const override;
-  int max_rows() const override { return 1; }
+  int max_rows() const override;
   int prefill_chunk() const override;
   void begin(int slot) override;
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override;
@@ -56,6 +63,13 @@ class EngineModel final : public core::StepModel {
   void step(const std::vector<int> &slots, const int32_t *tokens) override;
   void picks(int rows, int32_t *out) override;
   void logits(int rows, std::vector<float> &out) override;
+  // Speculative decoding with the drafter: one sequence, chains (no trees).
+  int draft_depth(int sequences) const override;
+  int64_t kv_ahead(int depth) const override { return 1 + depth; }
+  bool verifies_trees(std::span<const int>, std::span<const int>) const override { return false; }
+  std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override;
+  void verify(const std::vector<SpecSeg> &segs) override;
+  std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override;
   // The prefix cache. A sequence's state outside the global layers' KV pages is the sliding layers' rings, which
   // later tokens overwrite; a snapshot is a copy of them at a position.
   int snap_capacity() const override;
@@ -67,6 +81,8 @@ class EngineModel final : public core::StepModel {
   int snap_align() const override { return 64; }
   // Bytes of one snapshot at this prefill chunk (the rings of every sliding layer, K and V).
   static int64_t snapshot_bytes(const Config &c, int prefill_chunk);
+  int64_t drafter_snapshot_bytes() const;  // a snapshot's drafter rings (0 without a drafter)
+  size_t drafter_bytes() const;            // the drafter's weights, rings and scratch on the card
 
   int64_t position() const;
 

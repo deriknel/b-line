@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <string>
 
@@ -22,9 +23,10 @@ void check(const serve::Options &o) {
   if (o.tp != 1 || o.card != 0) throw serve::OptionError("Muse runs on one card: use --tp 1 --card 0 (TP2 is a later step)");
   if (o.kv != "bf16") throw serve::OptionError("Muse serves --kv bf16 KV only for now (int8 KV for 1M context is the follow-up)");
   if (o.slots != 1) throw serve::OptionError("Muse currently serves --slots 1 only");
-  // (--drafter defaults to 1 for the MTP-carrying archs; Muse has none and ignores it)
-  if (o.vision || !o.drafter_model.empty() || !o.mtp.empty())
-    throw serve::OptionError("Muse is text only and has no drafter wired (no vision, no DFlash-2/MTP)");
+  // (--drafter defaults to 1 for the MTP-carrying archs; Muse has no MTP layer and ignores it. --drafter-model: the
+  // DFlash 2 checkpoint, Muse-Glimmer-1.5-30B-assistant)
+  if (o.vision || !o.mtp.empty()) throw serve::OptionError("Muse is text only and has no MTP drafter (--drafter-model takes its DFlash 2 drafter)");
+  if (o.seg_rows != 8 && o.seg_rows != 16) throw serve::OptionError("Muse verifies --seg-rows 8 or 16");
   if (o.context < 2 || o.context > 1048576) throw serve::OptionError("Muse context must be 2..1048576");
 }
 
@@ -34,6 +36,14 @@ int chunk_of(const serve::Options &o) { return o.prefill_chunk > 0 ? std::min(o.
 int snapshots(const serve::Options &o, const Config &c) {
   if (!o.prefix_cache) return 0;
   return static_cast<int>(std::min(8.0, o.prefix_cache_gib * 1073741824.0 / static_cast<double>(EngineModel::snapshot_bytes(c, chunk_of(o)))));
+}
+
+// Rows of one verify with a drafter. XEN_MUSE_SEG_ROWS (8 or 16) overrides: a verify of 9-16 rows reads each
+// zero-point matrix in two launches, so 8 is the default until 16 is measured to pay.
+int seg_rows(const serve::Options &o) {
+  if (const char *e = std::getenv("XEN_MUSE_SEG_ROWS")) return std::atoi(e) >= 16 ? 16 : 8;
+  (void)o;
+  return 8;
 }
 
 class Backend final : public serve::Backend {
@@ -47,7 +57,14 @@ class Backend final : public serve::Backend {
     eo.threads = o.threads;
     const Config c = Config::load(o.model_dir);
     eo.snapshots = snapshots(o, c);
+    eo.drafter_dir = o.drafter_model;
+    eo.drafter_dense_bytes = o.drafter_int4 ? 4 : 1;
+    eo.seg_rows = seg_rows(o);
+    eo.drafter_cut = o.drafter_cut;
     model_ = std::make_unique<EngineModel>(*fab_, o.model_dir, eo);
+    if (!eo.drafter_dir.empty())
+      std::fprintf(stderr, "server: drafter %s: DFlash 2, %s matrices, %.2f GiB on the card, up to %d drafts per step\n", eo.drafter_dir.c_str(),
+                   o.drafter_int4 ? "int4" : "int8", static_cast<double>(model_->drafter_bytes()) / 1073741824.0, model_->draft_depth(1));
     if (eo.snapshots > 0)
       std::fprintf(stderr, "server: prefix cache on: up to %d snapshots of %.1f MiB on the card (the sliding layers' KV rings), mark from %d tokens\n", eo.snapshots,
                    static_cast<double>(EngineModel::snapshot_bytes(c, eo.prefill_chunk)) / 1048576.0, o.prefix_mark_min);

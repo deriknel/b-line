@@ -26,6 +26,8 @@ struct W4E {
 
 // res[row] = weight-less RMSNorm(embed row ids[row] dequantised from W4), bf16 [rows][k].
 void embed_norm(sycl::queue &q, const W4E &embed, const int32_t *ids, int rows, float eps, bf16 *res);
+// out[row] = embed row ids[row] dequantised from W4, no norm (the drafter's block rows read the raw table). Submits only.
+sycl::event embed_rows(sycl::queue &q, const W4E &embed, const int32_t *ids, int rows, bf16 *out);
 
 // out[row] = bf16(y * gain + y) (centered, 1 + w) or bf16(y * gain) (plain), y = x * rsqrt(mean(x^2) + eps).
 void rmsnorm_rows(sycl::queue &q, const bf16 *x, const bf16 *gain, int n, float eps, int rows, bf16 *out, bool centered);

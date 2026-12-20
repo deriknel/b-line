@@ -77,6 +77,17 @@ void embed_norm(sycl::queue &q, const W4E &embed, const int32_t *ids, int rows, 
   });
 }
 
+namespace {
+class EmbedRowsK;
+}
+sycl::event embed_rows(sycl::queue &q, const W4E &embed, const int32_t *ids, int rows, bf16 *out) {
+  const int D = embed.k;
+  return q.parallel_for<EmbedRowsK>(sycl::range<2>(static_cast<size_t>(rows), static_cast<size_t>(D)), [=](sycl::id<2> id) {
+    const int row = static_cast<int>(id[0]), j = static_cast<int>(id[1]);
+    out[static_cast<size_t>(row) * D + j] = f2b(w4_value(embed, ids[row], j));
+  });
+}
+
 // ---- RMSNorm rows / post-norm add -------------------------------------------------------------------------------
 namespace {
 class RmsRowsK;
