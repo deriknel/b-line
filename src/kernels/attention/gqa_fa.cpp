@@ -140,7 +140,8 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
   const int32_t *pages0 = c.pages, *slot_w = g_fa_dec.slot_word, *tree_rec = g_fa_dec.tree_rec;
   const int slot_pg = g_fa_dec.slot_pages;
   const int win = FL ? s.window : 0, ring = FL ? c.ring_pages : 0;
-  const int W = blocks * hkv, tail = FL ? 0 : tp.tail, split = tail ? tp.split : 1, whole = W - tail;
+  // (FL with sinks: whole groups only, the sink's term is the finish's; a window alone splits like the full context)
+  const int W = blocks * hkv, tail = FL && sinks ? 0 : tp.tail, split = tail ? tp.split : 1, whole = W - tail;
   float *tbuf = tp.buf;
   const int32_t *sel_pages = SEL ? sets->pages : nullptr, *sel_counts = SEL ? sets->counts : nullptr;  // [block][kv head]..., as g below
   constexpr int kPart = 8 * kD + 16;  // floats per item's partial: o [dc][row][16], m [8], l [8]
@@ -172,10 +173,10 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
           walk = trained.pages + static_cast<size_t>(blk) * trained.pitch;
           ntiles = trained.counts[blk];
         }
-        if (part) {  // this unit's contiguous share of the block's walk
-          const int nt_all = ntiles;
-          tlo = nt_all * sp / split;
-          ntiles = nt_all * (sp + 1) / split;
+        if (part) {  // this unit's contiguous share of the block's walk (FL: of the tiles from the window's first on)
+          const int lo = tlo, span = ntiles - lo;
+          tlo = lo + span * sp / split;
+          ntiles = lo + span * (sp + 1) / split;
         }
         auto tile_at = [&](int w) SYCL_ESIMD_FUNCTION {
           if constexpr (SEL || TRAINED) {
@@ -777,11 +778,11 @@ sycl::event gqa_attn_fa_muse(sycl::queue &q, const GqaShape &s, int m, const Gqa
   if (windowed && (s.window <= 0 || c.ring_pages < (s.window + m - 2) / kTile + 2))
     throw std::invalid_argument("gqa_attn_fa_muse: a windowed layer needs its window and a ring of window + rows pages");
   constexpr int G = 16, QB = 16;
-  // The tail split is the full-context bodies' (attn_fa forces tail = 0 for FL): a windowed layer runs whole groups,
-  // and fa_tail_plan must not be followed by a merge over a tail buffer that was never written.
-  if (windowed) return attn_fa<QsaKv::bf16, G, QB, true, 0, 128, true>(q, s, m, c, pos_word, nullptr, 0, qb, attn, nullptr, FaTail{});
+  // The tail split on both: a windowed layer's units share the tiles of its window (a decode step's two work-groups
+  // would otherwise walk the window's 33 tiles one after the other while 30 cores idle).
   const FaTail tp = fa_tail_plan<(QB / 8) * G>(q, (m + QB - 1) / QB * s.hkv());
-  sycl::event e = attn_fa<QsaKv::bf16, G, QB, true, 0, 128, false>(q, s, m, c, pos_word, nullptr, 0, qb, attn, nullptr, tp);
+  sycl::event e = windowed ? attn_fa<QsaKv::bf16, G, QB, true, 0, 128, true>(q, s, m, c, pos_word, nullptr, 0, qb, attn, nullptr, tp)
+                           : attn_fa<QsaKv::bf16, G, QB, true, 0, 128, false>(q, s, m, c, pos_word, nullptr, 0, qb, attn, nullptr, tp);
   if (tp.tail) e = attn_fa_merge<G, QB, 128>(q, s, m, pos_word, nullptr, 0, attn, tp);
   return e;
 }
