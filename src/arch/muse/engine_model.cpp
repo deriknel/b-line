@@ -12,6 +12,8 @@
 // partials are summed on the two-card wire (kernels/comm/wire.hpp pair_reduce_rows); attention splits the q / kv heads
 // (16 q + 1 kv head per card), the residual and the norms are replicated on both cards.
 #include "xenithium/arch/muse/engine_model.hpp"
+
+#include <limits>
 #include "xenithium/arch/muse/vision.hpp"
 
 #include <sycl/sycl.hpp>
@@ -310,6 +312,7 @@ struct EngineModel::Impl {
           kernels::w4a16_pf_a8_reserve(fab.compute(static_cast<size_t>(c)), rows_max, std::max({cfg.hidden, cfg.heads * cfg.head_dim, cfg.intermediate}));
     }
     kv_alloc();
+    snaps.resize(static_cast<size_t>(row_split ? 0 : std::max(0, opts.snapshots)));
     scratch_alloc();
     if (C > 1) wire_init();
     if (!row_split) cands = std::make_unique<arch::HeadCands>(fab, cfg.vocab / C, wide_tree_rows);
@@ -1023,6 +1026,59 @@ struct EngineModel::Impl {
                  dflash->config().block, drafter_depth_max, nf, opts.drafter_dense_bytes, opts.drafter_tree, dop.tree_wide, dop.vocab);
   }
 
+  // ---- the prefix cache (snapshots) ---------------------------------------------------------------------------------
+  struct Snap {
+    int slot = 0;
+    int64_t pos = 0;             // 0 = free
+    std::vector<char *> rings;   // [card]: the slot's sliding-layer KV (kv_pieces' order)
+    std::vector<char *> draft;   // [card]: its drafter rings
+  };
+  std::vector<Snap> snaps;
+  // Slot `slot`'s part of layer l's KV on card c, `pages` pages from its first: fn(pointer, bytes) per buffer (K, V and,
+  // for int8 / int4, their per-token scales). The buffers are [page][kv head][64 tokens], so a slot's pages are one range.
+  template <class F>
+  void kv_pieces(int c, int l, int slot, size_t pages, F &&fn) {
+    CardState &S = cs[static_cast<size_t>(c)];
+    const size_t L = static_cast<size_t>(l), th = size_t{64} * static_cast<size_t>(kv_heads_local()), hd = static_cast<size_t>(cfg.head_dim);
+    const size_t p0 = static_cast<size_t>(slot) * static_cast<size_t>(S.slot_pages[L]);
+    if (kv_i4) {
+      fn(static_cast<void *>(S.kv_k4[L] + p0 * th * hd / 2), pages * th * hd / 2);
+      fn(static_cast<void *>(S.kv_v4[L] + p0 * th * hd / 2), pages * th * hd / 2);
+      fn(static_cast<void *>(S.kv_ks4[L] + p0 * th * 2), pages * th * 2 * sizeof(uint32_t));
+      fn(static_cast<void *>(S.kv_vs4[L] + p0 * th * 2), pages * th * 2 * sizeof(uint32_t));
+    } else if (kv_i8) {
+      fn(static_cast<void *>(S.kv_k8[L] + p0 * th * hd), pages * th * hd);
+      fn(static_cast<void *>(S.kv_v8[L] + p0 * th * hd), pages * th * hd);
+      fn(static_cast<void *>(S.kv_ks[L] + p0 * th), pages * th * sizeof(float));
+      fn(static_cast<void *>(S.kv_vs[L] + p0 * th), pages * th * sizeof(float));
+    } else {
+      fn(static_cast<void *>(S.kv_k[L] + p0 * th * hd), pages * th * hd * sizeof(bf16));
+      fn(static_cast<void *>(S.kv_v[L] + p0 * th * hd), pages * th * hd * sizeof(bf16));
+    }
+  }
+  // A slot's rings on card c (every sliding layer's whole ring).
+  template <class F>
+  void ring_pieces(int c, int slot, F &&fn) {
+    for (int l = 0; l < cfg.layers; ++l)
+      if (const int rp = cs[static_cast<size_t>(c)].ring_pages[static_cast<size_t>(l)]) kv_pieces(c, l, slot, static_cast<size_t>(rp), fn);
+  }
+  size_t ring_bytes(int c) {
+    size_t n = 0;
+    ring_pieces(c, 0, [&](void *, size_t b) { n += b; });
+    return n;
+  }
+  size_t draft_bytes(int c) const { return dflash ? dflash->ring_slot_bytes(c) : 0; }
+  void copy_rings(int c, int slot, char *buf, bool save) {
+    sycl::queue &q = fab.compute(static_cast<size_t>(c));
+    q.wait_and_throw();
+    size_t at = 0;
+    ring_pieces(c, slot, [&](void *p, size_t b) {
+      if (save) q.memcpy(buf + at, p, b);
+      else q.memcpy(p, buf + at, b);
+      at += b;
+    });
+    q.wait_and_throw();
+  }
   // KV in the engine GQA page layout ([num_slots * slot_pages][kv_heads][64][head_dim] bf16 or int8): global layers
   // hold every page of the context per slot, sliding layers a ring of ring_pages = (window + rows - 2)/64 + 2 pages
   // per slot. TP2 weight split: each card holds its own kv head.
@@ -2462,6 +2518,71 @@ void EngineModel::logits(int rows, std::vector<float> &out) {
   }
   if (rows != 1) fail("logits: one row without a verify");
   out.assign(impl_->row_host.begin(), impl_->row_host.begin() + V);
+}
+
+// ---- the prefix cache --------------------------------------------------------------------------------------------
+int64_t EngineModel::snapshot_bytes(const Config &c, int prefill_chunk, const std::string &kv, int slots, bool drafter) {
+  const int64_t rows = std::max<int64_t>({1, std::min(2048, prefill_chunk), slots, drafter ? 16 : 1});  // the engine's rows_max
+  const int64_t ring_pages = (c.sliding_window + rows - 2) / 64 + 2;
+  const int64_t per_th = kv == "int4" ? c.head_dim / 2 + 8 : kv == "int8" ? c.head_dim + 4 : c.head_dim * 2;  // a token-head's K (or V)
+  return int64_t{c.n_local} * 2 * ring_pages * 64 * c.kv_heads * per_th;
+}
+int EngineModel::snap_capacity() const { return static_cast<int>(impl_->snaps.size()); }
+bool EngineModel::snap_live(int slot) const {
+  return slot >= 0 && slot < impl_->num_slots && snap_capacity() > 0 && impl_->pos[static_cast<size_t>(slot)] > 0;
+}
+void EngineModel::resume(int slot) {
+  if (!snap_live(slot)) fail("resume: no live sequence");
+  if (impl_->dflash) impl_->dflash->settle(slot, impl_->pos[static_cast<size_t>(slot)]);
+}
+int EngineModel::snap_save(int slot) {
+  Impl &m = *impl_;
+  if (slot < 0 || slot >= m.num_slots || m.pos[static_cast<size_t>(slot)] <= 0) fail("snap_save: no sequence on slot " + std::to_string(slot));
+  for (size_t id = 0; id < m.snaps.size(); ++id) {
+    Impl::Snap &s = m.snaps[id];
+    if (s.pos) continue;
+    s.rings.resize(static_cast<size_t>(m.C), nullptr);
+    s.draft.resize(static_cast<size_t>(m.C), nullptr);
+    if (m.dflash) m.dflash->settle(slot, std::numeric_limits<int64_t>::max());
+    for (int c = 0; c < m.C; ++c) {
+      const size_t cc = static_cast<size_t>(c);
+      if (!s.rings[cc]) s.rings[cc] = m.alloc<char>(c, m.ring_bytes(c));
+      m.copy_rings(c, slot, s.rings[cc], true);
+      if (m.dflash) {
+        if (!s.draft[cc]) s.draft[cc] = m.alloc<char>(c, m.draft_bytes(c));
+        sycl::queue &q = m.fab.compute(cc);
+        m.dflash->ring_copy(c, q, slot, s.draft[cc], true);
+        q.wait_and_throw();
+      }
+    }
+    s.slot = slot;
+    s.pos = m.pos[static_cast<size_t>(slot)];
+    return static_cast<int>(id);
+  }
+  return -1;
+}
+void EngineModel::snap_restore(int slot, int id) {
+  Impl &m = *impl_;
+  if (slot < 0 || slot >= m.num_slots || id < 0 || id >= snap_capacity()) fail("snap_restore: slot " + std::to_string(slot) + " id " + std::to_string(id));
+  const Impl::Snap &s = m.snaps[static_cast<size_t>(id)];
+  if (s.slot != slot || s.pos <= 0 || s.pos > m.pos[static_cast<size_t>(slot)])
+    fail("snap_restore: snapshot of slot " + std::to_string(s.slot) + " at " + std::to_string(s.pos) + ", slot " + std::to_string(slot) + " at " +
+         std::to_string(m.pos[static_cast<size_t>(slot)]));
+  if (m.dflash) m.dflash->settle(slot, 0);
+  for (int c = 0; c < m.C; ++c) {
+    m.copy_rings(c, slot, s.rings[static_cast<size_t>(c)], false);
+    if (m.dflash) {
+      sycl::queue &q = m.fab.compute(static_cast<size_t>(c));
+      m.dflash->ring_copy(c, q, slot, s.draft[static_cast<size_t>(c)], false);
+      q.wait_and_throw();
+    }
+  }
+  m.pos[static_cast<size_t>(slot)] = s.pos;
+  m.tree_parents_[static_cast<size_t>(slot)].clear();
+}
+void EngineModel::snap_free(int id) {
+  if (id < 0 || id >= snap_capacity()) fail("snap_free: id " + std::to_string(id));
+  impl_->snaps[static_cast<size_t>(id)].pos = 0;
 }
 
 void EngineModel::capture_enable(bool on) {
