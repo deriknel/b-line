@@ -98,6 +98,9 @@ class EngineModel final : public core::StepModel {
   int snap_capacity() const override;
   int snap_save(int slot) override;
   void snap_restore(int slot, int id) override;
+  // A request that shares a cached prefix with a busy slot continues a copy of it on another slot: the snapshot's
+  // rings and drafter rings, and the source slot's full-context pages below the snapshot's position.
+  void snap_fork(int dst, int src, int id) override;
   void snap_free(int id) override;
   bool snap_live(int slot) const override;
   void resume(int slot) override;
