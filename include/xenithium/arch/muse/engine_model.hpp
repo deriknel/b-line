@@ -35,6 +35,11 @@ struct EngineOptions {
   int seg_rows = 8;             // rows of one verify (the fed token + its drafts): 8 or 16
   double drafter_cut = 0.02;    // DFlashOptions::conf_cut
   int snapshots = 0;         // prefix-cache snapshots (each a copy of the sliding layers' KV rings, on the card)
+  // A second card (a one-card fabric of its own): the layers from `split` on run there, with the head and the drafter;
+  // a call's rows cross once through host memory and a prompt call is read by both cards at once, one call apart.
+  // The same bits as one card. split 0 = half the layers.
+  Fabric *fab2 = nullptr;
+  int split = 0;
   bool quiet = false;
 };
 
@@ -107,6 +112,8 @@ class EngineModel final : public core::StepModel {
   size_t drafter_bytes() const;            // the drafter's weights, rings and scratch on the card
 
   int64_t position() const;
+  int cards() const;        // 1, or 2 with EngineOptions::fab2
+  int split_layer() const;  // the first layer of the second card (the layer count on one card)
 
  private:
   struct Impl;

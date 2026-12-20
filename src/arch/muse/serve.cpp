@@ -96,7 +96,19 @@ class Backend final : public serve::Backend {
     if (const char *e = std::getenv("XEN_MUSE_DRAFTER_BYTES"); e && std::atoi(e) == 2) eo.drafter_dense_bytes = 2;
     eo.seg_rows = seg_rows(o);
     eo.drafter_cut = o.drafter_cut;
+    // XEN_MUSE_CARD2=<device>: a second card takes the layers from XEN_MUSE_SPLIT on (default half), the head and the
+    // drafter. No peer copies: a call's rows cross once through host memory.
+    if (const char *e = std::getenv("XEN_MUSE_CARD2"); e && *e) {
+      const int r = std::atoi(e);
+      if (r < 0 || static_cast<size_t>(r) >= loader_->size()) throw serve::OptionError("XEN_MUSE_CARD2: no such device");
+      fab2_ = std::make_unique<Fabric>(*loader_, std::vector<size_t>{static_cast<size_t>(r)}, false);
+      eo.fab2 = fab2_.get();
+      if (const char *sp = std::getenv("XEN_MUSE_SPLIT")) eo.split = std::atoi(sp);
+    }
     model_ = std::make_unique<EngineModel>(*fab_, o.model_dir, eo);
+    if (model_->cards() == 2)
+      std::fprintf(stderr, "server: two cards: layers 0-%d on the first, %d-%d, the head and the drafter on the second; a prompt is read by both at once\n",
+                   model_->split_layer() - 1, model_->split_layer(), model_->config().layers - 1);
     if (!eo.drafter_dir.empty())
       std::fprintf(stderr, "server: drafter %s: DFlash 2, %s matrices, %.2f GiB on the card, up to %d drafts per step\n", eo.drafter_dir.c_str(),
                    eo.drafter_dense_bytes == 2 ? "bf16" : o.drafter_int4 ? "int4" : "int8", static_cast<double>(model_->drafter_bytes()) / 1073741824.0, model_->draft_depth(1));
@@ -153,7 +165,7 @@ class Backend final : public serve::Backend {
 
  private:
   std::unique_ptr<l0::Loader> loader_;
-  std::unique_ptr<Fabric> fab_;
+  std::unique_ptr<Fabric> fab_, fab2_;
   std::unique_ptr<EngineModel> model_;
   std::unique_ptr<arch::VisionStore> vis_;
   std::unique_ptr<Media> hook_;

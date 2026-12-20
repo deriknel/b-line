@@ -13,6 +13,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -58,27 +63,115 @@ struct EngineModel::Impl {
   EngineStats stats;
   int64_t max_ctx = 8192;
   int rows_max = 256;
-  int card = 0;
+
+  // One card, or two: the layers below `split` on side 0 (with the embedding and the image rows), the rest on side 1
+  // (with the head and the drafter). Each side is a one-card fabric with its own store and scratch; a call's rows
+  // cross once, through host memory (no peer copies). A prompt call returns when side 0 is done with it and side 1
+  // reads it on a worker thread, so side 0 reads the next call's rows meanwhile.
+  struct Side {
+    Fabric *fab = nullptr;
+    std::unique_ptr<load::DenseStore> dense;
+    bf16 *res = nullptr, *xn = nullptr, *q_b = nullptr, *attn_b = nullptr, *ffn_b = nullptr;
+    float *q_f = nullptr, *k_f = nullptr, *v_f = nullptr, *gate_f = nullptr, *o_f = nullptr, *gu_f = nullptr;
+    float *inv_freq = nullptr;
+    int32_t *page_table = nullptr, *pos_word_d = nullptr;
+    bf16 *tap_d = nullptr;   // side 1: a side-0 feature row block on its way to the drafter
+    size_t ring_elems = 0;   // its sliding layers' rings (K and V)
+    sycl::queue &q() const { return fab->compute(0); }
+  };
+  Side sides[2];
+  int nsides = 1, split = 0;  // layers [0, split) on side 0
+  int side_of(int l) const { return l < split ? 0 : 1; }
+  Side &last() { return sides[nsides - 1]; }
+  // host staging of a call's rows between the sides, two sets (a prompt call's set is read while the next is written)
+  bf16 *hand_h[2] = {nullptr, nullptr};
+  std::vector<bf16 *> tap_h[2];  // per side-0 feature layer, in layer order
+  int pf_set = 0;
+
+  // The worker of side 1's part of a prompt call (and of a snapshot's side-1 copies): jobs run in order, one at a time.
+  struct Worker {
+    std::thread th;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::function<void()>> jobs;
+    bool busy = false, stop = false;
+    std::exception_ptr err;
+    void start() {
+      th = std::thread([this] {
+        std::unique_lock<std::mutex> lk(mu);
+        for (;;) {
+          cv.wait(lk, [this] { return stop || !jobs.empty(); });
+          if (jobs.empty()) return;
+          auto f = std::move(jobs.front());
+          jobs.pop_front();
+          busy = true;
+          lk.unlock();
+          try {
+            f();
+          } catch (...) {
+            lk.lock();
+            if (!err) err = std::current_exception();
+            lk.unlock();
+          }
+          lk.lock();
+          busy = false;
+          cv.notify_all();
+        }
+      });
+    }
+    void post(std::function<void()> f) {
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        jobs.push_back(std::move(f));
+      }
+      cv.notify_all();
+    }
+    // until every posted job has run; a job's error is thrown here once
+    void wait() {
+      std::unique_lock<std::mutex> lk(mu);
+      cv.wait(lk, [this] { return jobs.empty() && !busy; });
+      if (err) {
+        auto e = err;
+        err = nullptr;
+        std::rethrow_exception(e);
+      }
+    }
+    ~Worker() {
+      if (!th.joinable()) return;
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        stop = true;
+      }
+      cv.notify_all();
+      th.join();
+    }
+  };
+  std::unique_ptr<Worker> worker;
+  bool pf_open = false;  // prompt calls since the last sync (the profile's clock)
+  // Every entry but a prompt call and a snapshot's save / free waits for side 1 first.
+  void sync() {
+    if (worker) worker->wait();
+    if (pf_open) {
+      p_pf += ms_since(pf_t0);
+      pf_open = false;
+    }
+  }
 
   model::Checkpoint ck;
-  std::unique_ptr<load::DenseStore> dense;
-  W4E embed, head;
+  W4E embed, embed_d, head;  // embed_d: the embedding on the drafter's side
   struct LayerW {
     W4E q, k, v, gate, o, mlp_gu, mlp_down;
     const bf16 *in_norm = nullptr, *post_attn = nullptr, *pre_ffn = nullptr, *post_ffn = nullptr;
   };
   std::vector<LayerW> layers;
   const bf16 *final_norm = nullptr;
-  float *inv_freq = nullptr;
 
   std::vector<bf16 *> kv_k, kv_v;
   std::vector<int> ring_pages_, kv_pages_;
-  int32_t *page_table = nullptr, *pos_word_d = nullptr;
   int max_pages = 0;
 
-  bf16 *res = nullptr, *xn = nullptr, *q_b = nullptr, *attn_b = nullptr, *ffn_b = nullptr;
-  float *q_f = nullptr, *k_f = nullptr, *v_f = nullptr, *gate_f = nullptr, *o_f = nullptr, *gu_f = nullptr, *logits_d = nullptr;
-  int32_t *ids_d = nullptr;
+  float *logits_d = nullptr;  // the last side
+  int32_t *ids_d = nullptr;   // side 0
   // image input: the store, and per row of a call the store row it reads in place of an embedding (-1 = a token)
   arch::VisionStore *vis = nullptr;
   int32_t *vid_d = nullptr;
@@ -92,7 +185,7 @@ struct EngineModel::Impl {
   // allocated on first use and kept.
   struct Snap {
     int64_t pos = 0;
-    bf16 *rings = nullptr;
+    bf16 *rings[2] = {nullptr, nullptr};  // per side
     void *draft = nullptr;  // the drafter's context rings
   };
 
@@ -145,11 +238,13 @@ struct EngineModel::Impl {
   std::vector<Snap> snaps;
   size_t ring_elems = 0;
 
-  void copy_rings(bf16 *buf, bool save) {
-    sycl::queue &q = fab.compute(static_cast<size_t>(card));
-    q.wait_and_throw();
+  // side sd's rings <-> buf. Waits unless told not to (a snapshot during a prompt read only submits on side 0).
+  void copy_rings(int sd, bf16 *buf, bool save, bool wait = true) {
+    sycl::queue &q = sides[sd].q();
+    if (wait) q.wait_and_throw();
     size_t at = 0;
     for (int l = 0; l < cfg.layers; ++l) {
+      if (side_of(l) != sd) continue;
       const size_t n = static_cast<size_t>(ring_pages_[static_cast<size_t>(l)]) * 64 * cfg.kv_heads * cfg.head_dim;
       if (!n) continue;
       for (bf16 *kv : {kv_k[static_cast<size_t>(l)], kv_v[static_cast<size_t>(l)]}) {
@@ -158,12 +253,20 @@ struct EngineModel::Impl {
         at += n;
       }
     }
-    q.wait_and_throw();
+    if (wait) q.wait_and_throw();
   }
 
   Impl(Fabric &f, const std::string &dir, const EngineOptions &o) : fab(f), opts(o), ck(model::Checkpoint::open(dir, false)) {
     model_dir = dir;
     cfg = Config::load(dir);
+    sides[0].fab = &fab;
+    split = cfg.layers;
+    if (opts.fab2) {
+      nsides = 2;
+      sides[1].fab = opts.fab2;
+      split = opts.split > 0 ? opts.split : cfg.layers / 2;
+      if (split < 1 || split >= cfg.layers) fail("the second card takes layers from 1.." + std::to_string(cfg.layers - 1) + " (split " + std::to_string(split) + ")");
+    }
     stats.layers = cfg.layers;
     stats.local_layers = cfg.n_local;
     stats.global_layers = cfg.n_global;
@@ -184,18 +287,46 @@ struct EngineModel::Impl {
     kv_alloc();
     scratch_alloc();
     if (!opts.drafter_dir.empty()) drafter_load(dir);
-    for (int l = 0; l < cfg.layers; ++l) ring_elems += static_cast<size_t>(ring_pages_[static_cast<size_t>(l)]) * 64 * cfg.kv_heads * cfg.head_dim * 2;
+    for (int l = 0; l < cfg.layers; ++l) {
+      const size_t n = static_cast<size_t>(ring_pages_[static_cast<size_t>(l)]) * 64 * cfg.kv_heads * cfg.head_dim * 2;
+      ring_elems += n;
+      sides[side_of(l)].ring_elems += n;
+    }
+    if (nsides == 2) {
+      const size_t bytes = static_cast<size_t>(rows_max) * static_cast<size_t>(cfg.hidden) * sizeof(bf16);
+      for (int s = 0; s < 2; ++s) {
+        hand_h[s] = static_cast<bf16 *>(std::aligned_alloc(4096, (bytes + 4095) / 4096 * 4096));
+        if (df)
+          for (int l = 0; l < split; ++l)
+            if (feat_of[static_cast<size_t>(l)] >= 0) tap_h[s].push_back(static_cast<bf16 *>(std::aligned_alloc(4096, (bytes + 4095) / 4096 * 4096)));
+      }
+      worker = std::make_unique<Worker>();
+      worker->start();
+    }
     snaps.resize(static_cast<size_t>(std::max(0, opts.snapshots)));
     stats.kv_bytes = 0;
     for (size_t l = 0; l < kv_pages_.size(); ++l) stats.kv_bytes += static_cast<int64_t>(kv_pages_[l]) * 64 * cfg.kv_heads * cfg.head_dim * 2 * 2;
   }
 
-  template <class T>
-  T *alloc(size_t n) {
-    return static_cast<T *>(fab.alloc(static_cast<size_t>(card), std::max<size_t>(n * sizeof(T), 4096)));
+  ~Impl() {
+    if (worker) {
+      try {
+        worker->wait();
+      } catch (...) {
+      }
+      worker.reset();
+    }
+    for (int s = 0; s < 2; ++s) {
+      std::free(hand_h[s]);
+      for (bf16 *t : tap_h[s]) std::free(t);
+    }
   }
-  W4E w4_of(const char *key) const {
-    const auto &dt = dense->at(card, key);
+  template <class T>
+  T *alloc(int sd, size_t n) {
+    return static_cast<T *>(sides[sd].fab->alloc(0, std::max<size_t>(n * sizeof(T), 4096)));
+  }
+  W4E w4_of(int sd, const char *key) const {
+    const auto &dt = sides[sd].dense->at(0, key);
     const load::W4Weights w = dt.w4();
     W4E e;
     e.w = w.w;
@@ -205,7 +336,7 @@ struct EngineModel::Impl {
     e.k = w.k;
     return e;
   }
-  const bf16 *raw_of(const char *key) const { return reinterpret_cast<const bf16 *>(dense->at(card, key).ptr); }
+  const bf16 *raw_of(int sd, const char *key) const { return reinterpret_cast<const bf16 *>(sides[sd].dense->at(0, key).ptr); }
 
   void drafter_load(const std::string &dir) {
     arch::DFlashOptions dop;
@@ -219,51 +350,68 @@ struct EngineModel::Impl {
     arch::DFlashTarget tg;
     tg.hidden = cfg.hidden, tg.layers = cfg.layers, tg.vocab = cfg.vocab;
     tg.eos = {cfg.eos_token_id};
-    tg.lm.push_back(arch::lm_mat(dense->at(card, "lm_head")));
+    const int ds = nsides - 1;  // the head's side
+    tg.lm.push_back(arch::lm_mat(sides[ds].dense->at(0, "lm_head")));
     // the block rows read the raw embedding rows (vLLM's drafter shares embed_tokens, not the target's embed_norm)
-    tg.gather = [e = embed](sycl::queue &q, int, const int32_t *ids, int rows, bf16 *out) { return gpu::embed_rows(q, e, ids, rows, out); };
-    df = std::make_unique<arch::DFlash>(fab, opts.drafter_dir, dir, tg, max_ctx, dop);
+    tg.gather = [e = embed_d](sycl::queue &q, int, const int32_t *ids, int rows, bf16 *out) { return gpu::embed_rows(q, e, ids, rows, out); };
+    df = std::make_unique<arch::DFlash>(*sides[ds].fab, opts.drafter_dir, dir, tg, max_ctx, dop);
     feat_of.assign(static_cast<size_t>(cfg.layers), -1);
     for (int l = 0; l < cfg.layers; ++l) feat_of[static_cast<size_t>(l)] = df->feature_of(l);
     const size_t R = static_cast<size_t>(rows_max), D = static_cast<size_t>(cfg.hidden);
-    lend_t = alloc<bf16>(R * D);
-    lend_tn = alloc<bf16>(R * D);
-    lend_part = alloc<float>(R * D);
-    lend_ykv = alloc<float>(R * 2 * static_cast<size_t>(df->config().kv_heads) * 128);
+    lend_t = alloc<bf16>(ds, R * D);
+    lend_tn = alloc<bf16>(ds, R * D);
+    lend_part = alloc<float>(ds, R * D);
+    lend_ykv = alloc<float>(ds, R * 2 * static_cast<size_t>(df->config().kv_heads) * 128);
+    if (nsides == 2) sides[1].tap_d = alloc<bf16>(1, R * D);
   }
 
   void load() {
     const auto mc = model::ModelConfig::load(ck.dir());
     const auto arch = model::open_arch(mc);
     if (arch->id() != "muse") fail("the checkpoint is arch " + std::string(arch->id()) + ", not muse");
-    dense = std::make_unique<load::DenseStore>(fab);
-    auto plan = arch->dense_plan(ck, model::DeployParams{});
-    dense->load(ck, plan, opts.threads);
-    embed = w4_of("embed");
-    head = w4_of("lm_head");
-    final_norm = raw_of("final_norm");
+    const auto plan = arch->dense_plan(ck, model::DeployParams{});
+    // a side's part of the plan: its layers; the embedding on side 0 (and on the drafter's), the head and the final
+    // norm on the last
+    const int ds = nsides - 1;
+    for (int sd = 0; sd < nsides; ++sd) {
+      std::vector<model::DenseSpec> part;
+      for (const auto &sp : plan) {
+        const std::string &key = sp.key.empty() ? sp.name : sp.key;
+        const bool mine = sp.layer >= 0 ? side_of(sp.layer) == sd
+                                        : key == "embed" ? (sd == 0 || (sd == ds && !opts.drafter_dir.empty())) : sd == ds;
+        if (mine) part.push_back(sp);
+      }
+      sides[sd].dense = std::make_unique<load::DenseStore>(*sides[sd].fab);
+      sides[sd].dense->load(ck, part, opts.threads);
+    }
+    embed = w4_of(0, "embed");
+    embed_d = opts.drafter_dir.empty() ? embed : w4_of(ds, "embed");
+    head = w4_of(ds, "lm_head");
+    final_norm = raw_of(ds, "final_norm");
     layers.resize(static_cast<size_t>(cfg.layers));
     for (int l = 0; l < cfg.layers; ++l) {
       const std::string P = "l" + std::to_string(l) + ".";
       LayerW &w = layers[static_cast<size_t>(l)];
-      w.q = w4_of((P + "q").c_str());
-      w.k = w4_of((P + "k").c_str());
-      w.v = w4_of((P + "v").c_str());
-      w.gate = w4_of((P + "gate").c_str());
-      w.o = w4_of((P + "o").c_str());
-      w.mlp_gu = w4_of((P + "mlp_gu").c_str());
-      w.mlp_down = w4_of((P + "mlp_down").c_str());
-      w.in_norm = raw_of((P + "in").c_str());
-      w.post_attn = raw_of((P + "post_attn").c_str());
-      w.pre_ffn = raw_of((P + "pre_ffn").c_str());
-      w.post_ffn = raw_of((P + "post_ffn").c_str());
+      const int sd = side_of(l);
+      w.q = w4_of(sd, (P + "q").c_str());
+      w.k = w4_of(sd, (P + "k").c_str());
+      w.v = w4_of(sd, (P + "v").c_str());
+      w.gate = w4_of(sd, (P + "gate").c_str());
+      w.o = w4_of(sd, (P + "o").c_str());
+      w.mlp_gu = w4_of(sd, (P + "mlp_gu").c_str());
+      w.mlp_down = w4_of(sd, (P + "mlp_down").c_str());
+      w.in_norm = raw_of(sd, (P + "in").c_str());
+      w.post_attn = raw_of(sd, (P + "post_attn").c_str());
+      w.pre_ffn = raw_of(sd, (P + "pre_ffn").c_str());
+      w.post_ffn = raw_of(sd, (P + "post_ffn").c_str());
     }
     std::vector<float> inv(static_cast<size_t>(cfg.head_dim / 2));
     for (int j = 0; j < cfg.head_dim / 2; ++j)
       inv[static_cast<size_t>(j)] = 1.0f / std::pow(cfg.rope_theta, static_cast<float>(2 * j) / static_cast<float>(cfg.head_dim));
-    inv_freq = alloc<float>(inv.size());
-    fab.compute(static_cast<size_t>(card)).memcpy(inv_freq, inv.data(), inv.size() * sizeof(float));
-    fab.compute(static_cast<size_t>(card)).wait();
+    for (int sd = 0; sd < nsides; ++sd) {
+      sides[sd].inv_freq = alloc<float>(sd, inv.size());
+      sides[sd].q().memcpy(sides[sd].inv_freq, inv.data(), inv.size() * sizeof(float)).wait();
+    }
   }
 
   // KV in the engine GQA page layout ([pages][kv_heads][64][head_dim] bf16): global layers hold every page of the
@@ -289,36 +437,41 @@ struct EngineModel::Impl {
       kv_pages_[static_cast<size_t>(l)] = pages;
       if (pages > max_pages) max_pages = pages;
       const size_t n = static_cast<size_t>(pages) * 64 * cfg.kv_heads * cfg.head_dim;
-      kv_k[static_cast<size_t>(l)] = alloc<bf16>(n);
-      kv_v[static_cast<size_t>(l)] = alloc<bf16>(n);
+      kv_k[static_cast<size_t>(l)] = alloc<bf16>(side_of(l), n);
+      kv_v[static_cast<size_t>(l)] = alloc<bf16>(side_of(l), n);
     }
-    page_table = alloc<int32_t>(static_cast<size_t>(max_pages));
     std::vector<int32_t> pt(static_cast<size_t>(max_pages));
     for (int i = 0; i < max_pages; ++i) pt[static_cast<size_t>(i)] = i;
-    fab.compute(static_cast<size_t>(card)).memcpy(page_table, pt.data(), pt.size() * sizeof(int32_t));
-    fab.compute(static_cast<size_t>(card)).wait();
+    for (int sd = 0; sd < nsides; ++sd) {
+      sides[sd].page_table = alloc<int32_t>(sd, static_cast<size_t>(max_pages));
+      sides[sd].q().memcpy(sides[sd].page_table, pt.data(), pt.size() * sizeof(int32_t)).wait();
+    }
   }
   void scratch_alloc() {
     const int D = cfg.hidden, QD = cfg.heads * cfg.head_dim, KVD = cfg.kv_heads * cfg.head_dim, I = cfg.intermediate, V = cfg.vocab;
     const size_t R = static_cast<size_t>(rows_max);
-    res = alloc<bf16>(R * D);
-    xn = alloc<bf16>(R * D);
-    q_b = alloc<bf16>(R * QD);
-    attn_b = alloc<bf16>(R * QD);
-    ffn_b = alloc<bf16>(R * I);
-    q_f = alloc<float>(R * QD);
-    k_f = alloc<float>(R * KVD);
-    v_f = alloc<float>(R * KVD);
-    gate_f = alloc<float>(R * QD);
-    o_f = alloc<float>(R * D);
-    gu_f = alloc<float>(R * 2 * I);
-    logits_d = alloc<float>(static_cast<size_t>(V) * static_cast<size_t>(seg_rows));
-    ids_d = alloc<int32_t>(R);
-    vid_d = alloc<int32_t>(R);
-    pos_word_d = alloc<int32_t>(1);
+    for (int sd = 0; sd < nsides; ++sd) {
+      Side &s = sides[sd];
+      s.res = alloc<bf16>(sd, R * D);
+      s.xn = alloc<bf16>(sd, R * D);
+      s.q_b = alloc<bf16>(sd, R * QD);
+      s.attn_b = alloc<bf16>(sd, R * QD);
+      s.ffn_b = alloc<bf16>(sd, R * I);
+      s.q_f = alloc<float>(sd, R * QD);
+      s.k_f = alloc<float>(sd, R * KVD);
+      s.v_f = alloc<float>(sd, R * KVD);
+      s.gate_f = alloc<float>(sd, R * QD);
+      s.o_f = alloc<float>(sd, R * D);
+      s.gu_f = alloc<float>(sd, R * 2 * I);
+      s.pos_word_d = alloc<int32_t>(sd, 1);
+    }
+    const int ls = nsides - 1;
+    logits_d = alloc<float>(ls, static_cast<size_t>(V) * static_cast<size_t>(seg_rows));
+    ids_d = alloc<int32_t>(0, R);
+    vid_d = alloc<int32_t>(0, R);
     row_host.assign(static_cast<size_t>(V) * static_cast<size_t>(seg_rows), 0.0f);
     picks_h.assign(static_cast<size_t>(seg_rows), -1);
-    keys_d = alloc<uint64_t>(static_cast<size_t>(seg_rows) * static_cast<size_t>(gpu::argmax_chunks(V)));
+    keys_d = alloc<uint64_t>(ls, static_cast<size_t>(seg_rows) * static_cast<size_t>(gpu::argmax_chunks(V)));
     keys_h.assign(static_cast<size_t>(seg_rows) * static_cast<size_t>(gpu::argmax_chunks(V)), 0);
   }
 
@@ -328,6 +481,7 @@ struct EngineModel::Impl {
   int prof = std::getenv("XEN_MUSE_PROFILE") ? std::atoi(std::getenv("XEN_MUSE_PROFILE")) : 0;
   enum { kPNorm, kPQkvg, kPPrep, kPAttn, kPAttnG, kPGateO, kPMlpGu, kPSwiglu, kPDown, kPHead, kPStages };
   double p_stage[kPStages] = {}, p_submit = 0, p_cards = 0, p_tail = 0, p_draft = 0, p_pf = 0;
+  std::chrono::steady_clock::time_point pf_t0;
   int64_t p_runs = 0, p_rows = 0, p_pf_rows = 0;
   using clk = std::chrono::steady_clock;
   static double ms_since(clk::time_point t0) { return std::chrono::duration<double, std::milli>(clk::now() - t0).count(); }
@@ -355,9 +509,8 @@ struct EngineModel::Impl {
   }
 
   bool debug = std::getenv("XEN_MUSE_DEBUG") != nullptr;
-  void tap(const char *name, const void *p, size_t n, bool is_bf16) {
+  void tap(sycl::queue &q, const char *name, const void *p, size_t n, bool is_bf16) {
     if (!debug) return;
-    sycl::queue &q = fab.compute(static_cast<size_t>(card));
     std::vector<float> h(n);
     if (is_bf16) {
       std::vector<uint16_t> b(n);
@@ -382,53 +535,84 @@ struct EngineModel::Impl {
     std::fflush(stdout);
   }
 
-  void gemm(const W4E &w, const bf16 *a, float *c, int rows) {
-    sycl::queue &q = fab.compute(static_cast<size_t>(card));
+  void gemm(sycl::queue &q, const W4E &w, const bf16 *a, float *c, int rows) {
     if (rows <= 32)
       kernels::w4a16_gemm_rows(q, rows, a, w.w, w.scales, c, w.n, w.k, 0);
     else
       kernels::w4a16_gemm_pf(q, rows, a, w.k, w.w, w.scales, c, w.n, w.n, w.k);
   }
 
-  // rows tokens at positions pos .. pos + rows - 1. A prompt call (verifying false) fills row_host with the logits row
-  // of the last token and, with a drafter, prefill_features; a verify fills row_host / picks_h with every row's and
-  // step_features.
-  void run(const int32_t *tokens, int rows, bool verifying = false) {
-    sycl::queue &q = fab.compute(static_cast<size_t>(card));
-    const int D = cfg.hidden, H = cfg.heads, KVH = cfg.kv_heads, HD = cfg.head_dim, I = cfg.intermediate, V = cfg.vocab;
-    const int QD = H * HD;
-    // (no wait: the queue is in order and the run's own wait below comes before `tokens` and pos32 go away)
+  // A call's start on side 0: the rows' embeddings (image rows from the store) and layer 0's input norm. Submits only;
+  // `tokens` and vid_h are read until the side's next wait.
+  int32_t pos_h[2] = {0, 0};  // a side's position word on its way to the card
+  void front(const int32_t *tokens, int rows, int64_t p0) {
+    Side &s = sides[0];
+    sycl::queue &q = s.q();
+    const int D = cfg.hidden;
+    // (no wait: the queue is in order and the call's own wait comes before `tokens` goes away)
     q.memcpy(ids_d, tokens, static_cast<size_t>(rows) * sizeof(int32_t));
-    const int32_t pos32 = static_cast<int32_t>(pos);
-    q.memcpy(pos_word_d, &pos32, sizeof(int32_t));
-    const auto t_run = clk::now();
-    auto ts = t_run;
-    const bool pv = prof >= 2 && verifying;
-    gpu::embed_norm(q, embed, ids_d, rows, cfg.rms_eps, res);
+    pos_h[0] = static_cast<int32_t>(p0);
+    q.memcpy(s.pos_word_d, &pos_h[0], sizeof(int32_t));
+    gpu::embed_norm(q, embed, ids_d, rows, cfg.rms_eps, s.res);
     if (has_image) {
       q.memcpy(vid_d, vid_h.data(), static_cast<size_t>(rows) * sizeof(int32_t));
-      gpu::embed_overlay(q, vid_d, rows, D, vis->pool(card), res);
+      gpu::embed_overlay(q, vid_d, rows, D, vis->pool(0), s.res);
     }
-    if (pos == 0) tap("embed", res, static_cast<size_t>(rows) * D, true);
+    if (p0 == 0) tap(q, "embed", s.res, static_cast<size_t>(rows) * D, true);
     // xn = the layer's input norm of res: layer 0's here, every later one (and the final norm) in the launch that adds
     // the layer before's MLP to res (post_norm_add_norm: the two launches' bits in one)
-    gpu::rmsnorm_rows(q, res, layers[0].in_norm, D, cfg.rms_eps, rows, xn, true);
-    for (int l = 0; l < cfg.layers; ++l) {
+    gpu::rmsnorm_rows(q, s.res, layers[0].in_norm, D, cfg.rms_eps, rows, s.xn, true);
+  }
+
+  // Two cards: side 0's rows of a call to host set `set` (the event of the copy: side 0 is done with the call when it
+  // is), and side 1's start from that set: the residual, side 0's feature rows into the drafter's, the next layer's
+  // input norm. The same bits as one card: the norm that the launch before would have fused runs here.
+  sycl::event cross(int rows, int set) {
+    return sides[0].q().memcpy(hand_h[set], sides[0].res, static_cast<size_t>(rows) * static_cast<size_t>(cfg.hidden) * sizeof(bf16));
+  }
+  void back_begin(int rows, int64_t p0, int set, bool verifying) {
+    Side &s = sides[1];
+    sycl::queue &q = s.q();
+    const int D = cfg.hidden;
+    const size_t bytes = static_cast<size_t>(rows) * static_cast<size_t>(D) * sizeof(bf16);
+    pos_h[1] = static_cast<int32_t>(p0);
+    q.memcpy(s.pos_word_d, &pos_h[1], sizeof(int32_t));
+    q.memcpy(s.res, hand_h[set], bytes);
+    if (df) {
+      size_t j = 0;
+      for (int l = 0; l < split; ++l) {
+        if (feat_of[static_cast<size_t>(l)] < 0) continue;
+        q.memcpy(s.tap_d, tap_h[set][j++], bytes);  // (in order: the capture below reads it before the next copy lands)
+        df->capture(0, q, feat_of[static_cast<size_t>(l)], s.tap_d, rows, verifying ? df->step_features(0) : df->prefill_features(0));
+      }
+    }
+    gpu::rmsnorm_rows(q, s.res, layers[static_cast<size_t>(split)].in_norm, D, cfg.rms_eps, rows, s.xn, true);
+  }
+
+  // Layers [l0, l1) of a call on their side sd, rows at positions p0 .. p0 + rows - 1. Submits only (but the profile's
+  // stage waits). A drafter's feature rows go to the drafter (its side) or to host set `set` (side 0 of two).
+  void run_layers(int sd, int l0, int l1, int rows, int64_t p0, bool verifying, bool pv, clk::time_point &ts, int set) {
+    Side &s = sides[sd];
+    sycl::queue &q = s.q();
+    const int D = cfg.hidden, H = cfg.heads, KVH = cfg.kv_heads, HD = cfg.head_dim, I = cfg.intermediate;
+    const int QD = H * HD;
+    size_t tapj = 0;
+    for (int l = l0; l < l1; ++l) {
       LayerW &w = layers[static_cast<size_t>(l)];
       const bool local = cfg.local[static_cast<size_t>(l)] != 0;
       const int ring = ring_pages_[static_cast<size_t>(l)];
       if (pv) stage(q, kPNorm, ts);
-      gemm(w.q, xn, q_f, rows);
-      gemm(w.k, xn, k_f, rows);
-      gemm(w.v, xn, v_f, rows);
-      gemm(w.gate, xn, gate_f, rows);
-      if (pos == 0 && l == 0) {
-        tap("xn", xn, static_cast<size_t>(rows) * D, true);
-        tap("q_f", q_f, static_cast<size_t>(rows) * QD, false);
-        tap("gate_f", gate_f, static_cast<size_t>(rows) * QD, false);
+      gemm(q, w.q, s.xn, s.q_f, rows);
+      gemm(q, w.k, s.xn, s.k_f, rows);
+      gemm(q, w.v, s.xn, s.v_f, rows);
+      gemm(q, w.gate, s.xn, s.gate_f, rows);
+      if (p0 == 0 && l == 0) {
+        tap(q, "xn", s.xn, static_cast<size_t>(rows) * D, true);
+        tap(q, "q_f", s.q_f, static_cast<size_t>(rows) * QD, false);
+        tap(q, "gate_f", s.gate_f, static_cast<size_t>(rows) * QD, false);
       }
       if (pv) stage(q, kPQkvg, ts);
-      gpu::qk_prep(q, q_f, k_f, v_f, q_b, kv_k[static_cast<size_t>(l)], kv_v[static_cast<size_t>(l)], rows, pos, inv_freq, H, KVH, HD, cfg.qk_scale,
+      gpu::qk_prep(q, s.q_f, s.k_f, s.v_f, s.q_b, kv_k[static_cast<size_t>(l)], kv_v[static_cast<size_t>(l)], rows, p0, s.inv_freq, H, KVH, HD, cfg.qk_scale,
                    cfg.rms_eps, local, ring);
       if (pv) stage(q, kPPrep, ts);
       {
@@ -452,45 +636,57 @@ struct EngineModel::Impl {
         kernels::GqaCache gc;
         gc.k = reinterpret_cast<uint8_t *>(kv_k[static_cast<size_t>(l)]);
         gc.v = reinterpret_cast<uint8_t *>(kv_v[static_cast<size_t>(l)]);
-        gc.pages = page_table;
+        gc.pages = s.page_table;
         gc.max_tokens = static_cast<int>(max_ctx);
         gc.slot_pages = 0;
         gc.ring_pages = ring;
-        kernels::gqa_attn_fa_muse(q, as, rows, gc, pos_word_d, reinterpret_cast<const kernels::gqa_bf16 *>(q_b),
-                                  reinterpret_cast<kernels::gqa_bf16 *>(attn_b), local);
+        kernels::gqa_attn_fa_muse(q, as, rows, gc, s.pos_word_d, reinterpret_cast<const kernels::gqa_bf16 *>(s.q_b),
+                                  reinterpret_cast<kernels::gqa_bf16 *>(s.attn_b), local);
       }
-      if (pos == 0 && l == 0) {
-        tap("q_b", q_b, static_cast<size_t>(rows) * QD, true);
-        tap("attn_b", attn_b, static_cast<size_t>(rows) * QD, true);
+      if (p0 == 0 && l == 0) {
+        tap(q, "q_b", s.q_b, static_cast<size_t>(rows) * QD, true);
+        tap(q, "attn_b", s.attn_b, static_cast<size_t>(rows) * QD, true);
       }
       if (pv) stage(q, local ? kPAttn : kPAttnG, ts);
-      gpu::gate_apply(q, attn_b, gate_f, rows * QD);
-      if (pos == 0 && l == 0) tap("gated", attn_b, static_cast<size_t>(rows) * QD, true);
-      gemm(w.o, attn_b, o_f, rows);
-      if (pos == 0 && l == 0) tap("o_f", o_f, static_cast<size_t>(rows) * D, false);
+      gpu::gate_apply(q, s.attn_b, s.gate_f, rows * QD);
+      if (p0 == 0 && l == 0) tap(q, "gated", s.attn_b, static_cast<size_t>(rows) * QD, true);
+      gemm(q, w.o, s.attn_b, s.o_f, rows);
+      if (p0 == 0 && l == 0) tap(q, "o_f", s.o_f, static_cast<size_t>(rows) * D, false);
       if (pv) stage(q, kPGateO, ts);
-      gpu::post_norm_add_norm(q, o_f, res, w.post_attn, D, cfg.post_norm_eps, rows, w.pre_ffn, cfg.rms_eps, xn, true);
-      if (pos == 0 && l == 0) tap("res_post", res, static_cast<size_t>(rows) * D, true);
+      gpu::post_norm_add_norm(q, s.o_f, s.res, w.post_attn, D, cfg.post_norm_eps, rows, w.pre_ffn, cfg.rms_eps, s.xn, true);
+      if (p0 == 0 && l == 0) tap(q, "res_post", s.res, static_cast<size_t>(rows) * D, true);
       if (pv) stage(q, kPNorm, ts);
-      gemm(w.mlp_gu, xn, gu_f, rows);
+      gemm(q, w.mlp_gu, s.xn, s.gu_f, rows);
       if (pv) stage(q, kPMlpGu, ts);
-      gpu::swiglu(q, gu_f, I, rows, ffn_b);
+      gpu::swiglu(q, s.gu_f, I, rows, s.ffn_b);
       if (pv) stage(q, kPSwiglu, ts);
-      gemm(w.mlp_down, ffn_b, o_f, rows);
+      gemm(q, w.mlp_down, s.ffn_b, s.o_f, rows);
       if (pv) stage(q, kPDown, ts);
       {
         const bool last = l + 1 == cfg.layers;
-        gpu::post_norm_add_norm(q, o_f, res, w.post_ffn, D, cfg.post_norm_eps, rows, last ? final_norm : layers[static_cast<size_t>(l) + 1].in_norm, cfg.rms_eps,
-                                xn, !last);
+        if (!last && l + 1 == l1)  // the next layer is the other side's: its input norm runs there (back_begin)
+          gpu::post_norm_add(q, s.o_f, s.res, w.post_ffn, D, cfg.post_norm_eps, rows);
+        else
+          gpu::post_norm_add_norm(q, s.o_f, s.res, w.post_ffn, D, cfg.post_norm_eps, rows, last ? final_norm : layers[static_cast<size_t>(l) + 1].in_norm,
+                                  cfg.rms_eps, s.xn, !last);
       }
-      if (df && feat_of[static_cast<size_t>(l)] >= 0)
-        df->capture(0, q, feat_of[static_cast<size_t>(l)], res, rows, verifying ? df->step_features(0) : df->prefill_features(0));
+      if (df && feat_of[static_cast<size_t>(l)] >= 0) {
+        if (sd == nsides - 1)
+          df->capture(0, q, feat_of[static_cast<size_t>(l)], s.res, rows, verifying ? df->step_features(0) : df->prefill_features(0));
+        else
+          q.memcpy(tap_h[set][tapj++], s.res, static_cast<size_t>(rows) * static_cast<size_t>(D) * sizeof(bf16));
+      }
     }
+  }
+
+  // A call's end on the last side: the head on its last row (a verify: every row), the picks. Waits.
+  void tail(int rows, bool verifying, clk::time_point t_run, clk::time_point &ts, bool pv, bool count_pf) {
+    Side &s = last();
+    sycl::queue &q = s.q();
+    const int D = cfg.hidden, V = cfg.vocab;
     if (pv) stage(q, kPNorm, ts);
-    if (pos == 0) tap("res_final", res, static_cast<size_t>(rows) * D, true);
     lrows = verifying ? rows : 1;
-    gemm(head, xn + static_cast<size_t>(rows - lrows) * D, logits_d, lrows);
-    if (pos == 0) tap("logits", logits_d, static_cast<size_t>(V), false);
+    gemm(q, head, s.xn + static_cast<size_t>(rows - lrows) * D, logits_d, lrows);
     gpu::softcap(q, logits_d, V * lrows, cfg.output_multiplier, cfg.logit_softcap);
     const double submit_ms = ms_since(t_run);
     if (prof) q.wait();
@@ -510,15 +706,57 @@ struct EngineModel::Impl {
     last_pick = picks_h[static_cast<size_t>(lrows - 1)];
     if (prof) {
       if (verifying) ++p_runs, p_rows += rows, p_submit += submit_ms, p_cards += cards_ms, p_tail += ms_since(t_tail);
-      else p_pf_rows += rows, p_pf += ms_since(t_run);
+      else if (count_pf) p_pf_rows += rows, p_pf += ms_since(t_run);
     }
+  }
+
+  // rows tokens at positions pos .. pos + rows - 1, start to end (one card; on two, a verify or a step). A prompt call
+  // (verifying false) leaves the picks of the last token and, with a drafter, prefill_features; a verify every row's and
+  // step_features.
+  void run(const int32_t *tokens, int rows, bool verifying = false) {
+    const auto t_run = clk::now();
+    auto ts = t_run;
+    const bool pv = prof >= 2 && verifying;
+    front(tokens, rows, pos);
+    run_layers(0, 0, split, rows, pos, verifying, pv, ts, 0);
+    if (nsides == 2) {
+      cross(rows, 0).wait();
+      back_begin(rows, pos, 0, verifying);
+      run_layers(1, split, cfg.layers, rows, pos, verifying, pv, ts, 0);
+    }
+    tail(rows, verifying, t_run, ts, pv, true);
+  }
+
+  // A prompt call on two cards: side 0 reads the rows and the call returns; side 1 reads them on the worker (after the
+  // call before), with the drafter's context. sync() before anything reads what side 1 leaves.
+  void prefill_two(const int32_t *tokens, int rows) {
+    if (!pf_open) pf_open = true, pf_t0 = clk::now();
+    const int set = pf_set;
+    pf_set ^= 1;
+    const int64_t p0 = pos;
+    auto ts = clk::now();
+    front(tokens, rows, p0);
+    run_layers(0, 0, split, rows, p0, false, false, ts, set);
+    cross(rows, set).wait();  // side 0 is done: `tokens` may go
+    worker->wait();           // side 1 is done with the call before (its host set is this call's next one)
+    worker->post([this, rows, p0, set] {
+      const auto t_run = clk::now();
+      auto ts2 = t_run;
+      back_begin(rows, p0, set, false);
+      run_layers(1, split, cfg.layers, rows, p0, false, false, ts2, set);
+      tail(rows, false, t_run, ts2, false, false);
+      if (df) {  // every row of the call into the drafter's context
+        df->prefill_ctx(rows, p0, 0, {arch::DFlash::Lend{lend_t, lend_tn, lend_part, lend_ykv, nullptr}}, pf_parity);
+        pf_parity ^= 1;
+      }
+    });
+    p_pf_rows += rows;
   }
 
   // row_host = the last run's logits rows (lrows of them), copied once per run and only when asked for.
   void fetch_logits() {
     if (logits_fresh) return;
-    sycl::queue &q = fab.compute(static_cast<size_t>(card));
-    q.memcpy(row_host.data(), logits_d, static_cast<size_t>(cfg.vocab) * static_cast<size_t>(lrows) * sizeof(float)).wait();
+    last().q().memcpy(row_host.data(), logits_d, static_cast<size_t>(cfg.vocab) * static_cast<size_t>(lrows) * sizeof(float)).wait();
     logits_fresh = true;
   }
 
@@ -554,6 +792,8 @@ int64_t EngineModel::snapshot_bytes(const Config &c, int prefill_chunk) {
 
 int EngineModel::snap_capacity() const { return static_cast<int>(impl_->snaps.size()); }
 bool EngineModel::snap_live(int slot) const { return slot == 0 && snap_capacity() > 0 && impl_->pos > 0 && impl_->vrows == 0; }
+int EngineModel::cards() const { return impl_->nsides; }
+int EngineModel::split_layer() const { return impl_->split; }
 int64_t EngineModel::drafter_snapshot_bytes() const { return impl_->df ? static_cast<int64_t>(impl_->df->ring_slot_bytes(0)) : 0; }
 size_t EngineModel::drafter_bytes() const { return impl_->df ? impl_->df->card_bytes(0) : 0; }
 int EngineModel::max_rows() const { return impl_->seg_rows; }
@@ -562,6 +802,7 @@ int EngineModel::draft_depth(int) const { return impl_->df ? std::min(impl_->seg
 
 std::vector<int32_t> EngineModel::first_drafts(int slot, int32_t first, int depth, int) {
   if (slot != 0 || !impl_->df) return {};
+  impl_->sync();
   return impl_->draft(impl_->pos, 0, first, depth);  // the prompt's rows are in the context (prefill)
 }
 
@@ -573,6 +814,7 @@ void EngineModel::verify(const std::vector<SpecSeg> &segs) {
   for (int i = 0; i < g.rows; ++i)
     if (g.tokens[i] < 0 || g.tokens[i] >= impl_->cfg.vocab) fail("token id out of range: " + std::to_string(g.tokens[i]));
   check_context(impl_->pos, g.rows, impl_->max_ctx);
+  impl_->sync();
   impl_->run(g.tokens, g.rows, true);
   impl_->vrows = g.rows;
 }
@@ -583,6 +825,7 @@ std::vector<std::vector<int32_t>> EngineModel::accept(const std::vector<SpecAcce
   if (a.size() != 1 || !impl_->vrows) fail("accept: one segment after a verify");
   const SpecAccept &x = a[0];
   if (x.path || !x.next || x.n < 1 || x.n > impl_->vrows) fail("accept: keeps 1.." + std::to_string(impl_->vrows) + " rows of a chain");
+  impl_->sync();
   const int64_t p0 = impl_->pos;
   impl_->pos += x.n;
   impl_->vrows = 0;
@@ -591,6 +834,7 @@ std::vector<std::vector<int32_t>> EngineModel::accept(const std::vector<SpecAcce
 }
 void EngineModel::resume(int slot) {
   if (!snap_live(slot)) fail("resume: no live sequence");
+  impl_->sync();
   if (impl_->df) impl_->df->settle(0, impl_->pos);
   impl_->vrows = 0;
   impl_->last_pick = -1;
@@ -600,14 +844,28 @@ int EngineModel::snap_save(int slot) {
   for (size_t id = 0; id < impl_->snaps.size(); ++id) {
     Impl::Snap &s = impl_->snaps[id];
     if (s.pos) continue;
-    if (!s.rings) s.rings = impl_->alloc<bf16>(impl_->ring_elems);
-    impl_->copy_rings(s.rings, true);
-    if (impl_->df) {
-      impl_->df->settle(0, std::numeric_limits<int64_t>::max());
-      if (!s.draft) s.draft = impl_->alloc<char>(impl_->df->ring_slot_bytes(0));
-      sycl::queue &q = impl_->fab.compute(static_cast<size_t>(impl_->card));
-      impl_->df->ring_copy(0, q, 0, s.draft, true);
-      q.wait_and_throw();
+    Impl &m = *impl_;
+    const int ds = m.nsides - 1;
+    for (int sd = 0; sd < m.nsides; ++sd)
+      if (!s.rings[sd]) s.rings[sd] = m.alloc<bf16>(sd, m.sides[sd].ring_elems);
+    if (m.df && !s.draft) s.draft = m.alloc<char>(ds, m.df->ring_slot_bytes(0));
+    auto last_side = [&m, &s, ds] {
+      m.copy_rings(ds, s.rings[ds], true);
+      if (m.df) {
+        m.df->settle(0, std::numeric_limits<int64_t>::max());
+        sycl::queue &q = m.sides[ds].q();
+        m.df->ring_copy(0, q, 0, s.draft, true);
+        q.wait_and_throw();
+      }
+    };
+    if (m.nsides == 1) {
+      last_side();
+    } else {
+      // In a prompt read side 0 is at this position now and side 1 gets there on the worker: side 0's copy is
+      // submitted (in order before its next call), side 1's runs after its part of the call. The snapshot is whole
+      // at the next sync(), which everything that reads one does first.
+      m.copy_rings(0, s.rings[0], true, false);
+      m.worker->post(last_side);
     }
     s.pos = impl_->pos;
     return static_cast<int>(id);
@@ -620,10 +878,11 @@ void EngineModel::snap_restore(int slot, int id) {
   if (slot != 0 || id < 0 || id >= snap_capacity()) fail("snap_restore: slot " + std::to_string(slot) + " id " + std::to_string(id));
   const Impl::Snap &s = impl_->snaps[static_cast<size_t>(id)];
   if (s.pos <= 0 || s.pos > impl_->pos) fail("snap_restore: snapshot at " + std::to_string(s.pos) + ", slot at " + std::to_string(impl_->pos));
-  impl_->copy_rings(s.rings, false);
+  impl_->sync();
+  for (int sd = 0; sd < impl_->nsides; ++sd) impl_->copy_rings(sd, s.rings[sd], false);
   if (impl_->df) {
     impl_->df->settle(0, 0);
-    sycl::queue &q = impl_->fab.compute(static_cast<size_t>(impl_->card));
+    sycl::queue &q = impl_->last().q();
     impl_->df->ring_copy(0, q, 0, s.draft, false);
     q.wait_and_throw();
   }
@@ -633,7 +892,7 @@ void EngineModel::snap_restore(int slot, int id) {
 }
 void EngineModel::snap_free(int id) {
   if (id < 0 || id >= snap_capacity()) fail("snap_free: id " + std::to_string(id));
-  impl_->snaps[static_cast<size_t>(id)].pos = 0;
+  impl_->snaps[static_cast<size_t>(id)].pos = 0;  // (no sync: a copy still on its way lands in a buffer the next save rewrites, in order)
 }
 
 // ---- Tier-2 spill ---------------------------------------------------------------------------------------------------
@@ -692,7 +951,7 @@ uint64_t EngineModel::snap_spill(int slot, int id) {
   Impl &m = *impl_;
   if (slot != 0 || !m.spill.is_open() || id < 0 || id >= snap_capacity()) return 0;
   const Impl::Snap &s = m.snaps[static_cast<size_t>(id)];
-  if (s.pos <= 0 || s.pos > m.pos || !s.rings) return 0;  // the slot holds the pages below its own position only
+  if (s.pos <= 0 || s.pos > m.pos || !s.rings[0]) return 0;  // the slot holds the pages below its own position only
   model::KvSpill::Meta meta;
   meta.key = m.spill.next_key();
   meta.kind = model::KvSpill::kSnapshot;
@@ -704,13 +963,16 @@ uint64_t EngineModel::snap_spill(int slot, int id) {
   meta.aux[3] = static_cast<int64_t>(m.global_bytes(s.pos));
   model::KvSpill::Out out;
   if (!out.open(m.spill, meta, nullptr)) return 0;
-  sycl::queue &q = m.fab.compute(static_cast<size_t>(m.card));
-  q.wait_and_throw();
-  bool ok = m.spill_put(q, out, s.rings, m.ring_elems * sizeof(bf16));
-  if (ok && m.df) ok = m.spill_put(q, out, s.draft, m.draft_ring_bytes());
+  m.sync();
+  for (int sd = 0; sd < m.nsides; ++sd) m.sides[sd].q().wait_and_throw();
+  // the record's order is one card's: the rings in layer order (side 0's layers come first), the drafter's, the pages
+  bool ok = true;
+  for (int sd = 0; ok && sd < m.nsides; ++sd) ok = m.spill_put(m.sides[sd].q(), out, s.rings[sd], m.sides[sd].ring_elems * sizeof(bf16));
+  if (ok && m.df) ok = m.spill_put(m.last().q(), out, s.draft, m.draft_ring_bytes());
   const size_t gb = m.global_bytes(s.pos);
   for (int l = 0; ok && l < m.cfg.layers; ++l) {
     if (m.ring_pages_[static_cast<size_t>(l)]) continue;  // a sliding layer: its ring is in the snapshot
+    sycl::queue &q = m.sides[m.side_of(l)].q();
     ok = m.spill_put(q, out, m.kv_k[static_cast<size_t>(l)], gb) && m.spill_put(q, out, m.kv_v[static_cast<size_t>(l)], gb);
   }
   std::string e;
@@ -731,18 +993,20 @@ bool EngineModel::snap_restore_disk(int slot, uint64_t key) {
   if (meta.kind != model::KvSpill::kSnapshot || meta.pos <= 0 || meta.pos > m.max_ctx || meta.aux[0] != static_cast<int64_t>(m.ring_elems) ||
       meta.aux[1] != static_cast<int64_t>(m.draft_ring_bytes()) || meta.aux[2] != m.cfg.n_global || meta.aux[3] != static_cast<int64_t>(m.global_bytes(meta.pos)))
     return false;
-  sycl::queue &q = m.fab.compute(static_cast<size_t>(m.card));
-  q.wait_and_throw();
+  m.sync();
+  for (int sd = 0; sd < m.nsides; ++sd) m.sides[sd].q().wait_and_throw();
   bool ok = true;
   for (int l = 0; ok && l < m.cfg.layers; ++l) {  // copy_rings' order
     const size_t n = static_cast<size_t>(m.ring_pages_[static_cast<size_t>(l)]) * 64 * m.cfg.kv_heads * m.cfg.head_dim * sizeof(bf16);
     if (!n) continue;
+    sycl::queue &q = m.sides[m.side_of(l)].q();
     ok = m.spill_get(q, in, m.kv_k[static_cast<size_t>(l)], n) && m.spill_get(q, in, m.kv_v[static_cast<size_t>(l)], n);
   }
   if (ok && m.df) {
     std::vector<char> rings(m.draft_ring_bytes());
     ok = in.read(rings.data(), rings.size()) == rings.size();
     if (ok) {
+      sycl::queue &q = m.last().q();
       m.df->settle(0, 0);
       m.df->ring_copy(0, q, 0, rings.data(), false);
       q.wait_and_throw();
@@ -751,6 +1015,7 @@ bool EngineModel::snap_restore_disk(int slot, uint64_t key) {
   const size_t gb = m.global_bytes(meta.pos);
   for (int l = 0; ok && l < m.cfg.layers; ++l) {
     if (m.ring_pages_[static_cast<size_t>(l)]) continue;
+    sycl::queue &q = m.sides[m.side_of(l)].q();
     ok = m.spill_get(q, in, m.kv_k[static_cast<size_t>(l)], gb) && m.spill_get(q, in, m.kv_v[static_cast<size_t>(l)], gb);
   }
   if (ok) ok = in.finish(&e);  // the CRC over the whole record
@@ -769,6 +1034,7 @@ void EngineModel::set_vision(arch::VisionStore *store) { impl_->vis = store; }
 
 void EngineModel::begin(int slot) {
   if (slot != 0) fail("slot " + std::to_string(slot) + " (one slot)");
+  impl_->sync();
   impl_->prof_print();
   impl_->pos = 0;
   impl_->vrows = 0;
@@ -798,20 +1064,27 @@ void EngineModel::prefill(int slot, const int32_t *tokens, int n, int32_t next) 
       if (t >= V) m.ids_h[static_cast<size_t>(i)] = 0;  // the embedding read of that row is overwritten
     }
     m.has_image = true;
-    impl_->run(m.ids_h.data(), n);
+    if (m.nsides == 2) m.prefill_two(m.ids_h.data(), n);
+    else impl_->run(m.ids_h.data(), n);
     m.has_image = false;
+  } else if (m.nsides == 2) {
+    m.prefill_two(tokens, n);
   } else {
     impl_->run(tokens, n);
   }
-  if (impl_->df) {  // every row of the call into the drafter's context
+  if (impl_->df && m.nsides == 1) {  // every row of the call into the drafter's context
     impl_->df->prefill_ctx(n, impl_->pos, 0, {arch::DFlash::Lend{impl_->lend_t, impl_->lend_tn, impl_->lend_part, impl_->lend_ykv, nullptr}}, impl_->pf_parity);
     impl_->pf_parity ^= 1;
   }
   impl_->pos += n;
 }
 
-int32_t EngineModel::prefill_pick() { return impl_->last_pick; }
+int32_t EngineModel::prefill_pick() {
+  impl_->sync();
+  return impl_->last_pick;
+}
 void EngineModel::prefill_logits(std::vector<float> &row) {
+  impl_->sync();
   impl_->fetch_logits();
   row.assign(impl_->row_host.begin(), impl_->row_host.begin() + static_cast<std::ptrdiff_t>(impl_->cfg.vocab));
 }
@@ -820,6 +1093,7 @@ void EngineModel::step(const std::vector<int> &slots, const int32_t *tokens) {
   if (slots.size() != 1 || slots[0] != 0) fail("step: one row on slot 0 (this model serves one slot, one row per step)");
   if (tokens[0] < 0 || tokens[0] >= impl_->cfg.vocab) fail("token id out of range: " + std::to_string(tokens[0]));
   check_context(impl_->pos, 1, impl_->max_ctx);
+  impl_->sync();
   impl_->vrows = 0;
   impl_->run(tokens, 1, true);
   if (impl_->df) impl_->df->pass({arch::DFlash::Seg{0, impl_->pos, impl_->pos + 1, 0}}, 1, 0);  // the row into the drafter's context
@@ -827,10 +1101,12 @@ void EngineModel::step(const std::vector<int> &slots, const int32_t *tokens) {
 }
 
 void EngineModel::picks(int rows, int32_t *out) {
+  impl_->sync();
   if (rows < 1 || rows > impl_->lrows) fail("picks: " + std::to_string(rows) + " rows of " + std::to_string(impl_->lrows));
   std::copy_n(impl_->picks_h.begin(), rows, out);
 }
 void EngineModel::logits(int rows, std::vector<float> &out) {
+  impl_->sync();
   if (rows < 1 || rows > impl_->lrows) fail("logits: " + std::to_string(rows) + " rows of " + std::to_string(impl_->lrows));
   impl_->fetch_logits();
   out.assign(impl_->row_host.begin(), impl_->row_host.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(rows) * static_cast<size_t>(impl_->cfg.vocab)));
