@@ -1339,6 +1339,10 @@ struct Server::Impl final : core::EventSink {
       metric("vllm:num_preemptions_total", "counter", "Requests preempted to free KV pages.", static_cast<double>(st.preemptions));
       metric("xenithium:kv_pool_tokens", "gauge", "Tokens of KV in the shared pool.", static_cast<double>(st.kv_pool_tokens));
       metric("xenithium:kv_used_tokens", "gauge", "Pool tokens held by running requests (and parked prefix-cache sequences).", static_cast<double>(st.kv_used_tokens));
+    } else if (st.kv_fill_tokens >= 0 && st.kv_slot_tokens > 0) {  // no pool: every slot owns its context
+      metric("vllm:kv_cache_usage_perc", "gauge", "Context held by the slots (1 = full).", static_cast<double>(st.kv_fill_tokens) / static_cast<double>(st.kv_slot_tokens));
+      metric("xenithium:kv_pool_tokens", "gauge", "Tokens of context the slots own.", static_cast<double>(st.kv_slot_tokens));
+      metric("xenithium:kv_used_tokens", "gauge", "Tokens of context the slots hold.", static_cast<double>(st.kv_fill_tokens));
     }
     // the prefix cache (tokens: the prompts looked up, the prompt tokens continued from cached states)
     metric("vllm:prefix_cache_queries_total", "counter", "Prompt tokens of the requests looked up in the prefix cache.", static_cast<double>(st.prefix_queries));
@@ -1387,9 +1391,10 @@ struct Server::Impl final : core::EventSink {
       s += name;
       s += " counter\n";
       // depth = draft tokens per speculative step (the stub engine reports none: no lines)
-      const int npos = st.spec_drafts ? static_cast<int>(std::min<uint64_t>(core::Stats::kSpecPositions,
-                                                                            st.spec_draft_tokens / st.spec_drafts))
-                                      : 0;
+      // (a drafter with a confidence cut drafts fewer than its depth on average: every position that accepted counts)
+      int npos = st.spec_drafts ? static_cast<int>(std::min<uint64_t>(core::Stats::kSpecPositions, st.spec_draft_tokens / st.spec_drafts)) : 0;
+      for (int i = npos; i < core::Stats::kSpecPositions; ++i)
+        if (st.spec_accepted_at[i]) npos = i + 1;
       for (int i = 0; i < npos; ++i) {
         s += name;
         s += label.substr(0, label.size() - 1);

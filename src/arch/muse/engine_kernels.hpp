@@ -35,6 +35,16 @@ void rmsnorm_rows(sycl::queue &q, const bf16 *x, const bf16 *gain, int n, float 
 // res[row] = bf16(res[row] + bf16(y * gain + y)), y = bf16(o[row]) * rsqrt(mean(bf16(o)^2) + eps): the post-attention
 // and post-FFN centered norms (eps 1e-8) and the residual add, in place on the bf16 residual.
 void post_norm_add(sycl::queue &q, const float *o, bf16 *res, const bf16 *gain, int n, float eps, int rows);
+// post_norm_add(o, res, gain, eps) then rmsnorm_rows(res, gain2, eps2, out, centered) in one launch: the same bits as the two.
+void post_norm_add_norm(sycl::queue &q, const float *o, bf16 *res, const bf16 *gain, int n, float eps, int rows, const bf16 *gain2, float eps2, bf16 *out,
+                        bool centered);
+// keys [rows][argmax_chunks(n)]: per row and 4096-column chunk the largest fp32 logit as an order-preserving key,
+// ordered(logit) << 32 | (0xFFFFFFFF - column), so the max of a row's keys is its argmax with ties to the lowest column
+// (-0 == +0; a NaN is never picked). Submits only.
+inline constexpr int kArgmaxChunk = 4096;
+inline int argmax_chunks(int n) { return (n + kArgmaxChunk - 1) / kArgmaxChunk; }
+sycl::event row_argmax(sycl::queue &q, const float *logits, int n, int rows, uint64_t *keys);
+inline int32_t argmax_column(uint64_t key) { return static_cast<int32_t>(0xFFFFFFFFu - static_cast<uint32_t>(key)); }
 
 // Per-head scaleless RMSNorm on Q (times qk_scale) and K, RoPE on the local layers only (half-split / NEOX), bf16
 // KV cache write into the engine's GQA page layout ([pages][kv_heads][64][head_dim]): token p lives in physical page

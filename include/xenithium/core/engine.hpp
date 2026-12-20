@@ -211,6 +211,8 @@ struct Stats {
   // Shared KV pool (0 = none: every slot owns its context): tokens in the pool, tokens held by the
   // running requests' pages, and requests preempted to free pages (their KV dropped; they wait and recompute it).
   int64_t kv_pool_tokens = 0, kv_used_tokens = 0;
+  // No pool: the context the slots hold now and what they can (StepModel::kv_fill_tokens; -1 = the model does not say).
+  int64_t kv_fill_tokens = -1, kv_slot_tokens = 0;
   uint64_t preemptions = 0;
   uint64_t yarn_retiers = 0;  // of them, requests that grew past their YaRN tier (re-prefilled in the next)
   // Prefix cache: prompt tokens of the requests that could use it (queries) and the tokens they

@@ -282,6 +282,8 @@ class StepModel {
   // them (begin() does too). 0 (the default): every slot owns capacity() tokens and kv_reserve always succeeds.
   virtual int64_t kv_pool_tokens() const { return 0; }
   virtual int64_t kv_free_tokens() const { return 0; }
+  // Without a pool: the tokens of context the slots hold now, for /metrics (-1 = not reported: no KV series).
+  virtual int64_t kv_fill_tokens() const { return -1; }
   virtual bool kv_reserve(int slot, int64_t tokens) { (void)slot, (void)tokens; return true; }
   virtual void kv_release(int slot) { (void)slot; }
   // The prefix cache. snap_capacity() > 0: the model keeps snapshots of a slot's sequence state (what

@@ -59,12 +59,14 @@ class Backend final : public serve::Backend {
     eo.snapshots = snapshots(o, c);
     eo.drafter_dir = o.drafter_model;
     eo.drafter_dense_bytes = o.drafter_int4 ? 4 : 1;
+    // XEN_MUSE_DRAFTER_BYTES=2: the drafter's matrices as stored (bf16), to measure what the int4 / int8 load costs in drafts
+    if (const char *e = std::getenv("XEN_MUSE_DRAFTER_BYTES"); e && std::atoi(e) == 2) eo.drafter_dense_bytes = 2;
     eo.seg_rows = seg_rows(o);
     eo.drafter_cut = o.drafter_cut;
     model_ = std::make_unique<EngineModel>(*fab_, o.model_dir, eo);
     if (!eo.drafter_dir.empty())
       std::fprintf(stderr, "server: drafter %s: DFlash 2, %s matrices, %.2f GiB on the card, up to %d drafts per step\n", eo.drafter_dir.c_str(),
-                   o.drafter_int4 ? "int4" : "int8", static_cast<double>(model_->drafter_bytes()) / 1073741824.0, model_->draft_depth(1));
+                   eo.drafter_dense_bytes == 2 ? "bf16" : o.drafter_int4 ? "int4" : "int8", static_cast<double>(model_->drafter_bytes()) / 1073741824.0, model_->draft_depth(1));
     if (eo.snapshots > 0)
       std::fprintf(stderr, "server: prefix cache on: up to %d snapshots of %.1f MiB on the card (the sliding layers' KV rings), mark from %d tokens\n", eo.snapshots,
                    static_cast<double>(EngineModel::snapshot_bytes(c, eo.prefill_chunk)) / 1048576.0, o.prefix_mark_min);

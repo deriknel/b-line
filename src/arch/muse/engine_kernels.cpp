@@ -163,6 +163,102 @@ void post_norm_add(sycl::queue &q, const float *o, bf16 *res, const bf16 *gain, 
   });
 }
 
+namespace {
+class PostNormAddNormK;
+class RowArgmaxK;
+}
+void post_norm_add_norm(sycl::queue &q, const float *o, bf16 *res, const bf16 *gain, int n, float eps, int rows, const bf16 *gain2, float eps2, bf16 *out,
+                        bool centered) {
+  q.submit([&](sycl::handler &cgh) {
+    sycl::local_accessor<float, 1> red(sycl::range<1>(256), cgh);
+    cgh.parallel_for<PostNormAddNormK>(sycl::nd_range<1>(static_cast<size_t>(rows) * 256, 256), [=](sycl::nd_item<1> it) {
+      const int tid = static_cast<int>(it.get_local_id(0));
+      const int row = static_cast<int>(it.get_group(0));
+      const float *orow = o + static_cast<size_t>(row) * n;
+      bf16 *rr = res + static_cast<size_t>(row) * n;
+      bf16 *yr = out + static_cast<size_t>(row) * n;
+      const int per = (n + 255) / 256;
+      float ss = 0.0f;
+      float vals[32];
+      int cnt = 0;
+      for (int i = 0; i < per && cnt < 32; ++i, ++cnt) {
+        const int j = tid + i * 256;
+        const float v = j < n ? bf16_round(orow[j]) : 0.0f;
+        vals[cnt] = v;
+        ss += v * v;
+      }
+      red[tid] = ss;
+      sycl::group_barrier(it.get_group());
+      for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) red[tid] += red[tid + stride];
+        sycl::group_barrier(it.get_group());
+      }
+      const float inv = 1.0f / sycl::sqrt(red[0] / static_cast<float>(n) + eps);
+      sycl::group_barrier(it.get_group());  // every item has read red[0] before the second sum overwrites it
+      // the new residual (what post_norm_add stores), kept as the bf16 value rmsnorm_rows would read back
+      ss = 0.0f;
+      for (int i = 0; i < cnt; ++i) {
+        const int j = tid + i * 256;
+        float v = 0.0f;
+        if (j < n) {
+          const bf16 nb = f2b(b2f(rr[j]) + bf16_round((vals[i] * inv) * (1.0f + b2f(gain[j]))));
+          rr[j] = nb;
+          v = b2f(nb);
+        }
+        vals[i] = v;
+        ss += v * v;
+      }
+      red[tid] = ss;
+      sycl::group_barrier(it.get_group());
+      for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) red[tid] += red[tid + stride];
+        sycl::group_barrier(it.get_group());
+      }
+      const float inv2 = 1.0f / sycl::sqrt(red[0] / static_cast<float>(n) + eps2);
+      for (int i = 0; i < cnt; ++i) {
+        const int j = tid + i * 256;
+        if (j >= n) break;
+        const float g = centered ? (1.0f + b2f(gain2[j])) : b2f(gain2[j]);
+        yr[j] = f2b((vals[i] * inv2) * g);
+      }
+    });
+  });
+}
+
+sycl::event row_argmax(sycl::queue &q, const float *logits, int n, int rows, uint64_t *keys) {
+  const int chunks = argmax_chunks(n);
+  constexpr int kLocal = 256, kPer = kArgmaxChunk / kLocal;
+  return q.submit([&](sycl::handler &cgh) {
+    sycl::local_accessor<uint64_t, 1> red(sycl::range<1>(kLocal), cgh);
+    cgh.parallel_for<RowArgmaxK>(sycl::nd_range<1>(static_cast<size_t>(rows) * chunks * kLocal, kLocal), [=](sycl::nd_item<1> it) {
+      const int tid = static_cast<int>(it.get_local_id(0));
+      const int64_t gid = static_cast<int64_t>(it.get_group(0));
+      const int chunk = static_cast<int>(gid % chunks);
+      const int64_t row = gid / chunks;
+      const float *x = logits + row * n;
+      uint64_t best = 0;
+      for (int i = 0; i < kPer; ++i) {
+        const int j = chunk * kArgmaxChunk + tid * kPer + i;
+        if (j >= n) break;
+        float v = x[j];
+        if (!(v == v)) continue;  // a NaN compares false on the host too
+        if (v == 0.0f) v = 0.0f;  // -0 == +0
+        const uint32_t b = sycl::bit_cast<uint32_t>(v);
+        const uint32_t ord = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+        const uint64_t key = (static_cast<uint64_t>(ord) << 32) | static_cast<uint64_t>(0xFFFFFFFFu - static_cast<uint32_t>(j));
+        best = key > best ? key : best;
+      }
+      red[tid] = best;
+      sycl::group_barrier(it.get_group());
+      for (int stride = kLocal / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) red[tid] = red[tid + stride] > red[tid] ? red[tid + stride] : red[tid];
+        sycl::group_barrier(it.get_group());
+      }
+      if (tid == 0) keys[gid] = red[0];
+    });
+  });
+}
+
 // ---- Q/K per-head norm, RoPE (local only) and bf16 KV write -------------------------------------------------------
 namespace {
 class QkPrepK;

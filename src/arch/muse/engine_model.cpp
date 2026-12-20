@@ -96,6 +96,9 @@ struct EngineModel::Impl {
   int lrows = 1;          // rows the last run left in row_host / picks
   int pf_parity = 0;
   std::vector<int32_t> picks_h;
+  uint64_t *keys_d = nullptr;  // [seg_rows][argmax_chunks(vocab)]
+  std::vector<uint64_t> keys_h;
+  bool logits_fresh = false;   // row_host holds the last run's rows
   bf16 *lend_t = nullptr, *lend_tn = nullptr;
   float *lend_part = nullptr, *lend_ykv = nullptr;
   std::vector<Snap> snaps;
@@ -272,6 +275,40 @@ struct EngineModel::Impl {
     pos_word_d = alloc<int32_t>(1);
     row_host.assign(static_cast<size_t>(V) * static_cast<size_t>(seg_rows), 0.0f);
     picks_h.assign(static_cast<size_t>(seg_rows), -1);
+    keys_d = alloc<uint64_t>(static_cast<size_t>(seg_rows) * static_cast<size_t>(gpu::argmax_chunks(V)));
+    keys_h.assign(static_cast<size_t>(seg_rows) * static_cast<size_t>(gpu::argmax_chunks(V)), 0);
+  }
+
+  // XEN_MUSE_PROFILE: 1 = wall times of a run's parts that need no extra wait (submit, the cards, the host tail, the
+  // drafter); 2 = also a wait after every stage, summed per stage (slower: the stages no longer overlap their
+  // submission). Printed per request (begin) to stderr.
+  int prof = std::getenv("XEN_MUSE_PROFILE") ? std::atoi(std::getenv("XEN_MUSE_PROFILE")) : 0;
+  enum { kPNorm, kPQkvg, kPPrep, kPAttn, kPAttnG, kPGateO, kPMlpGu, kPSwiglu, kPDown, kPHead, kPStages };
+  double p_stage[kPStages] = {}, p_submit = 0, p_cards = 0, p_tail = 0, p_draft = 0, p_pf = 0;
+  int64_t p_runs = 0, p_rows = 0, p_pf_rows = 0;
+  using clk = std::chrono::steady_clock;
+  static double ms_since(clk::time_point t0) { return std::chrono::duration<double, std::milli>(clk::now() - t0).count(); }
+  void stage(sycl::queue &q, int s, clk::time_point &t0) {
+    if (prof < 2) return;
+    q.wait();
+    p_stage[s] += ms_since(t0);
+    t0 = clk::now();
+  }
+  void prof_print() {
+    if (!prof || (p_runs == 0 && p_pf_rows == 0)) return;
+    static const char *names[kPStages] = {"norm", "qkvg", "prep", "attn_local", "attn_global", "gate+o", "mlp_gu", "swiglu", "down", "head"};
+    const double n = static_cast<double>(std::max<int64_t>(1, p_runs));
+    std::fprintf(stderr, "muse profile: %lld verify runs, %.2f rows each: submit %.2f ms, cards %.2f, host tail %.2f, drafter %.2f per run; prefill %lld rows %.1f ms (%.0f tok/s)\n",
+                 static_cast<long long>(p_runs), static_cast<double>(p_rows) / n, p_submit / n, p_cards / n, p_tail / n, p_draft / n,
+                 static_cast<long long>(p_pf_rows), p_pf, p_pf > 0 ? static_cast<double>(p_pf_rows) / p_pf * 1e3 : 0.0);
+    if (prof >= 2) {
+      std::fprintf(stderr, "muse profile stages (ms per run):");
+      for (int s = 0; s < kPStages; ++s) std::fprintf(stderr, " %s %.2f", names[s], p_stage[s] / n);
+      std::fprintf(stderr, "\n");
+    }
+    for (double &x : p_stage) x = 0;
+    p_submit = p_cards = p_tail = p_draft = p_pf = 0;
+    p_runs = p_rows = p_pf_rows = 0;
   }
 
   bool debug = std::getenv("XEN_MUSE_DEBUG") != nullptr;
@@ -317,16 +354,23 @@ struct EngineModel::Impl {
     sycl::queue &q = fab.compute(static_cast<size_t>(card));
     const int D = cfg.hidden, H = cfg.heads, KVH = cfg.kv_heads, HD = cfg.head_dim, I = cfg.intermediate, V = cfg.vocab;
     const int QD = H * HD;
-    q.memcpy(ids_d, tokens, static_cast<size_t>(rows) * sizeof(int32_t)).wait();
+    // (no wait: the queue is in order and the run's own wait below comes before `tokens` and pos32 go away)
+    q.memcpy(ids_d, tokens, static_cast<size_t>(rows) * sizeof(int32_t));
     const int32_t pos32 = static_cast<int32_t>(pos);
-    q.memcpy(pos_word_d, &pos32, sizeof(int32_t)).wait();
+    q.memcpy(pos_word_d, &pos32, sizeof(int32_t));
+    const auto t_run = clk::now();
+    auto ts = t_run;
+    const bool pv = prof >= 2 && verifying;
     gpu::embed_norm(q, embed, ids_d, rows, cfg.rms_eps, res);
     if (pos == 0) tap("embed", res, static_cast<size_t>(rows) * D, true);
+    // xn = the layer's input norm of res: layer 0's here, every later one (and the final norm) in the launch that adds
+    // the layer before's MLP to res (post_norm_add_norm: the two launches' bits in one)
+    gpu::rmsnorm_rows(q, res, layers[0].in_norm, D, cfg.rms_eps, rows, xn, true);
     for (int l = 0; l < cfg.layers; ++l) {
       LayerW &w = layers[static_cast<size_t>(l)];
       const bool local = cfg.local[static_cast<size_t>(l)] != 0;
       const int ring = ring_pages_[static_cast<size_t>(l)];
-      gpu::rmsnorm_rows(q, res, w.in_norm, D, cfg.rms_eps, rows, xn, true);
+      if (pv) stage(q, kPNorm, ts);
       gemm(w.q, xn, q_f, rows);
       gemm(w.k, xn, k_f, rows);
       gemm(w.v, xn, v_f, rows);
@@ -336,8 +380,10 @@ struct EngineModel::Impl {
         tap("q_f", q_f, static_cast<size_t>(rows) * QD, false);
         tap("gate_f", gate_f, static_cast<size_t>(rows) * QD, false);
       }
+      if (pv) stage(q, kPQkvg, ts);
       gpu::qk_prep(q, q_f, k_f, v_f, q_b, kv_k[static_cast<size_t>(l)], kv_v[static_cast<size_t>(l)], rows, pos, inv_freq, H, KVH, HD, cfg.qk_scale,
                    cfg.rms_eps, local, ring);
+      if (pv) stage(q, kPPrep, ts);
       {
         // The engine's XMX gated-GQA core (gqa_fa.cpp's 256-GRF fa body) at Muse's shape: 16 q heads per kv head,
         // head_dim 128, bf16 KV; windowed (ring) on the sliding layers, full NoPE on the global ones. The gate is the
@@ -370,35 +416,63 @@ struct EngineModel::Impl {
         tap("q_b", q_b, static_cast<size_t>(rows) * QD, true);
         tap("attn_b", attn_b, static_cast<size_t>(rows) * QD, true);
       }
+      if (pv) stage(q, local ? kPAttn : kPAttnG, ts);
       gpu::gate_apply(q, attn_b, gate_f, rows * QD);
       if (pos == 0 && l == 0) tap("gated", attn_b, static_cast<size_t>(rows) * QD, true);
       gemm(w.o, attn_b, o_f, rows);
       if (pos == 0 && l == 0) tap("o_f", o_f, static_cast<size_t>(rows) * D, false);
-      gpu::post_norm_add(q, o_f, res, w.post_attn, D, cfg.post_norm_eps, rows);
+      if (pv) stage(q, kPGateO, ts);
+      gpu::post_norm_add_norm(q, o_f, res, w.post_attn, D, cfg.post_norm_eps, rows, w.pre_ffn, cfg.rms_eps, xn, true);
       if (pos == 0 && l == 0) tap("res_post", res, static_cast<size_t>(rows) * D, true);
-      gpu::rmsnorm_rows(q, res, w.pre_ffn, D, cfg.rms_eps, rows, xn, true);
+      if (pv) stage(q, kPNorm, ts);
       gemm(w.mlp_gu, xn, gu_f, rows);
+      if (pv) stage(q, kPMlpGu, ts);
       gpu::swiglu(q, gu_f, I, rows, ffn_b);
+      if (pv) stage(q, kPSwiglu, ts);
       gemm(w.mlp_down, ffn_b, o_f, rows);
-      gpu::post_norm_add(q, o_f, res, w.post_ffn, D, cfg.post_norm_eps, rows);
+      if (pv) stage(q, kPDown, ts);
+      {
+        const bool last = l + 1 == cfg.layers;
+        gpu::post_norm_add_norm(q, o_f, res, w.post_ffn, D, cfg.post_norm_eps, rows, last ? final_norm : layers[static_cast<size_t>(l) + 1].in_norm, cfg.rms_eps,
+                                xn, !last);
+      }
       if (df && feat_of[static_cast<size_t>(l)] >= 0)
         df->capture(0, q, feat_of[static_cast<size_t>(l)], res, rows, verifying ? df->step_features(0) : df->prefill_features(0));
     }
-    gpu::rmsnorm_rows(q, res, final_norm, D, cfg.rms_eps, rows, xn, false);
+    if (pv) stage(q, kPNorm, ts);
     if (pos == 0) tap("res_final", res, static_cast<size_t>(rows) * D, true);
     lrows = verifying ? rows : 1;
     gemm(head, xn + static_cast<size_t>(rows - lrows) * D, logits_d, lrows);
     if (pos == 0) tap("logits", logits_d, static_cast<size_t>(V), false);
     gpu::softcap(q, logits_d, V * lrows, cfg.output_multiplier, cfg.logit_softcap);
-    q.memcpy(row_host.data(), logits_d, static_cast<size_t>(V) * static_cast<size_t>(lrows) * sizeof(float)).wait();
+    const double submit_ms = ms_since(t_run);
+    if (prof) q.wait();
+    if (pv) stage(q, kPHead, ts);
+    const double cards_ms = ms_since(t_run) - submit_ms;
+    const auto t_tail = clk::now();
+    // the picks on the card (a row's chunk maxima; the host takes the max of ~50 keys per row); the logits rows stay
+    // there until a sampled request asks for them (fetch_logits)
+    const int chunks = gpu::argmax_chunks(V);
+    gpu::row_argmax(q, logits_d, V, lrows, keys_d);
+    q.memcpy(keys_h.data(), keys_d, static_cast<size_t>(lrows) * static_cast<size_t>(chunks) * sizeof(uint64_t)).wait();
+    logits_fresh = false;
     for (int r = 0; r < lrows; ++r) {
-      const float *x = row_host.data() + static_cast<size_t>(r) * V;
-      int best = 0;
-      for (int i = 1; i < V; ++i)
-        if (x[i] > x[best]) best = i;
-      picks_h[static_cast<size_t>(r)] = best;
+      const uint64_t *k = keys_h.data() + static_cast<size_t>(r) * static_cast<size_t>(chunks);
+      picks_h[static_cast<size_t>(r)] = gpu::argmax_column(*std::max_element(k, k + chunks));
     }
     last_pick = picks_h[static_cast<size_t>(lrows - 1)];
+    if (prof) {
+      if (verifying) ++p_runs, p_rows += rows, p_submit += submit_ms, p_cards += cards_ms, p_tail += ms_since(t_tail);
+      else p_pf_rows += rows, p_pf += ms_since(t_run);
+    }
+  }
+
+  // row_host = the last run's logits rows (lrows of them), copied once per run and only when asked for.
+  void fetch_logits() {
+    if (logits_fresh) return;
+    sycl::queue &q = fab.compute(static_cast<size_t>(card));
+    q.memcpy(row_host.data(), logits_d, static_cast<size_t>(cfg.vocab) * static_cast<size_t>(lrows) * sizeof(float)).wait();
+    logits_fresh = true;
   }
 
   // The drafter after rows were kept: `ctx` of the last verify's rows (at p0 ..) into its context, then a block of
@@ -409,6 +483,7 @@ struct EngineModel::Impl {
     if (block < 2) block = 0;
     if (ctx == 0 && block == 0) return {};
     auto d = df->pass({arch::DFlash::Seg{0, p0, pos, anchor}}, ctx, block)[0];
+    p_draft += df->draft_ms();
     if (static_cast<int>(d.size()) > depth) d.resize(static_cast<size_t>(std::max(0, depth)));
     return d;
   }
@@ -435,6 +510,7 @@ bool EngineModel::snap_live(int slot) const { return slot == 0 && snap_capacity(
 int64_t EngineModel::drafter_snapshot_bytes() const { return impl_->df ? static_cast<int64_t>(impl_->df->ring_slot_bytes(0)) : 0; }
 size_t EngineModel::drafter_bytes() const { return impl_->df ? impl_->df->card_bytes(0) : 0; }
 int EngineModel::max_rows() const { return impl_->seg_rows; }
+int64_t EngineModel::kv_fill_tokens() const { return impl_->pos; }
 int EngineModel::draft_depth(int) const { return impl_->df ? std::min(impl_->seg_rows - 1, impl_->df->max_depth()) : 0; }
 
 std::vector<int32_t> EngineModel::first_drafts(int slot, int32_t first, int depth, int) {
@@ -515,6 +591,7 @@ void EngineModel::snap_free(int id) {
 
 void EngineModel::begin(int slot) {
   if (slot != 0) fail("slot " + std::to_string(slot) + " (one slot)");
+  impl_->prof_print();
   impl_->pos = 0;
   impl_->vrows = 0;
   impl_->last_pick = -1;
@@ -539,6 +616,7 @@ void EngineModel::prefill(int slot, const int32_t *tokens, int n, int32_t next) 
 
 int32_t EngineModel::prefill_pick() { return impl_->last_pick; }
 void EngineModel::prefill_logits(std::vector<float> &row) {
+  impl_->fetch_logits();
   row.assign(impl_->row_host.begin(), impl_->row_host.begin() + static_cast<std::ptrdiff_t>(impl_->cfg.vocab));
 }
 
@@ -558,6 +636,7 @@ void EngineModel::picks(int rows, int32_t *out) {
 }
 void EngineModel::logits(int rows, std::vector<float> &out) {
   if (rows < 1 || rows > impl_->lrows) fail("logits: " + std::to_string(rows) + " rows of " + std::to_string(impl_->lrows));
+  impl_->fetch_logits();
   out.assign(impl_->row_host.begin(), impl_->row_host.begin() + static_cast<std::ptrdiff_t>(static_cast<size_t>(rows) * static_cast<size_t>(impl_->cfg.vocab)));
 }
 

@@ -66,6 +66,7 @@ class EngineModel final : public core::StepModel {
   // Speculative decoding with the drafter: one sequence, chains (no trees).
   int draft_depth(int sequences) const override;
   int64_t kv_ahead(int depth) const override { return 1 + depth; }
+  int64_t kv_fill_tokens() const override;  // the slot's position: the context it holds
   bool verifies_trees(std::span<const int>, std::span<const int>) const override { return false; }
   std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override;
   void verify(const std::vector<SpecSeg> &segs) override;
