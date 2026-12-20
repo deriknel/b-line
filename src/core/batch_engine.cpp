@@ -1715,6 +1715,8 @@ void BatchEngine::kv_stats() {
   std::lock_guard<std::mutex> lk(stats_mu_);
   stats_.kv_pool_tokens = pool;
   stats_.kv_used_tokens = pool > 0 ? pool - m_.kv_free_tokens() : 0;
+  stats_.kv_fill_tokens = pool > 0 ? -1 : m_.kv_fill_tokens();
+  stats_.kv_slot_tokens = static_cast<int64_t>(m_.slots()) * m_.capacity();
 }
 
 // Every member's first token of a finished call for several requests, read before anything reuses the head
@@ -3506,7 +3508,7 @@ void BatchEngine::loop() {
         stats_.running = static_cast<uint32_t>(active_.size());
       }
     }
-    if (kv_shared_) kv_stats();
+    if (kv_shared_ || m_.kv_fill_tokens() >= 0) kv_stats();
     if (pc_on_) pc_stats();
     {
       std::lock_guard<std::mutex> lk(stats_mu_);

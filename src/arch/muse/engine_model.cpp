@@ -1941,6 +1941,11 @@ int EngineModel::lookup_seg_rows_max() const { return (impl_->dflash && impl_->c
 bool EngineModel::has_drafter() const { return impl_->dflash != nullptr; }
 int EngineModel::prefill_chunk() const { return impl_->rows_max; }
 int64_t EngineModel::position() const { return impl_->pos[0]; }
+int64_t EngineModel::kv_fill_tokens() const {
+  int64_t n = 0;
+  for (int64_t p : impl_->pos) n += p;
+  return n;
+}
 
 int EngineModel::draft_depth(int sequences) const {
   if (!impl_->dflash || sequences < 1 || sequences > impl_->num_slots) return 0;

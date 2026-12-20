@@ -88,6 +88,7 @@ class EngineModel final : public core::StepModel {
   bool verifies_trees(std::span<const int> slots, std::span<const int> rows) const override;
 
   int64_t position() const;
+  int64_t kv_fill_tokens() const override;  // the slots' positions: the context they hold
 
   // Multimodal vision embedding store (host RAM, 0 GPU VRAM; nullptr = text-only mode).
   void set_vision_store(MuseVisionStore *store);
