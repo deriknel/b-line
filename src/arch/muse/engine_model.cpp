@@ -2580,6 +2580,33 @@ void EngineModel::snap_restore(int slot, int id) {
   m.pos[static_cast<size_t>(slot)] = s.pos;
   m.tree_parents_[static_cast<size_t>(slot)].clear();
 }
+void EngineModel::snap_fork(int dst, int src, int id) {
+  Impl &m = *impl_;
+  if (dst < 0 || dst >= m.num_slots || src < 0 || src >= m.num_slots || dst == src || id < 0 || id >= snap_capacity())
+    fail("snap_fork: slot " + std::to_string(src) + " -> " + std::to_string(dst) + " id " + std::to_string(id));
+  const Impl::Snap &s = m.snaps[static_cast<size_t>(id)];
+  if (s.slot != src || s.pos <= 0 || s.pos > m.pos[static_cast<size_t>(src)])
+    fail("snap_fork: snapshot of slot " + std::to_string(s.slot) + " at " + std::to_string(s.pos) + ", source slot " + std::to_string(src) + " at " +
+         std::to_string(m.pos[static_cast<size_t>(src)]));
+  if (m.dflash) m.dflash->settle(dst, 0);
+  for (int c = 0; c < m.C; ++c) {
+    sycl::queue &q = m.fab.compute(static_cast<size_t>(c));
+    m.copy_rings(c, dst, s.rings[static_cast<size_t>(c)], false);
+    // the source's pages below the snapshot (it writes only at or past its own position), slot to slot on the card
+    std::vector<std::pair<void *, size_t>> from, to;
+    for (int l = 0; l < m.cfg.layers; ++l) {
+      if (m.cs[static_cast<size_t>(c)].ring_pages[static_cast<size_t>(l)]) continue;
+      const size_t pages = static_cast<size_t>((s.pos + 63) / 64);
+      m.kv_pieces(c, l, src, pages, [&](void *p, size_t b) { from.emplace_back(p, b); });
+      m.kv_pieces(c, l, dst, pages, [&](void *p, size_t b) { to.emplace_back(p, b); });
+    }
+    for (size_t i = 0; i < from.size(); ++i) q.memcpy(to[i].first, from[i].first, from[i].second);
+    if (m.dflash) m.dflash->ring_copy(c, q, dst, s.draft[static_cast<size_t>(c)], false);
+    q.wait_and_throw();
+  }
+  m.pos[static_cast<size_t>(dst)] = s.pos;
+  m.tree_parents_[static_cast<size_t>(dst)].clear();
+}
 void EngineModel::snap_free(int id) {
   if (id < 0 || id >= snap_capacity()) fail("snap_free: id " + std::to_string(id));
   impl_->snaps[static_cast<size_t>(id)].pos = 0;
