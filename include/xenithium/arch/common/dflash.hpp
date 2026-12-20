@@ -174,6 +174,7 @@ class DFlash {
   // The same from a residual of `streams` hyper-connection streams ([rows][streams][hidden], arch qwen38): the feature
   // is the streams' mean (the checkpoint's training capture).
   void capture_mean(int c, sycl::queue &q, int j, const bf16 *res, int streams, int rows, bf16 *dst) const;
+  int feature_cols() const { return static_cast<int>(fcols_); }  // a feature row's columns on a card (capture's dst rows)
   bf16 *step_features(int c) const { return cards_[static_cast<size_t>(c)].feat_step; }     // [kRows][F]: the last verify's rows
   bf16 *prefill_features(int c) const { return cards_[static_cast<size_t>(c)].feat_pf; }    // [prefill_rows][F]: the chunk's rows
   // A verify of unequal segments leaves step_features in its row order; save_step_features(rows) copies them aside once,

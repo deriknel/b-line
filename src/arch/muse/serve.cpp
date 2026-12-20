@@ -26,7 +26,7 @@ void check(const serve::Options &o) {
   // (--card 1 with XEN_MUSE_CARD2=0: the first layers on device 1, the head and the drafter on device 0)
   if (o.tp != 1 || o.card < 0 || o.card > 1) throw serve::OptionError("Muse runs with --tp 1 (a second card: XEN_MUSE_CARD2) and --card 0 or 1");
   if (o.kv != "bf16") throw serve::OptionError("Muse serves --kv bf16 KV only for now (int8 KV for 1M context is the follow-up)");
-  if (o.slots != 1) throw serve::OptionError("Muse currently serves --slots 1 only");
+  if (o.slots < 1 || o.slots > 8) throw serve::OptionError("Muse serves --slots 1..8");
   // (--drafter defaults to 1 for the MTP-carrying archs; Muse has no MTP layer and ignores it. --drafter-model: the
   // DFlash 2 checkpoint, Muse-Glimmer-1.5-30B-assistant)
   if (!o.mtp.empty()) throw serve::OptionError("Muse has no MTP drafter (--drafter-model takes its DFlash 2 drafter)");
@@ -87,6 +87,11 @@ class Backend final : public serve::Backend {
     fab_ = std::make_unique<Fabric>(*loader_, serve::cards_for(*loader_, o.tp, o.card, "muse", true), false);
     EngineOptions eo;
     eo.context = o.context;
+    eo.slots = o.slots;
+    // XEN_MUSE_STEP_ROWS: the largest step's rows (default 8 a slot, up to 64); XEN_MUSE_WIDE_FROM: the sequences from
+    // which each gets its own 8 rows on the many-row GEMMs (default 3; fewer share one 8-row step)
+    if (const char *e = std::getenv("XEN_MUSE_STEP_ROWS")) eo.step_rows = std::atoi(e);
+    if (const char *e = std::getenv("XEN_MUSE_WIDE_FROM")) eo.wide_from = std::atoi(e);
     eo.prefill_chunk = chunk_of(o);
     eo.threads = o.threads;
     const Config c = Config::load(o.model_dir);
@@ -112,6 +117,9 @@ class Backend final : public serve::Backend {
       if (const char *w = std::getenv("XEN_MUSE_TP_WIRE")) eo.tp_wire16 = std::string_view(w) == "bf16";
     }
     model_ = std::make_unique<EngineModel>(*fab_, o.model_dir, eo);
+    if (o.slots > 1)
+      std::fprintf(stderr, "server: %d slots of %lld tokens, %.2f GiB of KV each; a step's %d rows are shared between the sequences decoding\n", o.slots,
+                   static_cast<long long>(o.context), static_cast<double>(EngineModel::slot_kv_bytes(c, o.context, eo.prefill_chunk)) / 1073741824.0, model_->max_rows());
     if (model_->cards() == 2)
       std::fprintf(stderr, "server: two cards: layers 0-%d on the first, %d-%d, the head and the drafter on the second; a prompt is read by both at once\n",
                    model_->split_layer() - 1, model_->split_layer(), model_->config().layers - 1);

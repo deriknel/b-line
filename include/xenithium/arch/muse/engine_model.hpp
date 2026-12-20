@@ -26,7 +26,15 @@ class VisionStore;
 namespace xenithium::arch::muse {
 
 struct EngineOptions {
-  int64_t context = 8192;    // KV rows: the 13 global layers hold context rows, the 39 sliding layers a 2048 ring
+  int64_t context = 8192;    // KV rows per slot: the 13 global layers hold context rows, the 39 sliding layers a 2048 ring
+  // Sequences served at once (1..8), each with its own KV. A step's seg_rows rows are shared between the sequences
+  // decoding (the weights are read once for them all): 7 drafts for one, 3 each for two, 1 each for four, none past.
+  int slots = 1;
+  // Rows of the largest step (0 = seg_rows per slot, up to 64). One or two sequences share one seg_rows-row step on the
+  // decode GEMMs (the weights read once). From wide_from sequences on every sequence gets seg_rows rows of its own and
+  // the step's projections run on the many-row GEMMs (the prompt path: a fixed cost a step, then little per row).
+  int step_rows = 0;
+  int wide_from = 4;
   int prefill_chunk = 256;   // prompt rows per prefill call
   int threads = 16;          // loader threads
   // The DFlash 2 drafter (Muse-Glimmer-1.5-30B-assistant, a `DFlash2DraftModel` checkpoint); empty = none.
@@ -70,10 +78,12 @@ class EngineModel final : public core::StepModel {
   const EngineStats &stats() const;
 
   // core::StepModel
-  int slots() const override { return 1; }
+  int slots() const override;
   int64_t capacity() const override;
   int64_t vocab() const override;
   int max_rows() const override;
+  int step_rows_at(int sequences) const override;
+  int seg_rows_max() const override;
   int prefill_chunk() const override;
   void begin(int slot) override;
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override;
@@ -119,6 +129,7 @@ class EngineModel final : public core::StepModel {
   int snap_align() const override { return 64; }
   // Bytes of one snapshot at this prefill chunk (the rings of every sliding layer, K and V).
   static int64_t snapshot_bytes(const Config &c, int prefill_chunk);
+  static int64_t slot_kv_bytes(const Config &c, int64_t context, int prefill_chunk);  // one slot's KV on the cards
   int64_t drafter_snapshot_bytes() const;  // a snapshot's drafter rings (0 without a drafter)
   size_t drafter_bytes() const;            // the drafter's weights, rings and scratch on the card
 
