@@ -67,6 +67,10 @@ void swiglu(sycl::queue &q, const float *gu, int inter, int rows, bf16 *h);
 void swiglu2(sycl::queue &q, const float *g, const float *u, int inter, int rows, bf16 *h);
 // o[i] += part[i] (fp32), n elements: the other card's share of a column-split product. Submits only.
 sycl::event add_part(sycl::queue &q, float *o, const float *part, int n);
+// The same with the share on a bf16 wire (it was rounded once on its card: to_bf16).
+sycl::event add_part16(sycl::queue &q, float *o, const bf16 *part, int n);
+// out[i] = bf16(x[i]) (round to nearest even, as every bf16 rounding here). Submits only.
+sycl::event to_bf16(sycl::queue &q, const float *x, bf16 *out, int n);
 
 // logits = cap * tanh(logits * mult / cap), in place.
 void softcap(sycl::queue &q, float *logits, int n, float mult, float cap);

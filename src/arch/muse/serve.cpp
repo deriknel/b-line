@@ -107,6 +107,7 @@ class Backend final : public serve::Backend {
       if (const char *sp = std::getenv("XEN_MUSE_SPLIT")) eo.split = std::atoi(sp);
       // XEN_MUSE_TP=<n>: a verify's MLPs on both cards at once, the other card on n x 128 of the hidden columns (0 = off)
       if (const char *tp = std::getenv("XEN_MUSE_TP")) eo.tp_far = std::atoi(tp);
+      if (const char *w = std::getenv("XEN_MUSE_TP_WIRE")) eo.tp_wire16 = std::string_view(w) == "bf16";
     }
     model_ = std::make_unique<EngineModel>(*fab_, o.model_dir, eo);
     if (model_->cards() == 2)

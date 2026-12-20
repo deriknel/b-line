@@ -1,4 +1,4 @@
-// Xenithium · muse arch: the engine's B70 runtime for Muse-Glimmer-1.5-30B (text only, one card).
+// Xenithium · muse arch: the engine's B70 runtime for Muse-Glimmer-1.5-30B (one card or two).
 // Changed in 2026 by nxtlvltech: new file for the GPU/engine path (not upstream; see NOTICE, CHANGES.md).
 //
 // Per layer: CenteredRMSNorm (1 + w) on the bf16 residual -> q, k, v, gate W4 GEMMs (engine XMX w4a16_gemm_rows /
@@ -77,6 +77,7 @@ struct EngineModel::Impl {
     int32_t *page_table = nullptr, *pos_word_d = nullptr;
     bf16 *tap_d = nullptr;   // side 1: a side-0 feature row block on its way to the drafter
     float *o2_f = nullptr;   // the split MLP: the other card's partial sum
+    bf16 *w16 = nullptr;     // a bf16 wire's rows on this card (the partial sum, either direction)
     bf16 *x_h = nullptr;     // pinned host: this side's MLP input on its way to the other card
     float *o_h = nullptr;    // pinned host: this side's partial sum on its way back
     size_t ring_elems = 0;   // its sliding layers' rings (K and V)
@@ -501,6 +502,7 @@ struct EngineModel::Impl {
       s.gu_f = alloc<float>(sd, R * 2 * I);
       s.pos_word_d = alloc<int32_t>(sd, 1);
       if (tp_far) {
+        s.w16 = alloc<bf16>(sd, 32 * static_cast<size_t>(D));
         s.o2_f = alloc<float>(sd, 32 * static_cast<size_t>(D));
         s.x_h = static_cast<bf16 *>(s.fab->alloc_host(32 * static_cast<size_t>(D) * sizeof(bf16)));
         s.o_h = static_cast<float *>(s.fab->alloc_host(32 * static_cast<size_t>(D) * sizeof(float)));
@@ -714,9 +716,16 @@ struct EngineModel::Impl {
         gemm(oq, w.tu[1], o.xn, o.gu_f + static_cast<size_t>(rows) * tp_far, rows);
         gpu::swiglu2(oq, o.gu_f, o.gu_f + static_cast<size_t>(rows) * tp_far, tp_far, rows, o.ffn_b);
         gemm(oq, w.td[1], o.ffn_b, o.o_f, rows);
-        oq.memcpy(o.o_h, o.o_f, ob).wait();
-        q.memcpy(s.o2_f, o.o_h, ob);
-        gpu::add_part(q, s.o_f, s.o2_f, rows * D);
+        if (opts.tp_wire16) {
+          gpu::to_bf16(oq, o.o_f, o.w16, rows * D);
+          oq.memcpy(o.o_h, o.w16, xb).wait();
+          q.memcpy(s.w16, o.o_h, xb);
+          gpu::add_part16(q, s.o_f, s.w16, rows * D);
+        } else {
+          oq.memcpy(o.o_h, o.o_f, ob).wait();
+          q.memcpy(s.o2_f, o.o_h, ob);
+          gpu::add_part(q, s.o_f, s.o2_f, rows * D);
+        }
         if (pv) stage(q, kPDown, ts);
       } else {
       gemm(q, w.mlp_gu, s.xn, s.gu_f, rows);

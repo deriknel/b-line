@@ -376,6 +376,16 @@ void swiglu2(sycl::queue &q, const float *g_in, const float *u_in, int inter, in
     h[i] = f2b(bf16_round(g * sigmoidf(g)) * u);
   });
 }
+namespace {
+class AddPart16K;
+class ToBf16K;
+}
+sycl::event add_part16(sycl::queue &q, float *o, const bf16 *part, int n) {
+  return q.parallel_for<AddPart16K>(sycl::range<1>(static_cast<size_t>(n)), [=](sycl::id<1> id) { o[id[0]] += b2f(part[id[0]]); });
+}
+sycl::event to_bf16(sycl::queue &q, const float *x, bf16 *out, int n) {
+  return q.parallel_for<ToBf16K>(sycl::range<1>(static_cast<size_t>(n)), [=](sycl::id<1> id) { out[id[0]] = f2b(bf16_round(x[id[0]])); });
+}
 sycl::event add_part(sycl::queue &q, float *o, const float *part, int n) {
   return q.parallel_for<AddPartK>(sycl::range<1>(static_cast<size_t>(n)), [=](sycl::id<1> id) { o[id[0]] += part[id[0]]; });
 }

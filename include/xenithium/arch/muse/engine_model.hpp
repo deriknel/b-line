@@ -45,6 +45,7 @@ struct EngineOptions {
   // their two partial sums added. Costs VRAM (the MLP once more over the two cards). The sum's order differs from one
   // card's, so the bits can. 0 = off.
   int tp_far = 0;
+  bool tp_wire16 = false;  // the other card's partial sum crosses as bf16 (half the bytes; one more rounding)
   bool quiet = false;
 };
 
