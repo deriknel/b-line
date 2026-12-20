@@ -2563,6 +2563,11 @@ int64_t EngineModel::snapshot_bytes(const Config &c, int prefill_chunk, const st
   const int64_t per_th = kv == "int4" ? c.head_dim / 2 + 8 : kv == "int8" ? c.head_dim + 4 : c.head_dim * 2;  // a token-head's K (or V)
   return int64_t{c.n_local} * 2 * ring_pages * 64 * c.kv_heads * per_th;
 }
+int64_t EngineModel::kv_fill_tokens() const {
+  int64_t n = 0;
+  for (int64_t p : impl_->pos) n += p;
+  return n;
+}
 int EngineModel::snap_capacity() const { return static_cast<int>(impl_->snaps.size()); }
 bool EngineModel::snap_live(int slot) const {
   return slot >= 0 && slot < impl_->num_slots && snap_capacity() > 0 && impl_->pos[static_cast<size_t>(slot)] > 0;
