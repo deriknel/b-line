@@ -34,6 +34,10 @@ struct EngineOptions {
   int drafter_dense_bytes = 4;  // arch::DFlashOptions::dense_bytes: 1 int8, 2 bf16, 4 int4 by round-to-nearest at load
   int seg_rows = 8;             // rows of one verify (the fed token + its drafts): 8 or 16
   double drafter_cut = 0.02;    // DFlashOptions::conf_cut
+  // > 0: the drafter drafts a best-first tree of up to this many nodes (1..seg_rows - 1) instead of a chain, and a
+  // verify's rows are that tree (DFlashOptions::tree). A tree row reads its ancestors only; the kept path's K / V rows
+  // move to their slots after the accept.
+  int drafter_tree = 0;
   int snapshots = 0;         // prefix-cache snapshots (each a copy of the sliding layers' KV rings, on the card)
   // A second card (a one-card fabric of its own): the layers from `split` on run there, with the head and the drafter;
   // a call's rows cross once through host memory and a prompt call is read by both cards at once, one call apart.
@@ -78,11 +82,12 @@ class EngineModel final : public core::StepModel {
   void step(const std::vector<int> &slots, const int32_t *tokens) override;
   void picks(int rows, int32_t *out) override;
   void logits(int rows, std::vector<float> &out) override;
-  // Speculative decoding with the drafter: one sequence, chains (no trees).
+  // Speculative decoding with the drafter: one sequence, chains or (EngineOptions::drafter_tree) trees.
   int draft_depth(int sequences) const override;
   int64_t kv_ahead(int depth) const override { return 1 + depth; }
   int64_t kv_fill_tokens() const override;  // the slot's position: the context it holds
-  bool verifies_trees(std::span<const int>, std::span<const int>) const override { return false; }
+  bool verifies_trees(std::span<const int>, std::span<const int>) const override;
+  std::vector<int> draft_parents(int slot) const override;
   std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override;
   void verify(const std::vector<SpecSeg> &segs) override;
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override;

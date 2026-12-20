@@ -196,6 +196,7 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
         // reads every slot below p0 and, among the block's own slots, only its ancestors and itself (bit i of ancm =
         // slot p0 + i): the keys the segment kernel's chain-over-ancestors view reads, in slot order.
         esimd::simd<uint32_t, 8> ancm(0xffffffffu);
+        esimd::simd<int32_t, 8> wback(0);  // a tree row's slot - its position (its window starts that much later)
         bool treeg = false;
         if (tree_rec) {
           const uint64_t tw = rec_word(tree_rec, kSegTree, kSegTreeHi);
@@ -207,6 +208,8 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
               int u = rg * 8 + r < nrows ? rg * 8 + r : 0;
               for (int d = 0; d < kTreeRows && u >= 0; ++d) a |= 1u << u, u = tree_parent(tw, u);
               ancm[r] = a;
+              const int jw = rg * 8 + r < nrows ? rg * 8 + r : 0;
+              wback[r] = jw - tree_depth(tw, jw);
             }
           }
         }
@@ -411,7 +414,7 @@ sycl::event attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
               dead |= ((esimd::simd<uint32_t, kTile>(bits) >> block) & 1u) == 0u;
             }
             if constexpr (FL) {
-              if (win > 0) dead |= ti + t0 <= rp - win;  // before the row's window
+              if (win > 0) dead |= ti + t0 <= rp - static_cast<int>(wback[r]) - win;  // before the row's window
             }
             sv.merge(esimd::simd<float, kTile>(-INFINITY), dead);
             const float mt = esimd::hmax<float>(sv);
@@ -772,7 +775,12 @@ int gqa_attn_fa_tail() { return g_tail_on; }
 // Arch muse: 16 q heads per kv head at head_dim 128, no output gate (the caller applies sigmoid(gate_proj) with the
 // merge's rounding), bf16 KV; windowed (window > 0, ring pages) or full NoPE; q / k already normed + roped.
 sycl::event gqa_attn_fa_muse(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const gqa_bf16 *qb,
-                             gqa_bf16 *attn, bool windowed) {
+                             gqa_bf16 *attn, bool windowed, const int32_t *tree_rec) {
+  if (tree_rec && m > 16) throw std::invalid_argument("gqa_attn_fa_muse: a tree is one block of up to 16 rows");
+  struct Guard {
+    explicit Guard(const int32_t *tr) { g_fa_dec = FaDec{nullptr, 0, false, tr}; }
+    ~Guard() { g_fa_dec = FaDec{}; }
+  } guard(tree_rec);
   if (s.kv != QsaKv::bf16 || s.head_dim != 128 || s.grp() != 16 || s.gate || c.slot_pages)
     throw std::invalid_argument("gqa_attn_fa_muse: bf16 KV, head_dim 128, 16 q heads per kv head, no gate, one slot");
   if (windowed && (s.window <= 0 || c.ring_pages < (s.window + m - 2) / kTile + 2))

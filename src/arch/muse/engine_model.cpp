@@ -36,6 +36,7 @@
 #include "xenithium/model/kv_spill.hpp"
 #include "xenithium/kernels/attention/gqa.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
+#include "xenithium/kernels/rows.hpp"
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
@@ -75,6 +76,7 @@ struct EngineModel::Impl {
     float *q_f = nullptr, *k_f = nullptr, *v_f = nullptr, *gate_f = nullptr, *o_f = nullptr, *gu_f = nullptr;
     float *inv_freq = nullptr;
     int32_t *page_table = nullptr, *pos_word_d = nullptr;
+    int32_t *tree_rec_d = nullptr;  // a tree verify's record (its kSegTree words)
     bf16 *tap_d = nullptr;   // side 1: a side-0 feature row block on its way to the drafter
     float *o2_f = nullptr;   // the split MLP: the other card's partial sum
     bf16 *w16 = nullptr;     // a bf16 wire's rows on this card (the partial sum, either direction)
@@ -235,6 +237,10 @@ struct EngineModel::Impl {
   int vrows = 0;          // rows of the pending verify (0 = none); they sit at pos .. pos + vrows - 1
   int lrows = 1;          // rows the last run left in row_host / picks
   int pf_parity = 0;
+  // draft trees: the pending verify's tree word (0 = a chain), its record on its way to the cards, the last drafts' parents
+  uint64_t tree_w = 0;
+  int32_t tree_rec_h[kernels::kSegRec] = {};
+  std::vector<int> draft_par;
   std::vector<int32_t> picks_h;
   uint64_t *keys_d = nullptr;  // [seg_rows][argmax_chunks(vocab)]
   std::vector<uint64_t> keys_h;
@@ -354,6 +360,7 @@ struct EngineModel::Impl {
     dop.prefill_rows = rows_max;
     dop.conf_cut = opts.drafter_cut;
     dop.wide = seg_rows >= 16 ? 1 : 0;
+    dop.tree = std::clamp(opts.drafter_tree, 0, seg_rows - 1);
     dop.profile = prof >= 3;  // XEN_MUSE_PROFILE=3: the drafter's passes waited and timed per stage
     arch::DFlashTarget tg;
     tg.hidden = cfg.hidden, tg.layers = cfg.layers, tg.vocab = cfg.vocab;
@@ -502,6 +509,7 @@ struct EngineModel::Impl {
       s.o_f = alloc<float>(sd, R * D);
       s.gu_f = alloc<float>(sd, R * 2 * I);
       s.pos_word_d = alloc<int32_t>(sd, 1);
+      s.tree_rec_d = alloc<int32_t>(sd, kernels::kSegRec);
       if (tp_far) {
         s.w16 = alloc<bf16>(sd, 32 * static_cast<size_t>(D));
         s.o2_f = alloc<float>(sd, 32 * static_cast<size_t>(D));
@@ -603,6 +611,7 @@ struct EngineModel::Impl {
     q.memcpy(ids_d, tokens, static_cast<size_t>(rows) * sizeof(int32_t));
     pos_h[0] = static_cast<int32_t>(p0);
     q.memcpy(s.pos_word_d, &pos_h[0], sizeof(int32_t));
+    if (tree_w) q.memcpy(s.tree_rec_d, tree_rec_h, sizeof tree_rec_h);
     gpu::embed_norm(q, embed, ids_d, rows, cfg.rms_eps, s.res);
     if (has_image) {
       q.memcpy(vid_d, vid_h.data(), static_cast<size_t>(rows) * sizeof(int32_t));
@@ -627,6 +636,7 @@ struct EngineModel::Impl {
     const size_t bytes = static_cast<size_t>(rows) * static_cast<size_t>(D) * sizeof(bf16);
     pos_h[1] = static_cast<int32_t>(p0);
     q.memcpy(s.pos_word_d, &pos_h[1], sizeof(int32_t));
+    if (tree_w) q.memcpy(s.tree_rec_d, tree_rec_h, sizeof tree_rec_h);
     q.memcpy(s.res, hand_h[set], bytes);
     if (df) {
       size_t j = 0;
@@ -663,7 +673,7 @@ struct EngineModel::Impl {
       }
       if (pv) stage(q, kPQkvg, ts);
       gpu::qk_prep(q, s.q_f, s.k_f, s.v_f, s.q_b, kv_k[static_cast<size_t>(l)], kv_v[static_cast<size_t>(l)], rows, p0, s.inv_freq, H, KVH, HD, cfg.qk_scale,
-                   cfg.rms_eps, local, ring);
+                   cfg.rms_eps, local, ring, verifying ? tree_w : 0);
       if (pv) stage(q, kPPrep, ts);
       {
         // The engine's XMX gated-GQA core (gqa_fa.cpp's 256-GRF fa body) at Muse's shape: 16 q heads per kv head,
@@ -691,7 +701,7 @@ struct EngineModel::Impl {
         gc.slot_pages = 0;
         gc.ring_pages = ring;
         kernels::gqa_attn_fa_muse(q, as, rows, gc, s.pos_word_d, reinterpret_cast<const kernels::gqa_bf16 *>(s.q_b),
-                                  reinterpret_cast<kernels::gqa_bf16 *>(s.attn_b), local);
+                                  reinterpret_cast<kernels::gqa_bf16 *>(s.attn_b), local, verifying && tree_w ? s.tree_rec_d : nullptr);
       }
       if (p0 == 0 && l == 0) {
         tap(q, "q_b", s.q_b, static_cast<size_t>(rows) * QD, true);
@@ -850,6 +860,12 @@ struct EngineModel::Impl {
     auto d = df->pass({arch::DFlash::Seg{0, p0, pos, anchor}}, ctx, block)[0];
     p_draft += df->draft_ms();
     if (static_cast<int>(d.size()) > depth) d.resize(static_cast<size_t>(std::max(0, depth)));
+    // a tree pass: the rows' parents (any prefix of the drafts is a tree); a chain keeps none
+    draft_par.clear();
+    const auto &t = df->tree_parents(0);
+    bool chain = true;
+    for (size_t r = 1; r <= d.size() && r < t.size(); ++r) chain &= t[r] == static_cast<int>(r) - 1;
+    if (!d.empty() && t.size() >= d.size() + 1 && !chain) draft_par.assign(t.begin(), t.begin() + static_cast<std::ptrdiff_t>(d.size() + 1));
     return d;
   }
 };
@@ -873,6 +889,8 @@ int64_t EngineModel::snapshot_bytes(const Config &c, int prefill_chunk) {
 int EngineModel::snap_capacity() const { return static_cast<int>(impl_->snaps.size()); }
 bool EngineModel::snap_live(int slot) const { return slot == 0 && snap_capacity() > 0 && impl_->pos > 0 && impl_->vrows == 0; }
 int EngineModel::cards() const { return impl_->nsides; }
+bool EngineModel::verifies_trees(std::span<const int>, std::span<const int>) const { return impl_->df && impl_->opts.drafter_tree > 0; }
+std::vector<int> EngineModel::draft_parents(int slot) const { return slot == 0 ? impl_->draft_par : std::vector<int>{}; }
 int EngineModel::split_layer() const { return impl_->split; }
 int64_t EngineModel::drafter_snapshot_bytes() const { return impl_->df ? static_cast<int64_t>(impl_->df->ring_slot_bytes(0)) : 0; }
 size_t EngineModel::drafter_bytes() const { return impl_->df ? impl_->df->card_bytes(0) : 0; }
@@ -889,13 +907,24 @@ std::vector<int32_t> EngineModel::first_drafts(int slot, int32_t first, int dept
 void EngineModel::verify(const std::vector<SpecSeg> &segs) {
   if (segs.size() != 1 || segs[0].slot != 0) fail("verify: one segment on slot 0");
   const SpecSeg &g = segs[0];
-  if (g.parent) fail("verify: a chain (this model verifies no trees)");
+  if (g.parent && (g.parent[0] != -1 || g.rows > kernels::kTreeRows)) fail("verify: a tree's row 0 is its root, up to 16 rows");
   if (g.rows < 1 || g.rows > impl_->seg_rows) fail("verify rows " + std::to_string(g.rows) + " outside 1.." + std::to_string(impl_->seg_rows));
   for (int i = 0; i < g.rows; ++i)
     if (g.tokens[i] < 0 || g.tokens[i] >= impl_->cfg.vocab) fail("token id out of range: " + std::to_string(g.tokens[i]));
   check_context(impl_->pos, g.rows, impl_->max_ctx);
   impl_->sync();
+  impl_->tree_w = 0;
+  if (g.parent) {
+    bool chain = true;
+    for (int r = 1; r < g.rows; ++r) chain &= g.parent[r] == r - 1;
+    if (!chain) {
+      impl_->tree_w = kernels::tree_word(g.parent, g.rows);
+      std::fill(std::begin(impl_->tree_rec_h), std::end(impl_->tree_rec_h), 0);
+      kernels::rec_word_set(impl_->tree_rec_h, kernels::kSegTree, kernels::kSegTreeHi, impl_->tree_w);
+    }
+  }
   impl_->run(g.tokens, g.rows, true);
+  impl_->tree_w = 0;
   impl_->vrows = g.rows;
 }
 
@@ -904,9 +933,24 @@ void EngineModel::verify(const std::vector<SpecSeg> &segs) {
 std::vector<std::vector<int32_t>> EngineModel::accept(const std::vector<SpecAccept> &a) {
   if (a.size() != 1 || !impl_->vrows) fail("accept: one segment after a verify");
   const SpecAccept &x = a[0];
-  if (x.path || !x.next || x.n < 1 || x.n > impl_->vrows) fail("accept: keeps 1.." + std::to_string(impl_->vrows) + " rows of a chain");
+  if (!x.next || x.n < 1 || x.n > impl_->vrows) fail("accept: keeps 1.." + std::to_string(impl_->vrows) + " rows");
   impl_->sync();
   const int64_t p0 = impl_->pos;
+  if (x.path) {  // a tree's kept path (row 0 first): its K / V rows and its feature rows into path order
+    Impl &m = *impl_;
+    const uint64_t pw = kernels::tree_path_word(x.path, x.n);
+    if (pw) {
+      for (int l = 0; l < m.cfg.layers; ++l)
+        gpu::kv_move(m.sides[m.side_of(l)].q(), m.kv_k[static_cast<size_t>(l)], m.kv_v[static_cast<size_t>(l)], m.cfg.kv_heads, m.cfg.head_dim,
+                     m.ring_pages_[static_cast<size_t>(l)], p0, x.n, pw);
+      if (m.df) {
+        int map[arch::DFlash::kRows];
+        for (int i = 0; i < arch::DFlash::kRows; ++i) map[i] = i < x.n ? x.path[i] : i;
+        m.df->save_step_features(m.vrows);
+        m.df->stage_step_features(map, x.n);
+      }
+    }
+  }
   impl_->pos += x.n;
   impl_->vrows = 0;
   if (!impl_->df) return {{}};

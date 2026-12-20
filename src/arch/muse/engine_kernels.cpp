@@ -1,6 +1,7 @@
 // Xenithium · muse arch: the B70 (SYCL) small kernels of the engine path.
 // Changed in 2026 by nxtlvltech: new file for the GPU path (not upstream; see NOTICE, CHANGES.md).
 #include "engine_kernels.hpp"
+#include "xenithium/kernels/rows.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -276,7 +277,7 @@ namespace {
 class QkPrepK;
 }
 void qk_prep(sycl::queue &q, const float *q_in, const float *k_in, const float *v_in, bf16 *q_out, bf16 *kcache, bf16 *vcache, int rows, int64_t pos0,
-             const float *inv_freq, int heads, int kv_heads, int head_dim, float qk_scale, float eps, bool rope, int ring_pages) {
+             const float *inv_freq, int heads, int kv_heads, int head_dim, float qk_scale, float eps, bool rope, int ring_pages, uint64_t tree) {
   const int half = head_dim / 2;
   const int groups = heads + kv_heads;
   q.submit([&](sycl::handler &cgh) {
@@ -286,9 +287,10 @@ void qk_prep(sycl::queue &q, const float *q_in, const float *k_in, const float *
       const int64_t gid = static_cast<int64_t>(it.get_group(0));
       const int hi = static_cast<int>(gid % groups);
       const int row = static_cast<int>(gid / groups);
-      const int64_t pos = pos0 + row;
-      const int64_t page = ring_pages > 0 ? ((pos >> 6) % ring_pages) : (pos >> 6);
-      const int off = static_cast<int>(pos & 63);
+      const int64_t slot = pos0 + row;                                         // where its K / V go
+      const int64_t pos = tree ? pos0 + kernels::tree_depth(tree, row) : slot;  // what its rope turns by
+      const int64_t page = ring_pages > 0 ? ((slot >> 6) % ring_pages) : (slot >> 6);
+      const int off = static_cast<int>(slot & 63);
       const size_t slot_base = ((static_cast<size_t>(page) * kv_heads + (hi < heads ? 0 : (hi - heads))) * 64 + static_cast<size_t>(off)) * head_dim;
       const float *src = hi < heads ? q_in + (static_cast<int64_t>(row) * heads + hi) * head_dim : k_in + (static_cast<int64_t>(row) * kv_heads + (hi - heads)) * head_dim;
       const float a = bf16_round(src[tid]), b = bf16_round(src[tid + half]);
@@ -360,6 +362,27 @@ void swiglu(sycl::queue &q, const float *gu, int inter, int rows, bf16 *h) {
     const float g = bf16_round(gu[r * 2 * inter + j]);
     const float u = bf16_round(gu[r * 2 * inter + inter + j]);
     h[i] = f2b(bf16_round(g * sigmoidf(g)) * u);
+  });
+}
+
+namespace {
+class KvMoveK;
+}
+sycl::event kv_move(sycl::queue &q, bf16 *kcache, bf16 *vcache, int kv_heads, int head_dim, int ring_pages, int64_t pos0, int n, uint64_t path) {
+  // one item per (kv head, dim): the rows in order, so a slot is read before a later row lands on it
+  return q.parallel_for<KvMoveK>(sycl::range<1>(static_cast<size_t>(kv_heads) * head_dim), [=](sycl::id<1> id) {
+    const size_t h = id[0] / static_cast<size_t>(head_dim), d = id[0] % static_cast<size_t>(head_dim);
+    auto at = [=](int64_t p) {
+      const int64_t page = ring_pages > 0 ? ((p >> 6) % ring_pages) : (p >> 6);
+      return ((static_cast<size_t>(page) * kv_heads + h) * 64 + static_cast<size_t>(p & 63)) * head_dim + d;
+    };
+    for (int i = 1; i < n; ++i) {
+      const int from = static_cast<int>((path >> (4 * i)) & 15u);
+      if (from == i) continue;
+      const size_t s = at(pos0 + from), t = at(pos0 + i);
+      kcache[t] = kcache[s];
+      vcache[t] = vcache[s];
+    }
   });
 }
 

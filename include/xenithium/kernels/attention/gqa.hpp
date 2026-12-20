@@ -453,8 +453,10 @@ sycl::event gqa_attn_fa_trained(sycl::queue &q, const GqaShape &s, int m, const 
 // Arch muse: 16 q heads per kv head at head_dim 128, no output gate (the caller applies sigmoid(gate_proj) with the
 // merge's rounding after), bf16 KV only; q / k already normed + roped; rows m consecutive positions from pos_word[0];
 // windowed layers (window > 0 with the ring's pages) or full NoPE. The XMX fa body (attn_fa, G 16, QB 16), tail split.
+// tree_rec (device, kSegRec ints, or null): its kSegTree / kSegTreeHi words make the rows a draft tree: row j's K / V
+// sit at slot pos + j, it reads the context below pos and its ancestors, and its window ends at pos + depth(j).
 sycl::event gqa_attn_fa_muse(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const gqa_bf16 *qb,
-                             gqa_bf16 *attn, bool windowed);
+                             gqa_bf16 *attn, bool windowed, const int32_t *tree_rec = nullptr);
 // gqa_attn_sdpa (gqa_sdpa.cpp, oneDNN Graph): the prefill attention on oneDNN's fused GQA kernel
 // (`sdpa,ocl:micro`), one kv head per call: gather the head's context [0, pos0 + m) from the pages into contiguous f16
 // K | V (int8: f16(code x scale); bf16: f16(value)), q to f16, then softmax(q . K^T / 16) . V with oneDNN's bottom-right

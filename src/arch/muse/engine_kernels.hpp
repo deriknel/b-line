@@ -54,7 +54,12 @@ inline int32_t argmax_column(uint64_t key) { return static_cast<int32_t>(0xFFFFF
 // (p / 64) % ring_pages for a sliding layer (ring_pages > 0) or logical page p / 64 for a global layer (ring_pages = 0).
 // q_in/k_in/v_in are the fp32 projection outputs; q_out bf16 [rows][heads*hd].
 void qk_prep(sycl::queue &q, const float *q_in, const float *k_in, const float *v_in, bf16 *q_out, bf16 *kcache, bf16 *vcache, int rows, int64_t pos0,
-             const float *inv_freq, int heads, int kv_heads, int head_dim, float qk_scale, float eps, bool rope, int ring_pages);
+             const float *inv_freq, int heads, int kv_heads, int head_dim, float qk_scale, float eps, bool rope, int ring_pages, uint64_t tree = 0);
+// (tree: kernels::tree_word of a draft tree's rows, 0 = a chain: row j's K / V still go to slot pos0 + j, its rope turns
+// by its position pos0 + depth(j).)
+// After a tree's verify: the kept path's K / V rows to their final slots, slot pos0 + from[i] -> pos0 + i for i in
+// [1, n) in order (from[i] >= i). One layer's caches in the page layout above. Submits only.
+sycl::event kv_move(sycl::queue &q, bf16 *kcache, bf16 *vcache, int kv_heads, int head_dim, int ring_pages, int64_t pos0, int n, uint64_t path);
 
 // The gated output: attn[i] = bf16(bf16(attn[i]) * bf16(sigmoid(bf16(gate[i])))) (the gqa merge's rounding points, the
 // gate from the separate gate_proj fp32 output).

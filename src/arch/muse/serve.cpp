@@ -97,6 +97,8 @@ class Backend final : public serve::Backend {
     if (const char *e = std::getenv("XEN_MUSE_DRAFTER_BYTES"); e && std::atoi(e) == 2) eo.drafter_dense_bytes = 2;
     eo.seg_rows = seg_rows(o);
     eo.drafter_cut = o.drafter_cut;
+    // XEN_MUSE_TREE=<n>: the drafter drafts a best-first tree of up to n nodes (1..7) instead of a chain
+    if (const char *e = std::getenv("XEN_MUSE_TREE")) eo.drafter_tree = std::atoi(e);
     // XEN_MUSE_CARD2=<device>: a second card takes the layers from XEN_MUSE_SPLIT on (default half), the head and the
     // drafter. No peer copies: a call's rows cross once through host memory.
     if (const char *e = std::getenv("XEN_MUSE_CARD2"); e && *e) {
