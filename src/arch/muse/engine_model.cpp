@@ -76,6 +76,31 @@ struct EngineModel::Impl {
   int64_t pos = 0;
   int32_t last_pick = -1;
 
+  // Prefix-cache snapshots: the sliding layers' rings (K then V per layer) at pos; pos 0 = free. The buffers are
+  // allocated on first use and kept.
+  struct Snap {
+    int64_t pos = 0;
+    bf16 *rings = nullptr;
+  };
+  std::vector<Snap> snaps;
+  size_t ring_elems = 0;
+
+  void copy_rings(bf16 *buf, bool save) {
+    sycl::queue &q = fab.compute(static_cast<size_t>(card));
+    q.wait_and_throw();
+    size_t at = 0;
+    for (int l = 0; l < cfg.layers; ++l) {
+      const size_t n = static_cast<size_t>(ring_pages_[static_cast<size_t>(l)]) * 64 * cfg.kv_heads * cfg.head_dim;
+      if (!n) continue;
+      for (bf16 *kv : {kv_k[static_cast<size_t>(l)], kv_v[static_cast<size_t>(l)]}) {
+        if (save) q.memcpy(buf + at, kv, n * sizeof(bf16));
+        else q.memcpy(kv, buf + at, n * sizeof(bf16));
+        at += n;
+      }
+    }
+    q.wait_and_throw();
+  }
+
   Impl(Fabric &f, const std::string &dir, const EngineOptions &o) : fab(f), opts(o), ck(model::Checkpoint::open(dir, false)) {
     cfg = Config::load(dir);
     stats.layers = cfg.layers;
@@ -96,6 +121,8 @@ struct EngineModel::Impl {
     stats.load_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     kv_alloc();
     scratch_alloc();
+    for (int l = 0; l < cfg.layers; ++l) ring_elems += static_cast<size_t>(ring_pages_[static_cast<size_t>(l)]) * 64 * cfg.kv_heads * cfg.head_dim * 2;
+    snaps.resize(static_cast<size_t>(std::max(0, opts.snapshots)));
     stats.kv_bytes = 0;
     for (size_t l = 0; l < kv_pages_.size(); ++l) stats.kv_bytes += static_cast<int64_t>(kv_pages_[l]) * 64 * cfg.kv_heads * cfg.head_dim * 2 * 2;
   }
@@ -330,6 +357,45 @@ int64_t EngineModel::capacity() const { return impl_->max_ctx; }
 int64_t EngineModel::vocab() const { return impl_->cfg.vocab; }
 int EngineModel::prefill_chunk() const { return impl_->rows_max; }
 int64_t EngineModel::position() const { return impl_->pos; }
+
+int64_t EngineModel::snapshot_bytes(const Config &c, int prefill_chunk) {
+  const int rows = std::max(1, std::min(512, prefill_chunk));
+  const int64_t ring_pages = (c.sliding_window + rows - 2) / 64 + 2;  // kv_alloc's
+  return int64_t{c.n_local} * 2 * ring_pages * 64 * c.kv_heads * c.head_dim * static_cast<int64_t>(sizeof(bf16));
+}
+
+int EngineModel::snap_capacity() const { return static_cast<int>(impl_->snaps.size()); }
+bool EngineModel::snap_live(int slot) const { return slot == 0 && snap_capacity() > 0 && impl_->pos > 0; }
+void EngineModel::resume(int slot) {
+  if (!snap_live(slot)) fail("resume: no live sequence");
+  impl_->last_pick = -1;
+}
+int EngineModel::snap_save(int slot) {
+  if (slot != 0 || impl_->pos <= 0) fail("snap_save: no sequence on slot " + std::to_string(slot));
+  for (size_t id = 0; id < impl_->snaps.size(); ++id) {
+    Impl::Snap &s = impl_->snaps[id];
+    if (s.pos) continue;
+    if (!s.rings) s.rings = impl_->alloc<bf16>(impl_->ring_elems);
+    impl_->copy_rings(s.rings, true);
+    s.pos = impl_->pos;
+    return static_cast<int>(id);
+  }
+  return -1;
+}
+// The global layers' pages below the snapshot's position are the slot's own (nothing writes below a position), so
+// only the rings come back. A snapshot past the slot's position is one of a sequence the slot no longer holds.
+void EngineModel::snap_restore(int slot, int id) {
+  if (slot != 0 || id < 0 || id >= snap_capacity()) fail("snap_restore: slot " + std::to_string(slot) + " id " + std::to_string(id));
+  const Impl::Snap &s = impl_->snaps[static_cast<size_t>(id)];
+  if (s.pos <= 0 || s.pos > impl_->pos) fail("snap_restore: snapshot at " + std::to_string(s.pos) + ", slot at " + std::to_string(impl_->pos));
+  impl_->copy_rings(s.rings, false);
+  impl_->pos = s.pos;
+  impl_->last_pick = -1;
+}
+void EngineModel::snap_free(int id) {
+  if (id < 0 || id >= snap_capacity()) fail("snap_free: id " + std::to_string(id));
+  impl_->snaps[static_cast<size_t>(id)].pos = 0;
+}
 
 void EngineModel::begin(int slot) {
   if (slot != 0) fail("slot " + std::to_string(slot) + " (one slot)");

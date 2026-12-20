@@ -2,10 +2,12 @@
 // Changed in 2026 by nxtlvltech: new file for the GPU/engine path (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/arch/muse/serve.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <memory>
 #include <string>
 
+#include "xenithium/arch/muse/config.hpp"
 #include "xenithium/arch/muse/engine_model.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
@@ -26,6 +28,14 @@ void check(const serve::Options &o) {
   if (o.context < 2 || o.context > 1048576) throw serve::OptionError("Muse context must be 2..1048576");
 }
 
+int chunk_of(const serve::Options &o) { return o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 512) : 256; }
+
+// Snapshots the prefix cache keeps on the card: what --prefix-cache-gib holds, at most 8.
+int snapshots(const serve::Options &o, const Config &c) {
+  if (!o.prefix_cache) return 0;
+  return static_cast<int>(std::min(8.0, o.prefix_cache_gib * 1073741824.0 / static_cast<double>(EngineModel::snapshot_bytes(c, chunk_of(o)))));
+}
+
 class Backend final : public serve::Backend {
  public:
   explicit Backend(const serve::Options &o) {
@@ -33,9 +43,16 @@ class Backend final : public serve::Backend {
     fab_ = std::make_unique<Fabric>(*loader_, serve::cards_for(*loader_, o.tp, o.card, "muse", true), false);
     EngineOptions eo;
     eo.context = o.context;
-    eo.prefill_chunk = o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 512) : 256;
+    eo.prefill_chunk = chunk_of(o);
     eo.threads = o.threads;
+    const Config c = Config::load(o.model_dir);
+    eo.snapshots = snapshots(o, c);
     model_ = std::make_unique<EngineModel>(*fab_, o.model_dir, eo);
+    if (eo.snapshots > 0)
+      std::fprintf(stderr, "server: prefix cache on: up to %d snapshots of %.1f MiB on the card (the sliding layers' KV rings), mark from %d tokens\n", eo.snapshots,
+                   static_cast<double>(EngineModel::snapshot_bytes(c, eo.prefill_chunk)) / 1048576.0, o.prefix_mark_min);
+    else
+      std::fprintf(stderr, "server: prefix cache off\n");
   }
   core::StepModel &step_model() override { return *model_; }
   int64_t vocab() const override { return model_->vocab(); }
@@ -84,6 +101,10 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
       m.kv_gib += r.resident_bytes / G;
     else
       m.weights_gib += r.resident_bytes / G;
+  }
+  {
+    const Config c = Config::load(o.model_dir);
+    m.kv_gib += snapshots(o, c) * static_cast<double>(EngineModel::snapshot_bytes(c, chunk_of(o))) / G;  // the snapshots' rings, on the card
   }
   m.scratch_gib = 0.25 + 0.35 * static_cast<double>(o.prefill_chunk > 0 ? o.prefill_chunk : 256) / 256.0;  // activations (est)
   return serve::plan_json(m);

@@ -23,6 +23,7 @@ struct EngineOptions {
   int64_t context = 8192;    // KV rows: the 13 global layers hold context rows, the 39 sliding layers a 2048 ring
   int prefill_chunk = 256;   // prompt rows per prefill call
   int threads = 16;          // loader threads
+  int snapshots = 0;         // prefix-cache snapshots (each a copy of the sliding layers' KV rings, on the card)
   bool quiet = false;
 };
 
@@ -55,6 +56,17 @@ class EngineModel final : public core::StepModel {
   void step(const std::vector<int> &slots, const int32_t *tokens) override;
   void picks(int rows, int32_t *out) override;
   void logits(int rows, std::vector<float> &out) override;
+  // The prefix cache. A sequence's state outside the global layers' KV pages is the sliding layers' rings, which
+  // later tokens overwrite; a snapshot is a copy of them at a position.
+  int snap_capacity() const override;
+  int snap_save(int slot) override;
+  void snap_restore(int slot, int id) override;
+  void snap_free(int id) override;
+  bool snap_live(int slot) const override;
+  void resume(int slot) override;
+  int snap_align() const override { return 64; }
+  // Bytes of one snapshot at this prefill chunk (the rings of every sliding layer, K and V).
+  static int64_t snapshot_bytes(const Config &c, int prefill_chunk);
 
   int64_t position() const;
 
