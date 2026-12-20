@@ -354,6 +354,7 @@ struct EngineModel::Impl {
     dop.prefill_rows = rows_max;
     dop.conf_cut = opts.drafter_cut;
     dop.wide = seg_rows >= 16 ? 1 : 0;
+    dop.profile = prof >= 3;  // XEN_MUSE_PROFILE=3: the drafter's passes waited and timed per stage
     arch::DFlashTarget tg;
     tg.hidden = cfg.hidden, tg.layers = cfg.layers, tg.vocab = cfg.vocab;
     tg.eos = {cfg.eos_token_id};
@@ -545,6 +546,12 @@ struct EngineModel::Impl {
       std::fprintf(stderr, "muse profile stages (ms per run):");
       for (int s = 0; s < kPStages; ++s) std::fprintf(stderr, " %s %.2f", names[s], p_stage[s] / n);
       std::fprintf(stderr, "\n");
+    }
+    if (df && prof >= 3 && df->stage_passes() > 0) {
+      std::fprintf(stderr, "muse profile drafter (ms per pass, %d passes):", df->stage_passes());
+      for (int i = 0; i < arch::DFlash::kStages; ++i) std::fprintf(stderr, " %s %.2f", arch::DFlash::stage_names()[i], df->stage_ms()[i] / df->stage_passes());
+      std::fprintf(stderr, "\n");
+      df->clear_stages();
     }
     for (double &x : p_stage) x = 0;
     p_submit = p_cards = p_tail = p_draft = p_pf = 0;
