@@ -2320,6 +2320,11 @@ int BatchEngine::place(const std::vector<int32_t> &T, int64_t need, bool use_cac
   free_slots_.erase(std::find(free_slots_.begin(), free_slots_.end(), dst));
   SlotCache &dc = pc_[static_cast<size_t>(dst)];
   if (in_place) {
+    // Slots that own their KV (no pool) have nowhere to park the sequence an in-place continuation overwrites: with one
+    // slot, a second conversation that shares only the system prompt takes the first one's state from there on. Its
+    // newest snapshot goes to Tier-2 first when it stands kv_spill_min_tokens or more past the point kept.
+    if (spill_on_ && !kv_shared_ && !dc.snaps.empty() && dc.snaps.back().pos - best.R >= std::max<int64_t>(1, cfg_.kv_spill_min_tokens))
+      pc_tier2_write(dst, dc.hist);
     if (kv_shared_) m_.kv_trim(dst, best.R);
     pc_drop(dst, best.R);  // it writes from R on: later snapshots are over pages it overwrites
   } else {

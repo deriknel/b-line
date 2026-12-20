@@ -15,6 +15,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -25,6 +27,7 @@
 #include "xenithium/arch/common/dflash.hpp"
 #include "xenithium/arch/common/lm_mat.hpp"
 #include "xenithium/arch/muse/arch.hpp"
+#include "xenithium/model/kv_spill.hpp"
 #include "xenithium/kernels/attention/gqa.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
 #include "xenithium/load/dense_store.hpp"
@@ -87,6 +90,38 @@ struct EngineModel::Impl {
     void *draft = nullptr;  // the drafter's context rings
   };
 
+  // Tier-2 spill: the store, the model's tag for its index, and the host buffer device copies stream through.
+  model::KvSpill spill;
+  std::string model_dir;
+  uint64_t spill_tag = 0;
+  std::vector<char> bounce;
+  static constexpr size_t kBounce = size_t{32} << 20;
+  // bytes of one full-context layer's K (or V) pages for positions [0, pos)
+  size_t global_bytes(int64_t pos) const {
+    return static_cast<size_t>((pos + 63) / 64) * 64 * static_cast<size_t>(cfg.kv_heads) * static_cast<size_t>(cfg.head_dim) * sizeof(bf16);
+  }
+  size_t draft_ring_bytes() const { return df ? df->ring_slot_bytes(0) : 0; }
+  // dev -> the record, through the bounce
+  bool spill_put(sycl::queue &q, model::KvSpill::Out &out, const void *dev, size_t bytes) {
+    for (size_t at = 0; at < bytes;) {
+      const size_t n = std::min(kBounce, bytes - at);
+      q.memcpy(bounce.data(), static_cast<const char *>(dev) + at, n).wait();
+      if (!out.write(bounce.data(), n)) return false;
+      at += n;
+    }
+    return true;
+  }
+  // the record -> dev
+  bool spill_get(sycl::queue &q, model::KvSpill::In &in, void *dev, size_t bytes) {
+    for (size_t at = 0; at < bytes;) {
+      const size_t n = std::min(kBounce, bytes - at);
+      if (in.read(bounce.data(), n) != n) return false;
+      q.memcpy(static_cast<char *>(dev) + at, bounce.data(), n).wait();
+      at += n;
+    }
+    return true;
+  }
+
   // The DFlash 2 drafter. Its context is the target's residual after its tap layers at every kept position: a prompt
   // call captures its rows into prefill_features, a verify into step_features. feat_of[l] = the feature of layer l.
   std::unique_ptr<arch::DFlash> df;
@@ -121,6 +156,7 @@ struct EngineModel::Impl {
   }
 
   Impl(Fabric &f, const std::string &dir, const EngineOptions &o) : fab(f), opts(o), ck(model::Checkpoint::open(dir, false)) {
+    model_dir = dir;
     cfg = Config::load(dir);
     stats.layers = cfg.layers;
     stats.local_layers = cfg.n_local;
@@ -587,6 +623,135 @@ void EngineModel::snap_restore(int slot, int id) {
 void EngineModel::snap_free(int id) {
   if (id < 0 || id >= snap_capacity()) fail("snap_free: id " + std::to_string(id));
   impl_->snaps[static_cast<size_t>(id)].pos = 0;
+}
+
+// ---- Tier-2 spill ---------------------------------------------------------------------------------------------------
+bool EngineModel::spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err) {
+  Impl &m = *impl_;
+  m.spill.close();
+  if (snap_capacity() <= 0) {
+    if (err) *err = "the prefix cache is off (a record is a snapshot's state)";
+    return false;
+  }
+  if (!m.spill.open(dir, cap_bytes, err)) return false;
+  m.bounce.assign(Impl::kBounce, 0);
+  // the index's tag: what a record's bytes depend on (the pack, the layout of the rings and pages, the drafter)
+  uint64_t h = 14695981039346656037ull;
+  auto mix = [&](const void *p, size_t n) {
+    const auto *b = static_cast<const uint8_t *>(p);
+    for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+  };
+  auto mix_file = [&](const std::string &path) {
+    std::ifstream f(path, std::ios::binary);
+    const std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    const uint64_t n = s.size();
+    mix(&n, sizeof n);
+    mix(s.data(), s.size());
+  };
+  const uint64_t words[] = {model::KvSpill::kVersion, model::KvSpill::kLayoutVersion, static_cast<uint64_t>(m.ring_elems), static_cast<uint64_t>(m.cfg.n_global),
+                            static_cast<uint64_t>(m.global_bytes(64)), static_cast<uint64_t>(m.draft_ring_bytes()), static_cast<uint64_t>(m.cfg.vocab),
+                            static_cast<uint64_t>(m.rows_max)};
+  mix(words, sizeof words);
+  mix_file(m.model_dir + "/config.json");
+  mix_file(m.model_dir + "/manifest.json");
+  if (!m.opts.drafter_dir.empty()) mix_file(m.opts.drafter_dir + "/config.json");
+  m.spill_tag = h;
+  if (err) *err = std::to_string(m.spill.stats().bytes >> 20) + " MiB held";
+  return true;
+}
+bool EngineModel::spill_on() const { return impl_->spill.is_open(); }
+uint64_t EngineModel::spill_model_tag() const { return impl_->spill_tag; }
+void EngineModel::spill_clear() {
+  for (uint64_t k : impl_->spill.keys()) impl_->spill.erase(k);
+}
+void EngineModel::spill_drop(uint64_t kv_key, uint64_t snap_key) {
+  if (kv_key) impl_->spill.erase(kv_key);
+  if (snap_key) impl_->spill.erase(snap_key);
+}
+bool EngineModel::spill_has(uint64_t key) const { return impl_->spill.has(key); }
+uint64_t EngineModel::spill_disk_bytes() const { return impl_->spill.stats().bytes; }
+uint64_t EngineModel::spill_evictions() const { return impl_->spill.stats().evictions; }
+
+size_t EngineModel::spill_record_bytes(int64_t pos) const {
+  const Impl &m = *impl_;
+  return m.ring_elems * sizeof(bf16) + m.draft_ring_bytes() + 2 * static_cast<size_t>(m.cfg.n_global) * m.global_bytes(pos);
+}
+
+uint64_t EngineModel::snap_spill(int slot, int id) {
+  Impl &m = *impl_;
+  if (slot != 0 || !m.spill.is_open() || id < 0 || id >= snap_capacity()) return 0;
+  const Impl::Snap &s = m.snaps[static_cast<size_t>(id)];
+  if (s.pos <= 0 || s.pos > m.pos || !s.rings) return 0;  // the slot holds the pages below its own position only
+  model::KvSpill::Meta meta;
+  meta.key = m.spill.next_key();
+  meta.kind = model::KvSpill::kSnapshot;
+  meta.slot = 0;
+  meta.pos = s.pos;
+  meta.aux[0] = static_cast<int64_t>(m.ring_elems);
+  meta.aux[1] = static_cast<int64_t>(m.draft_ring_bytes());
+  meta.aux[2] = m.cfg.n_global;
+  meta.aux[3] = static_cast<int64_t>(m.global_bytes(s.pos));
+  model::KvSpill::Out out;
+  if (!out.open(m.spill, meta, nullptr)) return 0;
+  sycl::queue &q = m.fab.compute(static_cast<size_t>(m.card));
+  q.wait_and_throw();
+  bool ok = m.spill_put(q, out, s.rings, m.ring_elems * sizeof(bf16));
+  if (ok && m.df) ok = m.spill_put(q, out, s.draft, m.draft_ring_bytes());
+  const size_t gb = m.global_bytes(s.pos);
+  for (int l = 0; ok && l < m.cfg.layers; ++l) {
+    if (m.ring_pages_[static_cast<size_t>(l)]) continue;  // a sliding layer: its ring is in the snapshot
+    ok = m.spill_put(q, out, m.kv_k[static_cast<size_t>(l)], gb) && m.spill_put(q, out, m.kv_v[static_cast<size_t>(l)], gb);
+  }
+  std::string e;
+  if (!ok || !out.finish(&e)) return 0;  // (Out's destructor removes the .tmp)
+  return meta.key;
+}
+
+// The record's state onto the slot: the rings and the drafter's go live, the full-context pages back below the
+// position. A record that fails (gone, another layout, a bad CRC) leaves the slot as begin() does: the engine then
+// reads the prompt from token 0, which rewrites whatever part of the record landed.
+bool EngineModel::snap_restore_disk(int slot, uint64_t key) {
+  Impl &m = *impl_;
+  if (slot != 0 || !m.spill.is_open()) return false;
+  model::KvSpill::In in;
+  model::KvSpill::Meta meta;
+  std::string e;
+  if (!in.open(m.spill, key, &meta, &e)) return false;
+  if (meta.kind != model::KvSpill::kSnapshot || meta.pos <= 0 || meta.pos > m.max_ctx || meta.aux[0] != static_cast<int64_t>(m.ring_elems) ||
+      meta.aux[1] != static_cast<int64_t>(m.draft_ring_bytes()) || meta.aux[2] != m.cfg.n_global || meta.aux[3] != static_cast<int64_t>(m.global_bytes(meta.pos)))
+    return false;
+  sycl::queue &q = m.fab.compute(static_cast<size_t>(m.card));
+  q.wait_and_throw();
+  bool ok = true;
+  for (int l = 0; ok && l < m.cfg.layers; ++l) {  // copy_rings' order
+    const size_t n = static_cast<size_t>(m.ring_pages_[static_cast<size_t>(l)]) * 64 * m.cfg.kv_heads * m.cfg.head_dim * sizeof(bf16);
+    if (!n) continue;
+    ok = m.spill_get(q, in, m.kv_k[static_cast<size_t>(l)], n) && m.spill_get(q, in, m.kv_v[static_cast<size_t>(l)], n);
+  }
+  if (ok && m.df) {
+    std::vector<char> rings(m.draft_ring_bytes());
+    ok = in.read(rings.data(), rings.size()) == rings.size();
+    if (ok) {
+      m.df->settle(0, 0);
+      m.df->ring_copy(0, q, 0, rings.data(), false);
+      q.wait_and_throw();
+    }
+  }
+  const size_t gb = m.global_bytes(meta.pos);
+  for (int l = 0; ok && l < m.cfg.layers; ++l) {
+    if (m.ring_pages_[static_cast<size_t>(l)]) continue;
+    ok = m.spill_get(q, in, m.kv_k[static_cast<size_t>(l)], gb) && m.spill_get(q, in, m.kv_v[static_cast<size_t>(l)], gb);
+  }
+  if (ok) ok = in.finish(&e);  // the CRC over the whole record
+  m.vrows = 0;
+  m.last_pick = -1;
+  if (!ok) {
+    m.pos = 0;
+    if (m.df) m.df->settle(0, 0);
+    return false;
+  }
+  m.pos = meta.pos;
+  return true;
 }
 
 void EngineModel::begin(int slot) {

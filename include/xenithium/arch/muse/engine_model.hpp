@@ -71,6 +71,20 @@ class EngineModel final : public core::StepModel {
   std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override;
   void verify(const std::vector<SpecSeg> &segs) override;
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override;
+  // Tier-2 spill (--kv-spill-dir). A record is a snapshot's whole sequence state: the sliding layers' rings and the
+  // drafter's as the snapshot holds them, and the full-context layers' pages below its position, which the slot still
+  // holds when the engine asks (a slot owns its KV, so there is no separate page image: kv_spill stays the default).
+  bool spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err);
+  bool spill_on() const override;
+  uint64_t spill_model_tag() const override;
+  void spill_clear() override;
+  uint64_t snap_spill(int slot, int id) override;
+  bool snap_restore_disk(int slot, uint64_t key) override;
+  void spill_drop(uint64_t kv_key, uint64_t snap_key) override;
+  bool spill_has(uint64_t key) const override;
+  uint64_t spill_disk_bytes() const override;
+  uint64_t spill_evictions() const override;
+  size_t spill_record_bytes(int64_t pos) const;  // a record of a sequence at pos
   // The prefix cache. A sequence's state outside the global layers' KV pages is the sliding layers' rings, which
   // later tokens overwrite; a snapshot is a copy of them at a position.
   int snap_capacity() const override;
