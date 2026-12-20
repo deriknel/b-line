@@ -275,6 +275,8 @@ xenithium_test(dsml-constraint SOURCE test_dsml_constraint.cpp TIMEOUT 300 LIBS 
 # c762: the DeepSeek engine process's constrained pick (tools/ds41_serve/ds41_constrain.hpp), host only
 xenithium_test(ds41-constrain-pick SOURCE test_ds41_constrain_pick.cpp LIBS xenithium_util)
 xenithium_test(ds41-chat-dsv41 SOURCE test_chat_dsv41.cpp LIBS xenithium_text)
+# Muse-Glimmer: the recipient-message output parser, host only
+xenithium_test(chat-muse SOURCE test_chat_muse.cpp LIBS xenithium_text)
 target_compile_definitions(xenithium-test-ds41-chat-dsv41 PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 # c733 / c738: one-card identity gate + microbenchmark of the decode attention kernels (bf16 pool only in this tree) (GPU label)
 xenithium_test(ds41-attn-dec-bench GPU SOURCE ds41_attn_dec_bench.cpp LIBS xenithium_ds41)
