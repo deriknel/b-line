@@ -2557,11 +2557,6 @@ void EngineModel::logits(int rows, std::vector<float> &out) {
 }
 
 // ---- the prefix cache --------------------------------------------------------------------------------------------
-int64_t EngineModel::kv_fill_tokens() const {
-  int64_t n = 0;
-  for (int64_t p : impl_->pos) n += p;
-  return n;
-}
 int64_t EngineModel::snapshot_bytes(const Config &c, int prefill_chunk, const std::string &kv, int slots, bool drafter) {
   const int64_t rows = std::max<int64_t>({1, std::min(2048, prefill_chunk), slots, drafter ? 16 : 1});  // the engine's rows_max
   const int64_t ring_pages = (c.sliding_window + rows - 2) / 64 + 2;

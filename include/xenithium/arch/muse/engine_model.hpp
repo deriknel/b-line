@@ -102,7 +102,6 @@ class EngineModel final : public core::StepModel {
   bool snap_live(int slot) const override;
   void resume(int slot) override;
   int snap_align() const override { return 64; }
-  int64_t kv_fill_tokens() const override;  // the slots' positions: the context they hold
   // One snapshot's bytes over all cards for this KV kind ("bf16" / "int8" / "int4") and prefill chunk.
   static int64_t snapshot_bytes(const Config &c, int prefill_chunk, const std::string &kv, int slots, bool drafter);
   // Tier-2 spill (--kv-spill-dir). A record is a snapshot's whole sequence state: the rings, the drafter's rings and
