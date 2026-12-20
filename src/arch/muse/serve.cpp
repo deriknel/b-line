@@ -73,7 +73,25 @@ class Backend final : public serve::Backend {
       eo.drafter_dense_bytes = o.drafter_int4 != 0 ? 4 : 1;
       eo.copy_lookup = o.copy_lookup != 0;
     }
+    // The prefix cache: what --prefix-cache-gib holds of one slot's snapshot (its sliding-layer rings), at most 8 a slot.
+    const Config mc = Config::load(o.model_dir);
+    const double snap_b = static_cast<double>(EngineModel::snapshot_bytes(mc, eo.prefill_chunk, eo.kv, eo.slots, !eo.drafter_dir.empty()));
+    if (o.prefix_cache) eo.snapshots = static_cast<int>(std::min(8.0 * eo.slots, o.prefix_cache_gib * 1073741824.0 / snap_b));
     model_ = std::make_unique<EngineModel>(*fab_, o.model_dir, eo);
+    if (model_->snap_capacity() > 0)
+      std::fprintf(stderr, "server: prefix cache on: up to %d snapshots of %.1f MiB on the cards (a slot's sliding-layer KV rings), mark from %d tokens\n",
+                   model_->snap_capacity(), snap_b / 1048576.0, o.prefix_mark_min);
+    else
+      std::fprintf(stderr, "server: prefix cache off\n");
+    // --kv-spill-dir / --kv-spill-gib: a directory that will not open is not fatal, the server runs without the tier
+    if (!o.kv_spill_dir.empty()) {
+      std::string serr;
+      if (model_->spill_init(o.kv_spill_dir, static_cast<uint64_t>(o.kv_spill_gib * 1073741824.0), &serr))
+        std::fprintf(stderr, "server: Tier-2 KV spill on: %s (%s); a sequence of 100,000 tokens is %.2f GiB\n", o.kv_spill_dir.c_str(), serr.c_str(),
+                     static_cast<double>(model_->spill_record_bytes(100000)) / 1073741824.0);
+      else
+        std::fprintf(stderr, "server: Tier-2 KV spill OFF (%s): the prefix cache on the cards is the only tier\n", serr.c_str());
+    }
     if (o.vision != 0 || o.vision_cpu != 0) {
       const bool cpu_offload = (o.vision_cpu != 0);
       const std::string pack_dir = resolve_vision_pack_dir(o.vision_model, o.model_dir);

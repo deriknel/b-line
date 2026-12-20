@@ -36,7 +36,10 @@ struct EngineOptions {
   int draft_vocab = 0;       // trimmed drafter lm_head vocab K (0 = full target vocab; e.g. 32768 / 65536)
   double drafter_cut = 0.0;  // chain confidence cut (DFlashOptions::conf_cut; 0 = every draft)
   int drafter_dense_bytes = 1;  // drafter matrices: 1 = int8 per row, 2 = bf16, 4 = int4 RTN at load
-  bool copy_lookup = false;     // lossless context copy lookup: enables long-span (up to 64-row) linear verify (zero extra VRAM)
+  bool copy_lookup = false;
+  // Prefix-cache snapshots (each a copy of one slot's sliding-layer KV rings and its drafter rings, on the cards).
+  // Not with the TP2 row split.
+  int snapshots = 0;     // lossless context copy lookup: enables long-span (up to 64-row) linear verify (zero extra VRAM)
 };
 
 struct EngineStats {
@@ -88,6 +91,33 @@ class EngineModel final : public core::StepModel {
   bool verifies_trees(std::span<const int> slots, std::span<const int> rows) const override;
 
   int64_t position() const;
+
+  // The prefix cache. A sequence's state outside the full-context layers' KV pages is the sliding layers' rings, which
+  // later tokens overwrite; a snapshot is a copy of a slot's rings (and its drafter rings) at a position. The pages
+  // below a position are the slot's own, so a snapshot restores onto the slot that made it.
+  int snap_capacity() const override;
+  int snap_save(int slot) override;
+  void snap_restore(int slot, int id) override;
+  void snap_free(int id) override;
+  bool snap_live(int slot) const override;
+  void resume(int slot) override;
+  int snap_align() const override { return 64; }
+  int64_t kv_fill_tokens() const override;  // the slots' positions: the context they hold
+  // One snapshot's bytes over all cards for this KV kind ("bf16" / "int8" / "int4") and prefill chunk.
+  static int64_t snapshot_bytes(const Config &c, int prefill_chunk, const std::string &kv, int slots, bool drafter);
+  // Tier-2 spill (--kv-spill-dir). A record is a snapshot's whole sequence state: the rings, the drafter's rings and
+  // the full-context layers' pages below its position (which the slot still holds when the engine asks).
+  bool spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err);
+  bool spill_on() const override;
+  uint64_t spill_model_tag() const override;
+  void spill_clear() override;
+  uint64_t snap_spill(int slot, int id) override;
+  bool snap_restore_disk(int slot, uint64_t key) override;
+  void spill_drop(uint64_t kv_key, uint64_t snap_key) override;
+  bool spill_has(uint64_t key) const override;
+  uint64_t spill_disk_bytes() const override;
+  uint64_t spill_evictions() const override;
+  size_t spill_record_bytes(int64_t pos) const;
 
   // Multimodal vision embedding store (host RAM, 0 GPU VRAM; nullptr = text-only mode).
   void set_vision_store(MuseVisionStore *store);
