@@ -27,9 +27,9 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view arch_id) {
   if (arch_id == "llama") return make_chat_format(ChatTemplate::nanbeige43);
   // Recursive Flint: its own role-marker template and the GLM-4.7-style tool-call parser
   if (arch_id == "flint") return make_chat_format(ChatTemplate::flint);
-  // Muse-Glimmer: prompts come from the checkpoint's own chat_template.jinja (the Jinja renderer); the base parser is
-  // the ChatML/XML one for now (the template's recipient-markup tool syntax is not parsed yet)
-  if (arch_id == "muse") return make_chat_format(ChatTemplate::nanbeige43);
+  // Muse-Glimmer: prompts come from the checkpoint's own chat_template.jinja (the Jinja renderer); its own parser
+  // reads the recipient of each message (parser_muse.cpp)
+  if (arch_id == "muse") return make_muse_chat_format();
   // DeepSeek-V4.1-Flash: DSML tool calls, numeric reasoning effort (c360 ds41-ready)
   if (arch_id == "deepseek41") return make_chat_format(ChatTemplate::dsv41);
   return nullptr;

@@ -842,7 +842,10 @@ bool Tokenizer::Impl::load_added(const json::Value &root, const std::string &pat
   // special (Qwen3.8's does not): skipping them would put the whole answer in the reasoning and lose every tool call.
   for (const auto &e : added_entries)
     if (special[e.first] && (e.second == "<think>" || e.second == "</think>" || e.second == "<tool_call>" || e.second == "</tool_call>" ||
-                             e.second == "<tool_response>" || e.second == "</tool_response>"))
+                             e.second == "<tool_response>" || e.second == "</tool_response>" ||
+                             // Muse-Glimmer: the message frame its parser reads (parser_muse.cpp). <|eot|> ends the turn
+                             // (an EOS id) and stays skipped.
+                             e.second == "<|start|>" || e.second == "<|message|>" || e.second == "<|eom|>"))
       special[e.first] = 2;
   if (sp) {
     byte_of.resize(n_ids, -1);

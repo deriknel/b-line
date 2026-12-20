@@ -23,6 +23,9 @@ namespace xenithium::text {
 enum class ChatTemplate : uint8_t { qwen38, nanbeige43, flint, qwen4, dsv41 };
 std::unique_ptr<ChatFormat> make_chat_format(ChatTemplate t = ChatTemplate::qwen38);
 std::unique_ptr<ChatFormat> make_nemochonk_chat_format();
+// Muse-Glimmer: messages addressed to a recipient (self: reasoning, user / commentary: content, a tool name: a call
+// in <atem:function_calls> markup). Prompts come from the checkpoint's chat_template.jinja only.
+std::unique_ptr<ChatFormat> make_muse_chat_format();
 
 // A format whose prompts come from a Jinja template (text/jinja.hpp) over the normalised conversation (the request
 // normalised as for the built-in renderers: content as {type: text} parts when the template loops over a message's
