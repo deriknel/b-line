@@ -7,5 +7,5 @@
 # Changed in 2026 by nxtlvltech: new arch module (not upstream; see NOTICE, CHANGES.md).
 xenithium_arch_sources(
   HOST config.cpp weights.cpp model.cpp arch.cpp
-  DEVICE engine_model.cpp engine_kernels.cpp
+  DEVICE engine_model.cpp engine_kernels.cpp vision.cpp
   SERVE serve.cpp)

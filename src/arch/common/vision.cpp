@@ -63,7 +63,15 @@ size_t scratch_bytes(const model::VisionConfig &v, int N, bool first, bool last)
   return b + 64 * 4096;  // per-allocation alignment slack
 }
 
-void read_tensor(const model::Checkpoint &ck, const std::string &name, std::vector<uint16_t> &out, int64_t expect) {
+uint64_t fnv1a(const void *p, size_t n, uint64_t h) {
+  const auto *b = static_cast<const uint8_t *>(p);
+  for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+  return h;
+}
+
+}  // namespace
+
+void vision_read_tensor(const model::Checkpoint &ck, const std::string &name, std::vector<uint16_t> &out, int64_t expect) {
   const model::TensorInfo &t = ck.at(name);
   if (t.dtype != model::DType::bf16) throw std::runtime_error("vision tower: " + name + " is " + t.dtype_str + " (bf16 expected)");
   if (t.numel() != expect) throw std::runtime_error("vision tower: " + name + " has " + std::to_string(t.numel()) + " elements, " + std::to_string(expect) + " expected");
@@ -82,12 +90,8 @@ void read_tensor(const model::Checkpoint &ck, const std::string &name, std::vect
   ::close(fd);
 }
 
-uint64_t fnv1a(const void *p, size_t n, uint64_t h) {
-  const auto *b = static_cast<const uint8_t *>(p);
-  for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
-  return h;
-}
-
+namespace {
+void read_tensor(const model::Checkpoint &ck, const std::string &name, std::vector<uint16_t> &out, int64_t expect) { vision_read_tensor(ck, name, out, expect); }
 }  // namespace
 
 struct VisionTower::Block {
@@ -278,7 +282,7 @@ VisionStore::Lease::~Lease() {
   if (store) store->release(key, owner);
 }
 
-VisionStore::VisionStore(Fabric &fab, std::unique_ptr<VisionTower> tower, const model::VisionConfig &vc, int64_t vocab, int64_t rows)
+VisionStore::VisionStore(Fabric &fab, std::unique_ptr<VisionEncoder> tower, const model::VisionConfig &vc, int64_t vocab, int64_t rows)
     : fab_(fab), tower_(std::move(tower)), vc_(vc), vocab_(vocab), rows_(rows) {
   next_base_ = vocab;
   for (size_t c = 0; c < fab.size(); ++c) {  // every card's embedding gather reads the rows

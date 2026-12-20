@@ -39,7 +39,18 @@ class Checkpoint;
 
 namespace xenithium::arch {
 
-class VisionTower {
+// What the store asks of an image encoder: an input's rows onto every card's destination.
+class VisionEncoder {
+ public:
+  virtual ~VisionEncoder() = default;
+  virtual void encode(const model::VisionInput &in, const std::vector<void *> &dst) = 0;
+  virtual double last_ms() const = 0;
+};
+
+// A tensor of the checkpoint as bf16 words (throws when it is absent, another dtype or another size).
+void vision_read_tensor(const model::Checkpoint &ck, const std::string &name, std::vector<uint16_t> &out, int64_t expect);
+
+class VisionTower : public VisionEncoder {
  public:
   // The cards the tower's weights and scratch spread over (the fabric's first ones); the tower is ~0.9 GiB, so more
   // cards would add hidden-state crossings without freeing VRAM that matters.
@@ -49,7 +60,7 @@ class VisionTower {
   VisionTower(Fabric &fab, const model::Checkpoint &ck, const model::VisionConfig &vc, int max_patches);
   VisionTower(const VisionTower &) = delete;
   VisionTower &operator=(const VisionTower &) = delete;
-  ~VisionTower();
+  ~VisionTower() override;
 
   // Bytes the tower would hold on card c of a `cards`-card fabric (weights + scratch; 0 on cards past kMaxCards),
   // without loading: the serving backend reserves them before the hot experts fill the VRAM.
@@ -57,8 +68,8 @@ class VisionTower {
   size_t bytes(int c) const;
 
   // One image -> dst[c] (device rows [tokens][out_hidden] bf16 on card c, every card). Blocks until written.
-  void encode(const model::VisionInput &in, const std::vector<void *> &dst);
-  double last_ms() const { return last_ms_; }
+  void encode(const model::VisionInput &in, const std::vector<void *> &dst) override;
+  double last_ms() const override { return last_ms_; }
 
  private:
   struct Block;
@@ -76,7 +87,7 @@ class VisionTower {
 class VisionStore {
  public:
   // rows: the pool's rows per card (the most image tokens held at once); a pool on every card of `fab`.
-  VisionStore(Fabric &fab, std::unique_ptr<VisionTower> tower, const model::VisionConfig &vc, int64_t vocab, int64_t rows);
+  VisionStore(Fabric &fab, std::unique_ptr<VisionEncoder> tower, const model::VisionConfig &vc, int64_t vocab, int64_t rows);
   VisionStore(const VisionStore &) = delete;
   VisionStore &operator=(const VisionStore &) = delete;
   ~VisionStore();
@@ -139,7 +150,7 @@ class VisionStore {
   void release(uint64_t key, uint64_t owner);
 
   Fabric &fab_;
-  std::unique_ptr<VisionTower> tower_;
+  std::unique_ptr<VisionEncoder> tower_;
   model::VisionConfig vc_;
   int64_t vocab_ = 0, rows_ = 0;
   std::vector<void *> pool_;

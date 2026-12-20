@@ -163,6 +163,10 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
       stats_.spill_bytes = m_.spill_disk_bytes();
     } else if (lres == model::KvSpillIndex::LoadResult::kOk) {
       spill_idx_.prune([&](const model::KvSpillIndex::Entry &e) {
+        // (a sequence with an image names it by ids this run's image store handed out: after a restart they name nothing,
+        // or another image)
+        const int32_t V = static_cast<int32_t>(m_.vocab());
+        if (std::any_of(e.hist.begin(), e.hist.end(), [V](int32_t t) { return t >= V; })) return false;
         return m_.spill_has(e.snap_key) && (e.kv_key == 0 || m_.spill_has(e.kv_key));
       });
       spill_idx_.set_max(cfg_.kv_spill_records > 0 ? static_cast<size_t>(cfg_.kv_spill_records) : 0);

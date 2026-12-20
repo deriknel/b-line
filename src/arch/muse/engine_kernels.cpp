@@ -80,6 +80,18 @@ void embed_norm(sycl::queue &q, const W4E &embed, const int32_t *ids, int rows, 
 namespace {
 class EmbedRowsK;
 }
+namespace {
+class EmbedOverlayK;
+}
+sycl::event embed_overlay(sycl::queue &q, const int32_t *vid, int rows, int D, const void *pool, bf16 *res) {
+  const auto *src = static_cast<const uint16_t *>(pool);
+  auto *dst = reinterpret_cast<uint16_t *>(res);
+  return q.parallel_for<EmbedOverlayK>(sycl::range<2>(static_cast<size_t>(rows), static_cast<size_t>(D)), [=](sycl::id<2> id) {
+    const int32_t v = vid[id[0]];
+    if (v >= 0) dst[id[0] * static_cast<size_t>(D) + id[1]] = src[static_cast<size_t>(v) * D + id[1]];
+  });
+}
+
 sycl::event embed_rows(sycl::queue &q, const W4E &embed, const int32_t *ids, int rows, bf16 *out) {
   const int D = embed.k;
   return q.parallel_for<EmbedRowsK>(sycl::range<2>(static_cast<size_t>(rows), static_cast<size_t>(D)), [=](sycl::id<2> id) {

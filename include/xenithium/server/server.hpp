@@ -86,6 +86,9 @@ class MediaHook {
   virtual int32_t video_token() const { return -1; }
   virtual int32_t vision_start() const { return -1; }
   virtual int32_t vision_end() const { return -1; }
+  // true: the template prints the image placeholder bare, and the server puts vision_start / vision_end around the
+  // image's ids (Muse-Glimmer; Qwen's templates print the two themselves).
+  virtual bool image_wrap() const { return false; }
   // The pad token shown at a virtual id (image or video): prompt logprobs, penalties.
   virtual int32_t pad_token(int64_t id) const { (void)id; return image_token(); }
 };

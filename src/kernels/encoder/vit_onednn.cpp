@@ -42,7 +42,7 @@ void dev_free(void *buf, const void *, const void *ctx, void *ev) {
 }
 
 struct Attn {
-  int seq = 0, heads = 0, hd = 0;
+  int seq = 0, heads = 0, hd = 0, qn = 0;  // qn query rows against seq keys
   g::compiled_partition cp;
   lt q, k, v, scale, out;
 };
@@ -76,17 +76,18 @@ dnnl::memory mem(Dev &d, const md &m, const void *p) {
   return dnnl::sycl_interop::make_memory(m, d.eng, dnnl::sycl_interop::memory_kind::usm, const_cast<void *>(p));
 }
 
-Attn build_attn(Dev &d, int seq, int heads, int hd) {
+Attn build_attn(Dev &d, int seq, int heads, int hd, int qn) {
   Attn a;
-  a.seq = seq, a.heads = heads, a.hd = hd;
+  a.seq = seq, a.heads = heads, a.hd = hd, a.qn = qn;
   const int64_t row = int64_t(3) * heads * hd;  // qkv row
-  const lt::dims qsz = {1, heads, seq, hd}, qst = {seq * row, hd, row, 1};
-  const lt::dims osz = {1, heads, seq, hd}, ost = {int64_t(seq) * heads * hd, hd, int64_t(heads) * hd, 1};
-  const lt::dims ssz = {1, heads, seq, seq};
+  const lt::dims ksz = {1, heads, seq, hd}, kst = {seq * row, hd, row, 1};
+  const lt::dims qsz = {1, heads, qn, hd}, qst = {qn * row, hd, row, 1};
+  const lt::dims osz = {1, heads, qn, hd}, ost = {int64_t(qn) * heads * hd, hd, int64_t(heads) * hd, 1};
+  const lt::dims ssz = {1, heads, qn, seq};
   size_t id = 0;
   g::graph gr(dnnl::engine::kind::gpu);
   a.q = lt(id++, ldt::bf16, qsz, qst);
-  a.k = lt(id++, ldt::bf16, qsz, qst);
+  a.k = lt(id++, ldt::bf16, ksz, kst);
   lt sc(id++, ldt::f32, ssz, lay::strided);
   g::op mm1(id++, g::op::kind::MatMul, "qk");
   mm1.set_attr<bool>(g::op::attr::transpose_b, true);
@@ -102,7 +103,7 @@ Attn build_attn(Dev &d, int seq, int heads, int hd) {
   sm.set_attr<int64_t>(g::op::attr::axis, -1);
   sm.add_inputs({scaled});
   sm.add_outputs({probs});
-  a.v = lt(id++, ldt::bf16, qsz, qst);
+  a.v = lt(id++, ldt::bf16, ksz, kst);
   a.out = lt(id++, ldt::bf16, osz, ost);
   g::op mm2(id++, g::op::kind::MatMul, "pv");
   mm2.add_inputs({probs, a.v});
@@ -144,24 +145,29 @@ sycl::event vit_linear(sycl::queue &q, int m, int n, int k, const vit_bf16 *a, i
 }
 
 sycl::event vit_attention(sycl::queue &q, int seq, int heads, int hd, const vit_bf16 *qkv, const float *scale, vit_bf16 *o) {
+  return vit_attention_rows(q, seq, 0, seq, heads, hd, qkv, scale, o);
+}
+
+sycl::event vit_attention_rows(sycl::queue &q, int seq, int q0, int qn, int heads, int hd, const vit_bf16 *qkv, const float *scale, vit_bf16 *o) {
   std::lock_guard<std::mutex> lk(g_mu);
   Dev &d = dev_of(q);
   Attn *a = nullptr;
   for (auto it = d.attn.begin(); it != d.attn.end(); ++it)
-    if (it->seq == seq && it->heads == heads && it->hd == hd) {
+    if (it->seq == seq && it->heads == heads && it->hd == hd && it->qn == qn) {
       if (it != d.attn.begin()) d.attn.splice(d.attn.begin(), d.attn, it);
       a = &d.attn.front();
       break;
     }
   if (!a) {
-    d.attn.push_front(build_attn(d, seq, heads, hd));
+    d.attn.push_front(build_attn(d, seq, heads, hd, qn));
     if (d.attn.size() > 16) d.attn.pop_back();
     a = &d.attn.front();
   }
   vit_bf16 *base = const_cast<vit_bf16 *>(qkv);
-  std::vector<g::tensor> in = {g::tensor(a->q, d.geng, base), g::tensor(a->k, d.geng, base + static_cast<size_t>(heads) * hd),
+  const size_t row = static_cast<size_t>(3) * heads * hd;
+  std::vector<g::tensor> in = {g::tensor(a->q, d.geng, base + static_cast<size_t>(q0) * row), g::tensor(a->k, d.geng, base + static_cast<size_t>(heads) * hd),
                                g::tensor(a->scale, d.geng, const_cast<float *>(scale)), g::tensor(a->v, d.geng, base + static_cast<size_t>(2) * heads * hd)};
-  std::vector<g::tensor> out = {g::tensor(a->out, d.geng, o)};
+  std::vector<g::tensor> out = {g::tensor(a->out, d.geng, o + static_cast<size_t>(q0) * heads * hd)};
   return g::sycl_interop::execute(a->cp, d.gst, in, out);
 }
 

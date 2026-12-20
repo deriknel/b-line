@@ -9,11 +9,14 @@
 #include <string>
 
 #include "xenithium/arch/muse/config.hpp"
+#include "xenithium/arch/common/vision.hpp"
 #include "xenithium/arch/muse/engine_model.hpp"
+#include "xenithium/arch/muse/vision.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/l0.hpp"
+#include "xenithium/server/server.hpp"
 #include "xenithium/util/cards.hpp"
 
 namespace xenithium::arch::muse {
@@ -25,7 +28,7 @@ void check(const serve::Options &o) {
   if (o.slots != 1) throw serve::OptionError("Muse currently serves --slots 1 only");
   // (--drafter defaults to 1 for the MTP-carrying archs; Muse has no MTP layer and ignores it. --drafter-model: the
   // DFlash 2 checkpoint, Muse-Glimmer-1.5-30B-assistant)
-  if (o.vision || !o.mtp.empty()) throw serve::OptionError("Muse is text only and has no MTP drafter (--drafter-model takes its DFlash 2 drafter)");
+  if (!o.mtp.empty()) throw serve::OptionError("Muse has no MTP drafter (--drafter-model takes its DFlash 2 drafter)");
   if (o.seg_rows != 8 && o.seg_rows != 16) throw serve::OptionError("Muse verifies --seg-rows 8 or 16");
   if (o.context < 2 || o.context > 1048576) throw serve::OptionError("Muse context must be 2..1048576");
 }
@@ -45,6 +48,36 @@ int seg_rows(const serve::Options &o) {
   (void)o;
   return 8;
 }
+
+// The server's image hook: an image -> the encoder's input -> the store's ids. The template prints <|patch|> once per
+// image; the server puts <|image_start|> / <|image_end|> around the ids (image_wrap).
+class Media final : public server::MediaHook {
+ public:
+  Media(arch::VisionStore &st, const VisionSpec &vs, int max_tokens) : st_(st), vs_(vs), max_tokens_(max_tokens) {}
+  bool add_image(const util::Image &img, Tokens &out, int &status, std::string &err, uint64_t owner) override {
+    model::VisionInput in;
+    status = 400;
+    if (!vision_preprocess(vs_, img, max_tokens_, in, err)) return false;
+    auto lease = st_.add(std::move(in), err, owner);
+    if (!lease) {
+      status = err.rfind("the image needs", 0) == 0 ? 400 : 503;
+      return false;
+    }
+    out.base = lease->base, out.count = lease->tokens;
+    out.lease = std::move(lease);
+    return true;
+  }
+  int32_t image_token() const override { return vs_.vc.image_token; }
+  int64_t max_pixels() const override { return static_cast<int64_t>(max_tokens_) * vs_.vc.patch * vs_.vc.merge * vs_.vc.patch * vs_.vc.merge; }
+  int32_t vision_start() const override { return vs_.vc.vision_start; }
+  int32_t vision_end() const override { return vs_.vc.vision_end; }
+  bool image_wrap() const override { return true; }
+
+ private:
+  arch::VisionStore &st_;
+  VisionSpec vs_;
+  int max_tokens_;
+};
 
 class Backend final : public serve::Backend {
  public:
@@ -70,6 +103,24 @@ class Backend final : public serve::Backend {
                    static_cast<double>(EngineModel::snapshot_bytes(c, eo.prefill_chunk)) / 1048576.0, o.prefix_mark_min);
     else
       std::fprintf(stderr, "server: prefix cache off\n");
+    // --vision 1: the image encoder from the folder's vision.safetensors. An image takes at most --vision-max-pixels
+    // / (28 x 28) tokens (and never more than the processor's 4096); the store keeps --vision-images of that size.
+    if (o.vision) {
+      const model::Checkpoint vck = model::Checkpoint::open(o.model_dir, false);
+      VisionSpec vs;
+      std::string why;
+      if (!VisionSpec::load(o.model_dir, vck, vs, why)) throw serve::OptionError("--vision 1: " + why);
+      const int unit = vs.vc.patch * vs.vc.merge;
+      vis_tokens_ = static_cast<int>(std::clamp<long long>(o.vision_max_pixels / (unit * unit), 64, vs.max_tokens));
+      auto tower = std::make_unique<VisionTower>(*fab_, 0, vck, vs, vis_tokens_ * 4);
+      const int64_t rows = static_cast<int64_t>(vis_tokens_) * std::max(1, o.vision_images);
+      vis_ = std::make_unique<arch::VisionStore>(*fab_, std::move(tower), vs.vc, model_->vocab(), rows);
+      model_->set_vision(vis_.get());
+      hook_ = std::make_unique<Media>(*vis_, vs, vis_tokens_);
+      std::fprintf(stderr, "server: vision on: ViT %d blocks, an image up to %d tokens (%d x %d px patches of %d), %d images held; up to %.2f GiB on the card\n", vs.vc.depth,
+                   vis_tokens_, vs.vc.patch, vs.vc.patch, vs.vc.merge * vs.vc.merge, std::max(1, o.vision_images),
+                   static_cast<double>(VisionTower::bytes(vs, vis_tokens_ * 4) + arch::VisionStore::pool_bytes(vs.vc, rows)) / 1073741824.0);
+    }
     // --kv-spill-dir / --kv-spill-gib: a directory that will not open is not fatal, the server runs without the tier
     if (!o.kv_spill_dir.empty()) {
       std::string serr;
@@ -81,6 +132,7 @@ class Backend final : public serve::Backend {
     }
   }
   core::StepModel &step_model() override { return *model_; }
+  server::MediaHook *media() override { return hook_.get(); }
   int64_t vocab() const override { return model_->vocab(); }
   double prefill_part_ms() const override { return 0.0; }
   std::vector<server::Device> devices() const override { return serve::devices_of(*loader_, *fab_); }
@@ -101,6 +153,9 @@ class Backend final : public serve::Backend {
   std::unique_ptr<l0::Loader> loader_;
   std::unique_ptr<Fabric> fab_;
   std::unique_ptr<EngineModel> model_;
+  std::unique_ptr<arch::VisionStore> vis_;
+  std::unique_ptr<Media> hook_;
+  int vis_tokens_ = 0;
 };
 
 std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::string_view) {
