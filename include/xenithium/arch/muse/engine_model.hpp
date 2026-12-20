@@ -104,6 +104,19 @@ class EngineModel final : public core::StepModel {
   int snap_align() const override { return 64; }
   // One snapshot's bytes over all cards for this KV kind ("bf16" / "int8" / "int4") and prefill chunk.
   static int64_t snapshot_bytes(const Config &c, int prefill_chunk, const std::string &kv, int slots, bool drafter);
+  // Tier-2 spill (--kv-spill-dir). A record is a snapshot's whole sequence state: the rings, the drafter's rings and
+  // the full-context layers' pages below its position (which the slot still holds when the engine asks).
+  bool spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err);
+  bool spill_on() const override;
+  uint64_t spill_model_tag() const override;
+  void spill_clear() override;
+  uint64_t snap_spill(int slot, int id) override;
+  bool snap_restore_disk(int slot, uint64_t key) override;
+  void spill_drop(uint64_t kv_key, uint64_t snap_key) override;
+  bool spill_has(uint64_t key) const override;
+  uint64_t spill_disk_bytes() const override;
+  uint64_t spill_evictions() const override;
+  size_t spill_record_bytes(int64_t pos) const;
 
   // Multimodal vision embedding store (host RAM, 0 GPU VRAM; nullptr = text-only mode).
   void set_vision_store(MuseVisionStore *store);

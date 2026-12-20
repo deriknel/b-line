@@ -13,6 +13,8 @@
 // (16 q + 1 kv head per card), the residual and the norms are replicated on both cards.
 #include "xenithium/arch/muse/engine_model.hpp"
 
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include "xenithium/arch/muse/vision.hpp"
 
@@ -48,6 +50,7 @@
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
+#include "xenithium/model/kv_spill.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/util/kv_capacity_error.hpp"
 
@@ -1026,7 +1029,7 @@ struct EngineModel::Impl {
                  dflash->config().block, drafter_depth_max, nf, opts.drafter_dense_bytes, opts.drafter_tree, dop.tree_wide, dop.vocab);
   }
 
-  // ---- the prefix cache (snapshots) ---------------------------------------------------------------------------------
+  // ---- the prefix cache (snapshots) and the disk tier -------------------------------------------------------------
   struct Snap {
     int slot = 0;
     int64_t pos = 0;             // 0 = free
@@ -1034,6 +1037,10 @@ struct EngineModel::Impl {
     std::vector<char *> draft;   // [card]: its drafter rings
   };
   std::vector<Snap> snaps;
+  model::KvSpill spill;
+  uint64_t spill_tag = 0;
+  std::vector<char> bounce;
+  static constexpr size_t kBounce = size_t{32} << 20;
   // Slot `slot`'s part of layer l's KV on card c, `pages` pages from its first: fn(pointer, bytes) per buffer (K, V and,
   // for int8 / int4, their per-token scales). The buffers are [page][kv head][64 tokens], so a slot's pages are one range.
   template <class F>
@@ -1056,15 +1063,25 @@ struct EngineModel::Impl {
       fn(static_cast<void *>(S.kv_v[L] + p0 * th * hd), pages * th * hd * sizeof(bf16));
     }
   }
-  // A slot's rings on card c (every sliding layer's whole ring).
+  // A slot's rings on card c (every sliding layer's whole ring), and its full-context pages for positions [0, pos).
   template <class F>
   void ring_pieces(int c, int slot, F &&fn) {
     for (int l = 0; l < cfg.layers; ++l)
       if (const int rp = cs[static_cast<size_t>(c)].ring_pages[static_cast<size_t>(l)]) kv_pieces(c, l, slot, static_cast<size_t>(rp), fn);
   }
+  template <class F>
+  void global_pieces(int c, int slot, int64_t at, F &&fn) {
+    for (int l = 0; l < cfg.layers; ++l)
+      if (!cs[static_cast<size_t>(c)].ring_pages[static_cast<size_t>(l)]) kv_pieces(c, l, slot, static_cast<size_t>((at + 63) / 64), fn);
+  }
   size_t ring_bytes(int c) {
     size_t n = 0;
     ring_pieces(c, 0, [&](void *, size_t b) { n += b; });
+    return n;
+  }
+  size_t global_bytes(int c, int64_t at) {
+    size_t n = 0;
+    global_pieces(c, 0, at, [&](void *, size_t b) { n += b; });
     return n;
   }
   size_t draft_bytes(int c) const { return dflash ? dflash->ring_slot_bytes(c) : 0; }
@@ -1079,6 +1096,25 @@ struct EngineModel::Impl {
     });
     q.wait_and_throw();
   }
+  bool spill_put(sycl::queue &q, model::KvSpill::Out &out, const void *dev, size_t bytes) {
+    for (size_t at = 0; at < bytes;) {
+      const size_t n = std::min(kBounce, bytes - at);
+      q.memcpy(bounce.data(), static_cast<const char *>(dev) + at, n).wait();
+      if (!out.write(bounce.data(), n)) return false;
+      at += n;
+    }
+    return true;
+  }
+  bool spill_get(sycl::queue &q, model::KvSpill::In &in, void *dev, size_t bytes) {
+    for (size_t at = 0; at < bytes;) {
+      const size_t n = std::min(kBounce, bytes - at);
+      if (in.read(bounce.data(), n) != n) return false;
+      q.memcpy(static_cast<char *>(dev) + at, bounce.data(), n).wait();
+      at += n;
+    }
+    return true;
+  }
+
   // KV in the engine GQA page layout ([num_slots * slot_pages][kv_heads][64][head_dim] bf16 or int8): global layers
   // hold every page of the context per slot, sliding layers a ring of ring_pages = (window + rows - 2)/64 + 2 pages
   // per slot. TP2 weight split: each card holds its own kv head.
@@ -2583,6 +2619,131 @@ void EngineModel::snap_restore(int slot, int id) {
 void EngineModel::snap_free(int id) {
   if (id < 0 || id >= snap_capacity()) fail("snap_free: id " + std::to_string(id));
   impl_->snaps[static_cast<size_t>(id)].pos = 0;
+}
+
+// ---- Tier-2 spill ------------------------------------------------------------------------------------------------
+bool EngineModel::spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err) {
+  Impl &m = *impl_;
+  m.spill.close();
+  if (snap_capacity() <= 0) {
+    if (err) *err = "the prefix cache is off (a record is a snapshot's state)";
+    return false;
+  }
+  if (!m.spill.open(dir, cap_bytes, err)) return false;
+  m.bounce.assign(Impl::kBounce, 0);
+  // the index's tag: what a record's bytes depend on (the pack, the cards, the KV kind and layout, the drafter)
+  uint64_t h = 14695981039346656037ull;
+  auto mix = [&](const void *p, size_t n) {
+    const auto *b = static_cast<const uint8_t *>(p);
+    for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+  };
+  auto mix_file = [&](const std::string &path) {
+    std::ifstream f(path, std::ios::binary);
+    const std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    const uint64_t n = s.size();
+    mix(&n, sizeof n);
+    mix(s.data(), s.size());
+  };
+  uint64_t words[8] = {model::KvSpill::kVersion, model::KvSpill::kLayoutVersion, static_cast<uint64_t>(m.C), static_cast<uint64_t>(m.kv_i4 ? 4 : m.kv_i8 ? 8 : 16),
+                       static_cast<uint64_t>(m.cfg.vocab), static_cast<uint64_t>(m.rows_max), static_cast<uint64_t>(m.qat_full ? 1 : 0), 0};
+  for (int c = 0; c < m.C; ++c) words[7] += m.ring_bytes(c) + m.draft_bytes(c) * 31 + m.global_bytes(c, 64) * 131;
+  mix(words, sizeof words);
+  mix_file(m.ck.dir() + "/config.json");
+  mix_file(m.ck.dir() + "/manifest.json");
+  if (!m.opts.drafter_dir.empty()) mix_file(m.opts.drafter_dir + "/config.json");
+  m.spill_tag = h;
+  if (err) *err = std::to_string(m.spill.stats().bytes >> 20) + " MiB held";
+  return true;
+}
+bool EngineModel::spill_on() const { return impl_->spill.is_open(); }
+uint64_t EngineModel::spill_model_tag() const { return impl_->spill_tag; }
+void EngineModel::spill_clear() {
+  for (uint64_t k : impl_->spill.keys()) impl_->spill.erase(k);
+}
+void EngineModel::spill_drop(uint64_t kv_key, uint64_t snap_key) {
+  if (kv_key) impl_->spill.erase(kv_key);
+  if (snap_key) impl_->spill.erase(snap_key);
+}
+bool EngineModel::spill_has(uint64_t key) const { return impl_->spill.has(key); }
+uint64_t EngineModel::spill_disk_bytes() const { return impl_->spill.stats().bytes; }
+uint64_t EngineModel::spill_evictions() const { return impl_->spill.stats().evictions; }
+size_t EngineModel::spill_record_bytes(int64_t pos) const {
+  Impl &m = *impl_;
+  size_t n = 0;
+  for (int c = 0; c < m.C; ++c) n += m.ring_bytes(c) + m.draft_bytes(c) + m.global_bytes(c, pos);
+  return n;
+}
+
+// The record: per card the snapshot's rings, per card its drafter rings, per card the full-context pages below it.
+uint64_t EngineModel::snap_spill(int slot, int id) {
+  Impl &m = *impl_;
+  if (slot < 0 || slot >= m.num_slots || !m.spill.is_open() || id < 0 || id >= snap_capacity()) return 0;
+  const Impl::Snap &s = m.snaps[static_cast<size_t>(id)];
+  if (s.slot != slot || s.pos <= 0 || s.pos > m.pos[static_cast<size_t>(slot)] || s.rings.empty()) return 0;  // the slot holds the pages below its own position only
+  model::KvSpill::Meta meta;
+  meta.key = m.spill.next_key();
+  meta.kind = model::KvSpill::kSnapshot;
+  meta.slot = slot;
+  meta.pos = s.pos;
+  for (int c = 0; c < m.C; ++c) {
+    meta.aux[0] += static_cast<int64_t>(m.ring_bytes(c));
+    meta.aux[1] += static_cast<int64_t>(m.draft_bytes(c));
+    meta.aux[3] += static_cast<int64_t>(m.global_bytes(c, s.pos));
+  }
+  meta.aux[2] = m.cfg.n_global;
+  model::KvSpill::Out out;
+  if (!out.open(m.spill, meta, nullptr)) return 0;
+  bool ok = true;
+  for (int c = 0; c < m.C; ++c) m.fab.compute(static_cast<size_t>(c)).wait_and_throw();
+  for (int c = 0; ok && c < m.C; ++c) ok = m.spill_put(m.fab.compute(static_cast<size_t>(c)), out, s.rings[static_cast<size_t>(c)], m.ring_bytes(c));
+  for (int c = 0; ok && c < m.C && m.dflash; ++c) ok = m.spill_put(m.fab.compute(static_cast<size_t>(c)), out, s.draft[static_cast<size_t>(c)], m.draft_bytes(c));
+  for (int c = 0; ok && c < m.C; ++c)
+    m.global_pieces(c, slot, s.pos, [&](void *p, size_t b) { ok = ok && m.spill_put(m.fab.compute(static_cast<size_t>(c)), out, p, b); });
+  std::string e;
+  if (!ok || !out.finish(&e)) return 0;
+  return meta.key;
+}
+
+// A record that fails (gone, another layout, a bad CRC) leaves the slot as begin() does: the engine then reads the
+// prompt from token 0, which rewrites whatever part of the record landed.
+bool EngineModel::snap_restore_disk(int slot, uint64_t key) {
+  Impl &m = *impl_;
+  if (slot < 0 || slot >= m.num_slots || !m.spill.is_open()) return false;
+  model::KvSpill::In in;
+  model::KvSpill::Meta meta;
+  std::string e;
+  if (!in.open(m.spill, key, &meta, &e)) return false;
+  int64_t rb = 0, db = 0, gb = 0;
+  if (meta.pos > 0 && meta.pos <= m.max_ctx)
+    for (int c = 0; c < m.C; ++c) rb += static_cast<int64_t>(m.ring_bytes(c)), db += static_cast<int64_t>(m.draft_bytes(c)), gb += static_cast<int64_t>(m.global_bytes(c, meta.pos));
+  if (meta.kind != model::KvSpill::kSnapshot || meta.pos <= 0 || meta.pos > m.max_ctx || meta.aux[0] != rb || meta.aux[1] != db || meta.aux[2] != m.cfg.n_global ||
+      meta.aux[3] != gb)
+    return false;
+  for (int c = 0; c < m.C; ++c) m.fab.compute(static_cast<size_t>(c)).wait_and_throw();
+  bool ok = true;
+  for (int c = 0; ok && c < m.C; ++c)
+    m.ring_pieces(c, slot, [&](void *p, size_t b) { ok = ok && m.spill_get(m.fab.compute(static_cast<size_t>(c)), in, p, b); });
+  if (ok && m.dflash) m.dflash->settle(slot, 0);
+  for (int c = 0; ok && c < m.C && m.dflash; ++c) {
+    std::vector<char> rings(m.draft_bytes(c));
+    ok = in.read(rings.data(), rings.size()) == rings.size();
+    if (ok) {
+      sycl::queue &q = m.fab.compute(static_cast<size_t>(c));
+      m.dflash->ring_copy(c, q, slot, rings.data(), false);
+      q.wait_and_throw();
+    }
+  }
+  for (int c = 0; ok && c < m.C; ++c)
+    m.global_pieces(c, slot, meta.pos, [&](void *p, size_t b) { ok = ok && m.spill_get(m.fab.compute(static_cast<size_t>(c)), in, p, b); });
+  if (ok) ok = in.finish(&e);  // the CRC over the whole record
+  m.tree_parents_[static_cast<size_t>(slot)].clear();
+  if (!ok) {
+    m.pos[static_cast<size_t>(slot)] = 0;
+    if (m.dflash) m.dflash->settle(slot, 0);
+    return false;
+  }
+  m.pos[static_cast<size_t>(slot)] = meta.pos;
+  return true;
 }
 
 void EngineModel::capture_enable(bool on) {
