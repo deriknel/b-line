@@ -1757,11 +1757,18 @@ SYCL_ESIMD_FUNCTION inline esimd::simd<float, 128> e2m1_f32_128(esimd::simd<uint
   return bits.template bit_cast_view<float>().read();
 }
 
+// E2M1 -> bf16 bit pattern built directly in 16-bit lanes (exact: every E2M1 value is a bf16), half the lane work of
+// the fp32 route: |x| = m in 0..7 -> 0x3F00 + (m << 6) for m >= 2, 0 for m == 0, 0.5 (0x3F00) for m == 1.
 SYCL_ESIMD_FUNCTION inline esimd::simd<bf16, 256> widen_e2m1_call(esimd::simd<uint8_t, 128> bytes) {
-  esimd::simd<bf16, 256> b;
-  b.template select<128, 2>(0) = esimd::simd<bf16, 128>(e2m1_f32_128(esimd::simd<uint32_t, 128>(bytes & uint8_t(15))));
-  b.template select<128, 2>(1) = esimd::simd<bf16, 128>(e2m1_f32_128(esimd::simd<uint32_t, 128>(bytes >> 4)));
-  return b;
+  esimd::simd<uint16_t, 256> n;
+  n.template select<128, 2>(0) = esimd::simd<uint16_t, 128>(bytes & uint8_t(15));
+  n.template select<128, 2>(1) = esimd::simd<uint16_t, 128>(bytes >> 4);
+  const esimd::simd<uint16_t, 256> m = n & uint16_t(7);
+  esimd::simd<uint16_t, 256> bits = (m << 6) + uint16_t(0x3F00);
+  bits.merge(esimd::simd<uint16_t, 256>(uint16_t(0)), m == uint16_t(0));
+  bits.merge(esimd::simd<uint16_t, 256>(uint16_t(0x3F00)), m == uint16_t(1));
+  bits |= (n & uint16_t(8)) << 12;
+  return bits.template bit_cast_view<bf16>().read();
 }
 
 SYCL_ESIMD_FUNCTION inline esimd::simd<float, 16> decode_e8m0_16(esimd::simd<uint8_t, 16> b) {
