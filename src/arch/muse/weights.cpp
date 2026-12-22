@@ -73,7 +73,14 @@ class Reader {
   mutable std::vector<int> fds_;
 };
 
-bool is_w4g32_pack(const Reader &r) { return r.find("lm_head.weight_zero_point") != nullptr; }
+// The zero points mark the W4-g32 pack. Next to another layout's tensors, or without the codes, the format is unclear.
+bool is_w4g32_pack(const Reader &r) {
+  if (r.find("lm_head.weight_zero_point") == nullptr) return false;
+  if (r.find("lm_head.weight_packed") == nullptr) fail("lm_head: weight_zero_point without weight_packed");
+  for (const char *other : {"lm_head.weight_offset", "lm_head.weight"})
+    if (r.find(other) != nullptr) fail(std::string("ambiguous checkpoint: lm_head.weight_zero_point (W4-g32) and ") + other);
+  return true;
+}
 bool is_q4_checkpoint(const Reader &r) { return !is_w4g32_pack(r) && r.find("lm_head.weight_packed") != nullptr; }
 Dense::Kind kind_of(const Reader &r) {
   return is_w4g32_pack(r) ? Dense::Kind::w4g32 : is_q4_checkpoint(r) ? Dense::Kind::int4 : Dense::Kind::bf16;
@@ -108,6 +115,9 @@ Dense load_dense(const Reader &r, const std::string &name, int rows, int cols, D
     need_2d(z, rows / 8, cols / 32, "weight_zero_point");
     if (z.dtype != model::DType::i32) fail(z.name + ": expected I32, got " + z.dtype_str);
     const std::vector<uint8_t> pb = r.bytes_of(p.name), sb = r.bytes_of(s.name), zb = r.bytes_of(z.name);
+    const size_t n = static_cast<size_t>(rows), groups = static_cast<size_t>(cols / 32);
+    if (pb.size() != n * (cols / 8) * 4 || sb.size() != n * groups * 2 || zb.size() != n / 8 * groups * 4)
+      fail(name + ": W4-g32 tensor data does not match its shape");
     d.codes.resize(pb.size() / 4);
     d.scale.resize(sb.size() / 2);
     d.zero.resize(zb.size() / 4);
@@ -278,6 +288,12 @@ std::vector<std::string> validate(const std::string &model_dir, const Config &cf
     const bool w4g32 = is_w4g32_pack(r);
     auto want_dense = [&](const std::string &name, int rows, int cols) {
       if (w4g32) {
+        if (cols % 32 != 0 || rows % 8 != 0) {
+          errs.push_back(name + ": W4-g32 needs cols % 32 == 0 and rows % 8 == 0");
+          return;
+        }
+        for (const char *other : {".weight", ".weight_offset"})
+          if (r.find(name + other) != nullptr) errs.push_back(name + other + ": present in a W4-g32 pack (unexpected)");
         want(name + ".weight_packed", {rows, cols / 8}, model::DType::i32);
         want(name + ".weight_scale", {rows, cols / 32}, model::DType::f16);
         want(name + ".weight_zero_point", {rows / 8, cols / 32}, model::DType::i32);
