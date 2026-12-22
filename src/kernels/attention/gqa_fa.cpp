@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <mutex>
+#include <string_view>
 #include <vector>
 
 #include <cmath>
@@ -1290,6 +1291,20 @@ int gqa_attn_fa_tail() { return g_tail_on; }
 // no output gate (the caller applies sigmoid(gate_proj) with the merge's rounding), bf16, int8 or int4 KV; windowed
 // (window > 0, ring pages) or full NoPE; q / k already normed + roped.
 namespace {
+// XEN_MUSE_PF_ATTN=i8 (opt-in): a prompt chunk's attention on the int8 KV runs int8 q.k on the stored K codes and P.V on
+// bf16 P alone (what qwen35 serves as int8-fast) instead of bf16 q.k with P hi + lo. Only single-segment
+// calls above kMusePfRows rows: decode and verify steps (up to 128 rows with copy lookup) keep the exact path.
+constexpr int kMusePfRows = 128;
+bool muse_pf_i8() {
+  static const bool v = [] {
+    const char *e = std::getenv("XEN_MUSE_PF_ATTN");
+    const std::string_view s = e ? e : "exact";
+    if (s != "exact" && s != "i8") throw std::invalid_argument("XEN_MUSE_PF_ATTN: exact or i8");
+    return s == "i8";
+  }();
+  return v;
+}
+
 template <QsaKv KV, int G>
 sycl::event muse_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const gqa_bf16 *qb, gqa_bf16 *attn,
                     bool windowed, const GqaTrainedPrefill *trained = nullptr) {
@@ -1321,7 +1336,16 @@ sycl::event muse_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
   const int blocks = seg_m > 0 ? (m / seg_m) : ((m + QB - 1) / QB);
   const FaTail tp = fa_tail_plan<(QB / 8) * G>(q, blocks * s.hkv(), windowed ? kFaSplitMax : full_split);
   sycl::event e;
-  if (windowed) {
+  bool pf_i8 = false;
+  if constexpr (KV == QsaKv::i8) {
+    pf_i8 = !use_trained && seg_m == 0 && m > kMusePfRows && muse_pf_i8();
+    if (pf_i8)
+      e = windowed ? attn_fa<KV, G, QB, false, 1, 128, true>(q, s, m, c, pos_word, nullptr, 0, qb, attn, nullptr, tp)
+                   : attn_fa<KV, G, QB, false, 1, 128, false>(q, s, m, c, pos_word, nullptr, 0, qb, attn, nullptr, tp);
+  }
+  if (pf_i8) {
+    // submitted above
+  } else if (windowed) {
     e = attn_fa<KV, G, QB, true, 0, 128, true>(q, s, m, c, pos_word, nullptr, 0, qb, attn, nullptr, tp);
   } else if (trained && trained->pages && trained->counts && trained->masks) {
     e = attn_fa<KV, G, QB, true, 0, 128, false, false, true>(q, s, m, c, pos_word, nullptr, 0, qb, attn, nullptr, tp, nullptr, *trained);
