@@ -1514,13 +1514,16 @@ void k_index_scores_fp8_d(sycl::queue &q, const float *query, const uint8_t *key
                    if (token >= count)
                      return;
                    const int lane = static_cast<int>(sg.get_local_linear_id());
+                   // Each key is decoded once for all heads: the decode costs more than the multiply-adds.
+                   float dots[kIdxHeads] = {};
+                   for (int j = lane; j < kIdxDim; j += kDsaSG) {
+                     const float key = fp8_e4m3_to_f32_dev(keys[size_t(token) * kIdxDim + j]);
+                     for (int ih = 0; ih < kIdxHeads; ++ih)
+                       dots[ih] += query[(r * kIdxHeads + ih) * kIdxDim + j] * key;
+                   }
                    float score = 0.f;
                    for (int ih = 0; ih < kIdxHeads; ++ih) {
-                     float dot = 0.f;
-                     for (int j = lane; j < kIdxDim; j += kDsaSG)
-                       dot += query[(r * kIdxHeads + ih) * kIdxDim + j] *
-                              fp8_e4m3_to_f32_dev(keys[size_t(token) * kIdxDim + j]);
-                     const float sum = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+                     const float sum = sycl::reduce_over_group(sg, dots[ih], sycl::plus<float>());
                      score += sycl::fmax(0.f, sum) * weights[r * kIdxHeads + ih];
                    }
                    if (lane == 0) {
