@@ -203,6 +203,12 @@ start_copy() {  # NAME CARDS PORT [RENDER_NODES]
     [ -z "$SLOTS_L" ] || env+=("XEN_SLOTS=$SLOTS_L")
     [ -z "$PLE_RES_L" ] || env+=("XEN_PLE_RESIDENT=$PLE_RES_L")
     [ -z "$SERVED_NAME_L" ] || env+=("SERVED_NAME=$SERVED_NAME_L")
+  elif [ "$MODEL_KIND_L" = hy41 ]; then
+    script=$SCRIPTS/b70/serve-hy41.sh
+    env+=("CARDS=$cards" "SYCL_UR_USE_LEVEL_ZERO_V2=${SYCL_UR_USE_LEVEL_ZERO_V2:-1}")
+    [ -z "$P2P_MODE_L" ] || env+=("XEN_P2P_MODE=$P2P_MODE_L")
+    [ -z "$SLOTS_L" ] || env+=("XEN_SLOTS=$SLOTS_L")
+    [ -z "$SERVED_NAME_L" ] || env+=("SERVED_NAME=$SERVED_NAME_L")
   else
     case $cards in *,*) script=$SCRIPTS/b70/serve-2card.sh; env+=("CARDS=$cards") ;;
                    *)   script=$SCRIPTS/b70/serve-1card.sh; env+=("CARD=$cards")

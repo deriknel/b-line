@@ -825,6 +825,8 @@ int parse(int argc, char **argv, serve::Options &o) {
     }
     // q38-q4 (B1): allow direct xenithium-server launches (e.g. knobs.env) to pass these knobs via env when the CLI
     // flag is omitted; an explicit CLI flag always wins. Raw getenv so explicit "0" overrides non-zero defaults.
+    o.kv_explicit = given("--kv");
+    o.reserve_explicit = given("--reserve");
     o.drafter_cut_explicit = given("--drafter-cut");
     o.draft_vocab_explicit = given("--draft-vocab");
     o.drafter_tree_explicit = given("--drafter-tree");

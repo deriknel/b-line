@@ -2617,11 +2617,12 @@ void k_p2p_allreduce_bf16(sycl::queue &q, const P2pMailboxPtrs &p2p, int n_elems
       local_in, local_out, n_chunks, p2p.rank, p2p.tp,
       static_cast<uint32_t>(p2p.parity) * static_cast<uint32_t>(p2p.tp) * p2p.slot_words,
       p2p.slot_words, 0};
-  constexpr int kWg = 32;
-  const size_t grid = static_cast<size_t>((n_chunks + kWg - 1) / kWg) * kWg;
+  // Multi-WG dispatch: 1 chunk/WG for decode (<=64 chunks -> spreads across all Xe cores!)
+  const size_t wg = (n_chunks <= 64) ? 1u : 4u;
+  const size_t grid = static_cast<size_t>((n_chunks + static_cast<int>(wg) - 1) / static_cast<int>(wg)) * wg;
   q.submit([&](sycl::handler &h) {
     h.parallel_for(
-        sycl::nd_range<1>(sycl::range<1>(grid), sycl::range<1>(kWg)),
+        sycl::nd_range<1>(sycl::range<1>(grid), sycl::range<1>(wg)),
         [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
           const int c = static_cast<int>(it.get_global_id(0));
           if (c >= a.n_chunks) return;
@@ -2734,6 +2735,12 @@ void k_p2p_allreduce_bf16(sycl::queue &q, const P2pMailboxPtrs &p2p, int n_elems
 // Uses 2-hop recursive doubling on TP=4 (2.83x less PCIe P2P traffic!) and canonical-order sum on TP=2/3,
 // dequantizing BOTH local and remote wire codes so all ranks obtain 100% BIT-IDENTICAL output streams!
 namespace {
+inline void p2p_spin_backoff() SYCL_ESIMD_FUNCTION {
+  const uint64_t s0 = esimd::rdtsc();
+  while (esimd::rdtsc() - s0 < 64ull) {
+  }
+}
+
 constexpr esimd::properties kP2pUc8{
     esimd::cache_hint_L1<esimd::cache_hint::uncached>,
     esimd::cache_hint_L2<esimd::cache_hint::uncached>,
@@ -2804,17 +2811,19 @@ void k_p2p_allreduce_i8(sycl::queue &q, const P2pMailboxPtrs &p2p, int n_elems,
       local_in, local_out, n_chunks, p2p.rank, p2p.tp,
       static_cast<uint32_t>(p2p.parity) * static_cast<uint32_t>(p2p.tp) * p2p.slot_words,
       p2p.slot_words, 0};
-  constexpr int kWg = 32;
-  const size_t grid = static_cast<size_t>((n_chunks + kWg - 1) / kWg) * kWg;
+  // Multi-WG dispatch (1 chunk/WG -> spreads all 24 chunks across 24 Xe cores instead of 1 WG!)
+  // Contiguous 36-word (144 B, 16B-aligned) chunk layout keeps 128 B codes + 8 B scales in ONE PCIe burst!
+  const size_t wg = (n_chunks <= 64) ? 1u : 4u;
+  const size_t grid = static_cast<size_t>((n_chunks + static_cast<int>(wg) - 1) / static_cast<int>(wg)) * wg;
   q.submit([&](sycl::handler &h) {
     h.parallel_for(
-        sycl::nd_range<1>(sycl::range<1>(grid), sycl::range<1>(kWg)),
+        sycl::nd_range<1>(sycl::range<1>(grid), sycl::range<1>(wg)),
         [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
           const int c = static_cast<int>(it.get_global_id(0));
           if (c >= a.n_chunks) return;
           const size_t e_off = static_cast<size_t>(c) * 128u;
-          const size_t d_off = static_cast<size_t>(c) * 32u;
-          const size_t s_off = static_cast<size_t>(a.n_chunks) * 32u + static_cast<size_t>(c) * 2u;
+          const size_t d_off = static_cast<size_t>(c) * 36u;
+          const size_t s_off = d_off + 32u;
 
           const bf16 *sp = static_cast<const bf16 *>(a.src) + e_off;
           esimd::simd<float, 32> a0 = esimd::block_load<bf16, 32>(sp + 0);
@@ -2832,6 +2841,7 @@ void k_p2p_allreduce_i8(sycl::queue &q, const P2pMailboxPtrs &p2p, int n_elems,
             if (!ok) {
               const uint64_t t0 = esimd::rdtsc();
               while (!ok) {
+                p2p_spin_backoff();
                 gs = esimd::block_load<uint32_t, 2>(sp2, kP2pUc8);
                 gd = esimd::block_load<uint32_t, 32>(dp, kP2pUc);
                 ok = !(gs == kP2pEmptyWord).any() && !(gd == kP2pEmptyWord).any();

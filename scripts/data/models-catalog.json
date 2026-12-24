@@ -1483,7 +1483,9 @@
           "disk_need_gib": 86,
           "kv": "int4",
           "context": 262144,
-          "extra_env": {}
+          "extra_env": {
+            "SYCL_UR_USE_LEVEL_ZERO_V2": "1"
+          }
         },
         {
           "id": "3xb70-iq3s",
@@ -1502,7 +1504,9 @@
           "disk_need_gib": 76,
           "kv": "int4",
           "context": 262144,
-          "extra_env": {}
+          "extra_env": {
+            "SYCL_UR_USE_LEVEL_ZERO_V2": "1"
+          }
         },
         {
           "id": "2xb70-iq2s",
@@ -1516,7 +1520,9 @@
           "disk_need_gib": 63,
           "kv": "int4",
           "context": 131072,
-          "extra_env": {}
+          "extra_env": {
+            "SYCL_UR_USE_LEVEL_ZERO_V2": "1"
+          }
         },
         {
           "id": "2xb60-iq2xxs",
@@ -1530,7 +1536,9 @@
           "disk_need_gib": 51,
           "kv": "int4",
           "context": 65536,
-          "extra_env": {}
+          "extra_env": {
+            "SYCL_UR_USE_LEVEL_ZERO_V2": "1"
+          }
         },
         {
           "id": "int4-hybrid",
@@ -1553,7 +1561,9 @@
           "disk_need_gib": 86,
           "kv": "int4",
           "context": 65536,
-          "extra_env": {}
+          "extra_env": {
+            "SYCL_UR_USE_LEVEL_ZERO_V2": "1"
+          }
         }
       ],
       "addons": [

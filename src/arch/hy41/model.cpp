@@ -346,6 +346,18 @@ struct Model::Impl {
   std::vector<int32_t> slot_prev1;
   std::vector<int32_t> slot_prev2;
 
+  struct SlotSnap {
+    bool used = false;
+    int32_t pos = 0;
+    int32_t prev1 = 0;
+    int32_t prev2 = 0;
+    std::vector<bf16> swa_rings;                    // [n_swa * swa_ring_cap * 576]
+    std::vector<float> h_final;                     // [3072]
+    std::array<std::vector<float>, 5> dfly_kv;      // [5][pos * 576]
+  };
+  static constexpr int kSnapCapacity = 16;
+  std::vector<SlotSnap> snaps = std::vector<SlotSnap>(kSnapCapacity);
+
   // Per-slot DFly2.1 shared state (only populated when dfly21 != nullptr)
   std::vector<std::vector<float>> slot_h_final;             // [slots][3072]
   std::vector<std::array<std::vector<float>, 5>> slot_dfly_kv;  // [slots][5][pos * 576]
@@ -475,7 +487,9 @@ struct Model::Impl {
     }
 
     // Allocate P2P peer-resident 3-parity mailboxes for TP=2/3/4 (parity 2=L0, 0=attn, 1=mlp -> graph-safe!)
-    use_p2p_ar = (tp > 1) && fab->all_direct_peer() && env_flag_on("XEN_HY41_P2P_AR", true);
+    const char *p2p_mode_env = std::getenv("XEN_P2P_MODE");
+    const bool p2p_forced_host = (p2p_mode_env != nullptr && std::string_view(p2p_mode_env) == "host");
+    use_p2p_ar = (tp > 1) && !p2p_forced_host && fab->all_direct_peer() && env_flag_on("XEN_HY41_P2P_AR", true);
     if (use_p2p_ar) {
       p2p_slot_words = static_cast<uint32_t>((kMaxP2pRows * cfg.hidden) / 2);
       p2p_slot_words = (p2p_slot_words + 31u) & ~31u;
@@ -1892,6 +1906,139 @@ bool Model::sample_gpu(int rows, const GpuSampleReq *reqs, int32_t *out) {
   if (!m_->gpu_sampler || rows <= 0 || rows > m_->last_rows) return false;
   const std::vector<const float *> ptrs = {m_->cs[0].logits_f32};
   return m_->gpu_sampler->sample(ptrs, m_->cfg.vocab, rows, reqs, nullptr, nullptr, out, /*round_bf16=*/false);
+}
+
+int Model::snap_capacity() const { return Impl::kSnapCapacity; }
+
+int Model::snap_save(int slot) {
+  if (slot < 0 || slot >= m_->opt.slots) return -1;
+  int id = -1;
+  for (int i = 0; i < Impl::kSnapCapacity; ++i) {
+    if (!m_->snaps[static_cast<size_t>(i)].used) {
+      id = i;
+      break;
+    }
+  }
+  if (id < 0) return -1;
+  auto &sn = m_->snaps[static_cast<size_t>(id)];
+  sn.pos = m_->slot_pos[static_cast<size_t>(slot)];
+  sn.prev1 = m_->slot_prev1[static_cast<size_t>(slot)];
+  sn.prev2 = m_->slot_prev2[static_cast<size_t>(slot)];
+  const int n_swa = m_->cfg.n_swa_layers();
+  const size_t ring_elems = static_cast<size_t>(m_->swa_ring_cap) * 576u;
+  sn.swa_rings.resize(static_cast<size_t>(n_swa) * ring_elems);
+  auto &q0 = *m_->qs[0];
+  auto &s0 = m_->cs[0];
+  for (int i = 0; i < n_swa; ++i) {
+    const bf16 *src = s0.swa_kv_bf16[static_cast<size_t>(i)] + static_cast<size_t>(slot) * ring_elems;
+    q0.memcpy(sn.swa_rings.data() + static_cast<size_t>(i) * ring_elems, src, ring_elems * sizeof(bf16));
+  }
+  q0.wait();
+  if (m_->dfly21) {
+    sn.h_final = m_->slot_h_final[static_cast<size_t>(slot)];
+    sn.dfly_kv = m_->slot_dfly_kv[static_cast<size_t>(slot)];
+  }
+  sn.used = true;
+  return id;
+}
+
+void Model::snap_restore(int slot, int id) {
+  if (slot < 0 || slot >= m_->opt.slots || id < 0 || id >= Impl::kSnapCapacity) return;
+  const auto &sn = m_->snaps[static_cast<size_t>(id)];
+  if (!sn.used) return;
+  m_->slot_pos[static_cast<size_t>(slot)] = sn.pos;
+  m_->slot_prev1[static_cast<size_t>(slot)] = sn.prev1;
+  m_->slot_prev2[static_cast<size_t>(slot)] = sn.prev2;
+  const int n_swa = m_->cfg.n_swa_layers();
+  const size_t ring_elems = static_cast<size_t>(m_->swa_ring_cap) * 576u;
+  for (int r = 0; r < m_->tp; ++r) {
+    auto &q = *m_->qs[static_cast<size_t>(r)];
+    auto &s = m_->cs[static_cast<size_t>(r)];
+    for (int i = 0; i < n_swa; ++i) {
+      bf16 *dst = s.swa_kv_bf16[static_cast<size_t>(i)] + static_cast<size_t>(slot) * ring_elems;
+      q.memcpy(dst, sn.swa_rings.data() + static_cast<size_t>(i) * ring_elems, ring_elems * sizeof(bf16));
+    }
+  }
+  for (int r = 0; r < m_->tp; ++r) m_->qs[static_cast<size_t>(r)]->wait();
+  if (m_->dfly21) {
+    m_->slot_h_final[static_cast<size_t>(slot)] = sn.h_final;
+    m_->slot_dfly_kv[static_cast<size_t>(slot)] = sn.dfly_kv;
+  }
+}
+
+void Model::snap_fork(int dst, int src, int id) {
+  if (dst < 0 || dst >= m_->opt.slots || src < 0 || src >= m_->opt.slots || id < 0 || id >= Impl::kSnapCapacity) return;
+  const auto &sn = m_->snaps[static_cast<size_t>(id)];
+  if (!sn.used) return;
+  const int pos = std::clamp(sn.pos, 0, m_->opt.max_ctx);
+  if (dst != src && pos > 0) {
+    const int n_dsa = m_->cfg.n_dsa_layers();
+    const size_t max_c = static_cast<size_t>(m_->opt.max_ctx);
+    for (int r = 0; r < m_->tp; ++r) {
+      auto &q = *m_->qs[static_cast<size_t>(r)];
+      auto &s = m_->cs[static_cast<size_t>(r)];
+      for (int i = 0; i < n_dsa; ++i) {
+        if (m_->opt.kv_mode == 0) {
+          q.memcpy(s.dsa_kv_i8[static_cast<size_t>(i)] + static_cast<size_t>(dst) * max_c * 576u,
+                   s.dsa_kv_i8[static_cast<size_t>(i)] + static_cast<size_t>(src) * max_c * 576u,
+                   static_cast<size_t>(pos) * 576u);
+          q.memcpy(s.dsa_kv_s_f32[static_cast<size_t>(i)] + static_cast<size_t>(dst) * max_c,
+                   s.dsa_kv_s_f32[static_cast<size_t>(i)] + static_cast<size_t>(src) * max_c,
+                   static_cast<size_t>(pos) * sizeof(float));
+        } else {
+          q.memcpy(s.dsa_kv_i4[static_cast<size_t>(i)] + static_cast<size_t>(dst) * max_c * 288u,
+                   s.dsa_kv_i4[static_cast<size_t>(i)] + static_cast<size_t>(src) * max_c * 288u,
+                   static_cast<size_t>(pos) * 288u);
+          q.memcpy(s.dsa_kv_i4_s[static_cast<size_t>(i)] + static_cast<size_t>(dst) * max_c * 18u,
+                   s.dsa_kv_i4_s[static_cast<size_t>(i)] + static_cast<size_t>(src) * max_c * 18u,
+                   static_cast<size_t>(pos) * 18u * sizeof(uint16_t));
+        }
+      }
+    }
+  }
+  snap_restore(dst, id);
+}
+
+void Model::snap_free(int id) {
+  if (id < 0 || id >= Impl::kSnapCapacity) return;
+  auto &sn = m_->snaps[static_cast<size_t>(id)];
+  sn.used = false;
+  sn.swa_rings.clear();
+  sn.swa_rings.shrink_to_fit();
+  sn.h_final.clear();
+  for (auto &v : sn.dfly_kv) {
+    v.clear();
+    v.shrink_to_fit();
+  }
+}
+
+bool Model::snap_live(int slot) const {
+  return slot >= 0 && slot < m_->opt.slots && m_->slot_pos[static_cast<size_t>(slot)] > 0;
+}
+
+void Model::resume(int slot) {
+  if (slot < 0 || slot >= m_->opt.slots) return;
+  // Preserve slot_pos, SWA rings, DSA KV, prev1/prev2, and DFly2.1 context cleanly!
+}
+
+void Model::kv_trim(int slot, int64_t tokens) {
+  if (slot < 0 || slot >= m_->opt.slots) return;
+  const int32_t t = static_cast<int32_t>(std::clamp<int64_t>(tokens, 0, m_->opt.max_ctx));
+  if (m_->slot_pos[static_cast<size_t>(slot)] > t) {
+    m_->slot_pos[static_cast<size_t>(slot)] = t;
+    if (m_->dfly21) {
+      for (int dl = 0; dl < 5; ++dl) {
+        auto &v = m_->slot_dfly_kv[static_cast<size_t>(slot)][dl];
+        const size_t want = static_cast<size_t>(t) * 576u;
+        if (v.size() > want) v.resize(want);
+      }
+    }
+  }
+}
+
+int64_t Model::kv_held_tokens(int slot) const {
+  if (slot < 0 || slot >= m_->opt.slots) return 0;
+  return static_cast<int64_t>(m_->slot_pos[static_cast<size_t>(slot)]);
 }
 
 }  // namespace xenithium::arch::hy41

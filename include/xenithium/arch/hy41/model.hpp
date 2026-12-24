@@ -95,6 +95,17 @@ class Model final : public core::StepModel {
   bool device_sample() const override;
   bool sample_gpu(int rows, const GpuSampleReq *reqs, int32_t *out) override;
 
+  // StepModel KV prefix-cache snapshot support (SWA rings + Engram prev1/2 + DFly2.1 shadow + GPU DSA KV fork)
+  int snap_capacity() const override;
+  int snap_save(int slot) override;
+  void snap_restore(int slot, int id) override;
+  void snap_fork(int dst, int src, int id) override;
+  void snap_free(int id) override;
+  bool snap_live(int slot) const override;
+  void resume(int slot) override;
+  void kv_trim(int slot, int64_t tokens) override;
+  int64_t kv_held_tokens(int slot) const override;
+
  private:
   struct Impl;
   std::unique_ptr<Impl> m_;

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "xenithium/arch/hy41/config.hpp"
+#include "xenithium/core/media_span.hpp"
 #include "xenithium/arch/hy41/engram.hpp"
 #include "xenithium/arch/hy41/model.hpp"
 #include "xenithium/serve/vision_headroom.hpp"
@@ -71,22 +72,32 @@ class Hy41VisionStore final : public VisionHook {
   int64_t max_pixels() const { return max_pixels_; }
 
   bool add_image(const util::Image &img, server::MediaHook::Tokens &out, int &status, std::string &err) {
-    std::vector<uint16_t> emb_bf16;
-    vision::Hy41GridPlan plan;
+    const core::MediaHash128 h = core::media_image_hash_128(
+        img.rgb.data(), img.rgb.size(), img.w, img.h, "hy41-siglip2-v1", max_pixels_);
+    std::shared_ptr<const CachedEmb> cached = state_->emb_cache.get(h);
+    const bool cache_hit = (cached != nullptr);
     double ms = 0.0;
-    {
-      std::lock_guard<std::mutex> lk(enc_mu_);
-      if (!enc_->encode(img, emb_bf16, plan, ms, err, max_pixels_)) {
-        status = 400;
+    if (!cached) {
+      auto fresh = std::make_shared<CachedEmb>();
+      vision::Hy41GridPlan plan;
+      {
+        std::lock_guard<std::mutex> lk(enc_mu_);
+        if (!enc_->encode(img, fresh->emb, plan, ms, err, max_pixels_)) {
+          status = 400;
+          return false;
+        }
+      }
+      fresh->n_tok = plan.out_tokens();
+      if (fresh->n_tok <= 0 || fresh->emb.size() != static_cast<size_t>(fresh->n_tok) * 3072u) {
+        status = 500;
+        err = "hy41 vision encoder returned unexpected embedding shape";
         return false;
       }
+      const size_t entry_bytes = fresh->emb.size() * sizeof(uint16_t);
+      state_->emb_cache.put(h, fresh, entry_bytes);
+      cached = std::move(fresh);
     }
-    const int n_tok = plan.out_tokens();
-    if (n_tok <= 0 || emb_bf16.size() != static_cast<size_t>(n_tok) * 3072u) {
-      status = 500;
-      err = "hy41 vision encoder returned unexpected embedding shape";
-      return false;
-    }
+    const int n_tok = cached->n_tok;
 
     int64_t base_id = 0;
     uint64_t handle = 0;
@@ -99,8 +110,8 @@ class Hy41VisionStore final : public VisionHook {
       }
       // Allocate collision-free virtual token ID span [base_id .. base_id + n_tok)
       auto overlaps = [&](int64_t b, int c) {
-        for (const auto &[h, e] : state_->entries) {
-          (void)h;
+        for (const auto &[eh, e] : state_->entries) {
+          (void)eh;
           if (b < e.base + e.count && b + c > e.base) return true;
         }
         return false;
@@ -120,7 +131,7 @@ class Hy41VisionStore final : public VisionHook {
       base_id = state_->next_id;
       state_->next_id += n_tok;
       handle = ++state_->next_handle;
-      state_->entries.emplace(handle, Entry{base_id, n_tok, std::move(emb_bf16)});
+      state_->entries.emplace(handle, Entry{base_id, n_tok, cached});
     }
 
     std::weak_ptr<StoreState> weak_state = state_;
@@ -133,6 +144,9 @@ class Hy41VisionStore final : public VisionHook {
     out.base = base_id;
     out.count = n_tok;
     out.explicit_ids.clear();
+    if (cache_hit) {
+      std::fprintf(stderr, "hy41 vision: cache hit %dx%d -> %d tokens (0.0 ms, ViT skipped)\n", img.w, img.h, n_tok);
+    }
     return true;
   }
 
@@ -142,7 +156,7 @@ class Hy41VisionStore final : public VisionHook {
       (void)h;
       if (token_id >= e.base && token_id < e.base + e.count) {
         const size_t idx = static_cast<size_t>(token_id - e.base);
-        std::memcpy(out_bf16_3072, e.emb.data() + idx * 3072u, 3072u * sizeof(uint16_t));
+        std::memcpy(out_bf16_3072, e.cached->emb.data() + idx * 3072u, 3072u * sizeof(uint16_t));
         return true;
       }
     }
@@ -150,13 +164,18 @@ class Hy41VisionStore final : public VisionHook {
   }
 
  private:
+  struct CachedEmb {
+    int n_tok = 0;
+    std::vector<uint16_t> emb;
+  };
   struct Entry {
     int64_t base = 0;
     int count = 0;
-    std::vector<uint16_t> emb;
+    std::shared_ptr<const CachedEmb> cached;
   };
   struct StoreState {
     explicit StoreState(int32_t vb) : next_id(static_cast<int64_t>(vb) + 1024) {}
+    core::MediaEmbLruCache<CachedEmb> emb_cache;
     std::mutex mu;
     int64_t next_id = 0;
     uint64_t next_handle = 0;
@@ -269,8 +288,9 @@ class Backend final : public serve::Backend {
     mo.max_ctx = o.context > 0 ? static_cast<int>(o.context) : 32768;
     mo.slots = o.slots > 0 ? o.slots : 8;
     mo.batch = o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 1024) : 512;
-    mo.kv_mode = (o.kv == "int8") ? 0 : 1;  // default int4-g32 (3.80 GiB @ 1M!)
+    mo.kv_mode = (o.kv_explicit && o.kv == "int8") ? 0 : 1;  // default int4-g32 (3.80 GiB @ 1M!)
     if (o.hot > 0) mo.hot_experts_override = static_cast<int>(o.hot);
+    if (o.reserve_explicit) mo.reserve_vram_gib = std::max(0.0, o.reserve_gib);
     if (o.vision != 0 && o.vision_cpu == 0) mo.reserve_vram_gib += 0.85;
 
     // DFly2.1 speculative drafter: enabled when --drafter-model is passed OR when --drafter 1 (default) and ../DFly2.1 exists
@@ -301,7 +321,7 @@ std::string plan_fn(const serve::Options &o, const model::ModelConfig &mc, std::
   const int tp = o.tp > 0 ? o.tp : 4;
   const int64_t ctx = o.context > 0 ? o.context : 32768;
   const int slots = o.slots > 0 ? o.slots : 8;
-  const bool i4 = (o.kv != "int8");
+  const bool i4 = !(o.kv_explicit && o.kv == "int8");
   const double kv_gib = (static_cast<double>(c.n_dsa_layers()) * slots * ctx * 576.0 * (i4 ? 0.5625 : 1.0625) +
                          static_cast<double>(c.n_swa_layers()) * slots * (c.sliding_window + 16) * 576.0 * 2.0) /
                         1073741824.0;
