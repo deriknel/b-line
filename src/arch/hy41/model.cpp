@@ -234,7 +234,8 @@ struct CardScratch {
   bf16 *idx_k_tok = nullptr;             // [max_rows, 128]
   bf16 *idx_k_norm = nullptr;            // [max_rows, 128]
   float *idx_hw = nullptr;               // [max_rows, 16]
-  float *idx_scores = nullptr;           // [8, max_groups] (8 MiB @ 1M!)
+  int idx_q_tile = 8;
+  float *idx_scores = nullptr;           // [idx_q_tile, max_groups] (<= 8 MiB @ 128K..1M!)
   int32_t *idx_topk_out = nullptr;       // [max_rows, 2048] (4 MiB)
 
   ~CardScratch() { free_all(); }
@@ -678,7 +679,8 @@ struct Model::Impl {
         s.idx_k_tok = s.alloc_dev<bf16>(static_cast<size_t>(mr) * 128u);
         s.idx_k_norm = s.alloc_dev<bf16>(static_cast<size_t>(mr) * 128u);
         s.idx_hw = s.alloc_dev<float>(static_cast<size_t>(mr) * 16u);
-        s.idx_scores = s.alloc_dev<float>(8u * static_cast<size_t>(max_groups));
+        s.idx_q_tile = (max_groups <= 32768) ? 64 : 8;
+        s.idx_scores = s.alloc_dev<float>(static_cast<size_t>(s.idx_q_tile) * static_cast<size_t>(max_groups));
         s.idx_topk_out = s.alloc_dev<int32_t>(static_cast<size_t>(mr) * 2048u);
       }
     }
@@ -1129,7 +1131,7 @@ struct Model::Impl {
         k_idx_score_and_select(
             q, rows, opt.max_ctx, max_groups, s.idx_q, s.idx_hw,
             s.idx_group_keys[static_cast<size_t>(cache_slot)],
-            s.d_slots, s.d_pos, s.idx_scores, s.idx_topk_out);
+            s.d_slots, s.d_pos, s.idx_scores, s.idx_topk_out, s.idx_q_tile);
         sparse_ptr = s.idx_topk_out;
         sparse_k = 2048;
       }

@@ -361,32 +361,95 @@ sycl::event submit_int4_dn_stage(sycl::queue &q, int n_jobs, const int32_t *n_jo
   });
 }
 
+template <typename KernelName, typename JobT>
+void submit_moe_reduce_stage_slm(sycl::queue &q, int total_rows, int n_jobs, int moe_hidden,
+                                 const JobT *jobs_dev, const float *part_scratch,
+                                 float *lat_out_f32, sycl::event ev_dn, bool has_zero, sycl::event ev_zero,
+                                 int eff_cap) {
+  constexpr int kWg = 256;
+  constexpr uint32_t kMaxSlm = 64u;
+  q.submit([&](sycl::handler &h) {
+    h.depends_on(ev_dn);
+    if (has_zero) h.depends_on(ev_zero);
+    sycl::local_accessor<int32_t, 1> match_slot(sycl::range<1>(kMaxSlm), h);
+    sycl::local_accessor<uint32_t, 1> match_cnt(sycl::range<1>(1), h);
+    h.parallel_for<KernelName>(
+        sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(total_rows) * kWg), sycl::range<1>(kWg)),
+        [=](sycl::nd_item<1> it) {
+          const int r = static_cast<int>(it.get_group(0));
+          const int tid = static_cast<int>(it.get_local_id(0));
+          if (tid == 0) match_cnt[0] = 0u;
+          sycl::group_barrier(it.get_group());
+
+          // Scan jobs_dev ONCE per row (vs moe_hidden times -> ~1536x less metadata traffic on prefill!)
+          for (int j = tid; j < n_jobs; j += kWg) {
+            const int nt = (jobs_dev[j].n_tok < eff_cap) ? jobs_dev[j].n_tok : eff_cap;
+            for (int t = 0; t < nt; ++t) {
+              if (jobs_dev[j].tok_pos[t] == r) {
+                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                 sycl::access::address_space::local_space>
+                    cnt_ref(match_cnt[0]);
+                const uint32_t idx = cnt_ref.fetch_add(1u);
+                if (idx < kMaxSlm) match_slot[idx] = j * 8 + t;
+              }
+            }
+          }
+          sycl::group_barrier(it.get_group());
+
+          const uint32_t cnt = match_cnt[0];
+          if (cnt == 0u) return;
+
+          float *out_row = lat_out_f32 + static_cast<size_t>(r) * static_cast<size_t>(moe_hidden);
+          if (cnt <= kMaxSlm) {
+            // Deterministic ascending (j*8+t) sort -> bit-exact FP32 reduction order across runs
+            if (tid == 0) {
+              for (uint32_t i = 1; i < cnt; ++i) {
+                const int32_t key = match_slot[i];
+                int32_t k = static_cast<int32_t>(i) - 1;
+                while (k >= 0 && match_slot[static_cast<uint32_t>(k)] > key) {
+                  match_slot[static_cast<uint32_t>(k + 1)] = match_slot[static_cast<uint32_t>(k)];
+                  --k;
+                }
+                match_slot[static_cast<uint32_t>(k + 1)] = key;
+              }
+            }
+            sycl::group_barrier(it.get_group());
+
+            for (int o = tid; o < moe_hidden; o += kWg) {
+              float sum = out_row[o];
+              for (uint32_t m = 0; m < cnt; ++m) {
+                sum += part_scratch[static_cast<size_t>(match_slot[m]) * static_cast<size_t>(moe_hidden) +
+                                    static_cast<size_t>(o)];
+              }
+              out_row[o] = sum;
+            }
+          } else {
+            // Overflow fallback (synthetic tests with >64 matches on one row)
+            for (int o = tid; o < moe_hidden; o += kWg) {
+              float sum = out_row[o];
+              for (int j = 0; j < n_jobs; ++j) {
+                const int nt = (jobs_dev[j].n_tok < eff_cap) ? jobs_dev[j].n_tok : eff_cap;
+                for (int t = 0; t < nt; ++t) {
+                  if (jobs_dev[j].tok_pos[t] == r) {
+                    sum += part_scratch[(static_cast<size_t>(j) * 8u + static_cast<size_t>(t)) *
+                                            static_cast<size_t>(moe_hidden) +
+                                        static_cast<size_t>(o)];
+                  }
+                }
+              }
+              out_row[o] = sum;
+            }
+          }
+        });
+  });
+}
+
 void submit_int4_reduce_stage(sycl::queue &q, int total_rows, int n_jobs, int moe_hidden,
                               const Hy41Int4BatchedJob *jobs_dev, const float *part_scratch,
                               float *lat_out_f32, sycl::event ev_dn, bool has_zero, sycl::event ev_zero,
                               int eff_cap) {
-  q.submit([&](sycl::handler &h) {
-    h.depends_on(ev_dn);
-    if (has_zero) h.depends_on(ev_zero);
-    h.parallel_for<Hy41BatchedReduceK>(
-        sycl::range<2>(static_cast<size_t>(total_rows), static_cast<size_t>(moe_hidden)),
-        [=](sycl::id<2> id) {
-          const int r = static_cast<int>(id[0]);
-          const int o = static_cast<int>(id[1]);
-          float sum = lat_out_f32[static_cast<size_t>(r) * static_cast<size_t>(moe_hidden) + static_cast<size_t>(o)];
-          for (int j = 0; j < n_jobs; ++j) {
-            const int nt = (jobs_dev[j].n_tok < eff_cap) ? jobs_dev[j].n_tok : eff_cap;
-            for (int t = 0; t < nt; ++t) {
-              if (jobs_dev[j].tok_pos[t] == r) {
-                sum += part_scratch[(static_cast<size_t>(j) * 8u + static_cast<size_t>(t)) *
-                                        static_cast<size_t>(moe_hidden) +
-                                    static_cast<size_t>(o)];
-              }
-            }
-          }
-          lat_out_f32[static_cast<size_t>(r) * static_cast<size_t>(moe_hidden) + static_cast<size_t>(o)] = sum;
-        });
-  });
+  submit_moe_reduce_stage_slm<Hy41BatchedReduceK, Hy41Int4BatchedJob>(
+      q, total_rows, n_jobs, moe_hidden, jobs_dev, part_scratch, lat_out_f32, ev_dn, has_zero, ev_zero, eff_cap);
 }
 
 }  // namespace
@@ -1047,28 +1110,8 @@ void submit_iq_reduce_stage(sycl::queue &q, int total_rows, int n_jobs, int moe_
                             const Hy41IqBatchedJob *jobs_dev, const float *part_scratch,
                             float *lat_out_f32, sycl::event ev_dn, bool has_zero, sycl::event ev_zero,
                             int eff_cap) {
-  q.submit([&](sycl::handler &h) {
-    h.depends_on(ev_dn);
-    if (has_zero) h.depends_on(ev_zero);
-    h.parallel_for<Hy41IqReduceK<0, 0>>(
-        sycl::range<2>(static_cast<size_t>(total_rows), static_cast<size_t>(moe_hidden)),
-        [=](sycl::id<2> id) {
-          const int r = static_cast<int>(id[0]);
-          const int o = static_cast<int>(id[1]);
-          float sum = lat_out_f32[static_cast<size_t>(r) * static_cast<size_t>(moe_hidden) + static_cast<size_t>(o)];
-          for (int j = 0; j < n_jobs; ++j) {
-            const int nt = (jobs_dev[j].n_tok < eff_cap) ? jobs_dev[j].n_tok : eff_cap;
-            for (int t = 0; t < nt; ++t) {
-              if (jobs_dev[j].tok_pos[t] == r) {
-                sum += part_scratch[(static_cast<size_t>(j) * 8u + static_cast<size_t>(t)) *
-                                        static_cast<size_t>(moe_hidden) +
-                                    static_cast<size_t>(o)];
-              }
-            }
-          }
-          lat_out_f32[static_cast<size_t>(r) * static_cast<size_t>(moe_hidden) + static_cast<size_t>(o)] = sum;
-        });
-  });
+  submit_moe_reduce_stage_slm<Hy41IqReduceK<0, 0>, Hy41IqBatchedJob>(
+      q, total_rows, n_jobs, moe_hidden, jobs_dev, part_scratch, lat_out_f32, ev_dn, has_zero, ev_zero, eff_cap);
 }
 
 struct IqReduceBf16Args {

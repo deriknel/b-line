@@ -162,7 +162,8 @@ void k_idx_score_and_select(
     sycl::queue &q, int rows, int max_ctx, int max_groups,
     const bf16 *q_idx, const float *head_w, const bf16 *group_keys_cache,
     const int32_t *slot_ids, const int32_t *positions,
-    float *scores_tile_scratch, int32_t *out_indices_2048);
+    float *scores_tile_scratch, int32_t *out_indices_2048,
+    int q_tile = 8);
 
 // 12) Sigmoid Top-K Router (512 experts, top-16, bias + norm_topk_prob * 3.998)
 void k_moe_route_sigmoid(sycl::queue &q, int rows, int n_experts, int topk,
