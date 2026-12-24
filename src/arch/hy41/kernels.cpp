@@ -2806,7 +2806,7 @@ void k_p2p_allreduce_i8(sycl::queue &q, const P2pMailboxPtrs &p2p, int n_elems,
     return;
   }
   const int n_chunks = n_elems / 128;
-  if (static_cast<uint32_t>(n_chunks) * 36u > p2p.slot_words) {
+  if (static_cast<uint32_t>(n_chunks) * 64u > p2p.slot_words) {
     k_p2p_allreduce_bf16(q, p2p, n_elems, local_in, local_out);
     return;
   }
@@ -2816,7 +2816,7 @@ void k_p2p_allreduce_i8(sycl::queue &q, const P2pMailboxPtrs &p2p, int n_elems,
       static_cast<uint32_t>(p2p.parity) * static_cast<uint32_t>(p2p.tp) * p2p.slot_words,
       p2p.slot_words, 0};
   // Multi-WG dispatch (1 chunk/WG -> spreads all 24 chunks across 24 Xe cores instead of 1 WG!)
-  // Contiguous 36-word (144 B, 16B-aligned) chunk layout keeps 128 B codes + 8 B scales in ONE PCIe burst!
+  // Contiguous 64-word (256 B, exact 128B-aligned for kP2pUc!) chunk layout keeps 128 B codes + 8 B scales in ONE 256B PCIe window!
   const size_t wg = (n_chunks <= 64) ? 1u : 4u;
   const size_t grid = static_cast<size_t>((n_chunks + static_cast<int>(wg) - 1) / static_cast<int>(wg)) * wg;
   q.submit([&](sycl::handler &h) {
@@ -2826,7 +2826,7 @@ void k_p2p_allreduce_i8(sycl::queue &q, const P2pMailboxPtrs &p2p, int n_elems,
           const int c = static_cast<int>(it.get_global_id(0));
           if (c >= a.n_chunks) return;
           const size_t e_off = static_cast<size_t>(c) * 128u;
-          const size_t d_off = static_cast<size_t>(c) * 36u;
+          const size_t d_off = static_cast<size_t>(c) * 64u;
           const size_t s_off = d_off + 32u;
 
           const bf16 *sp = static_cast<const bf16 *>(a.src) + e_off;

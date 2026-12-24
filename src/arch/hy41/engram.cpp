@@ -421,8 +421,9 @@ void EngramLayerReader::open(const std::string &bin_path, const std::string &lut
       void *m = ::mmap(nullptr, static_cast<size_t>(expected_sz), PROT_READ, MAP_PRIVATE, fd_, 0);
       if (m == MAP_FAILED) throw std::runtime_error("hy41::EngramLayerReader: mmap failed on " + bin_path);
       ::madvise(m, static_cast<size_t>(expected_sz), MADV_RANDOM);
-#ifdef MADV_HUGEPAGE
-      ::madvise(m, static_cast<size_t>(expected_sz), MADV_HUGEPAGE);
+#ifdef MADV_NOHUGEPAGE
+      // Keep 4 KB page faults on random 100-byte Engram lookups (avoids 512x 2 MB THP read amplification!)
+      ::madvise(m, static_cast<size_t>(expected_sz), MADV_NOHUGEPAGE);
 #endif
       mm_ = m;
       mm_len_ = static_cast<size_t>(expected_sz);
