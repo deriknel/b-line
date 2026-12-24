@@ -1,4 +1,4 @@
-// Xenithium · the GLM-4.7-style reasoning + tool-call output parser (flint).
+// Xenithium · the GLM-4.7-style reasoning + tool-call output parser (flint, hy41).
 #include "chat_internal.hpp"
 
 namespace xenithium::text::chat::detail {
@@ -18,8 +18,9 @@ namespace {
 // (suppress): calls are dropped whole, the rest is content as is.
 class Glm47Parser final : public text::OutputParser {
  public:
-  Glm47Parser(bool thinking, bool tools, const Value *schemas, bool suppress = false)
-      : thinking_(thinking), tools_(tools), suppress_(suppress), schemas_(schemas), lex_(kFlintLiterals), reasoning_(thinking) {}
+  Glm47Parser(bool thinking, bool tools, const Value *schemas, bool suppress, bool hy41)
+      : thinking_(thinking), tools_(tools), suppress_(suppress), hy41_(hy41), schemas_(schemas),
+        lex_(hy41 ? Lexer(kHy41Literals) : Lexer(kFlintLiterals)), reasoning_(thinking) {}
 
   void feed(std::string_view text, std::vector<text::Delta> &out) override {
     out_ = &out;
@@ -48,10 +49,16 @@ class Glm47Parser final : public text::OutputParser {
 
  private:
   void step(Lit k, std::string_view t) {
+    if (k == kSpecial) return;  // hy41's <tool_calls> frame
     if (in_call_) {
       if (k == kToolEnd) return end_call();
       if (!in_args_ && k == kArgKeyStart) in_args_ = true;
-      (in_args_ ? args_ : name_) += t;
+      std::string &to = in_args_ ? args_ : name_;
+      if (hy41_ && k >= kArgKeyStart) {  // the argument tags without their suffix: flint_args reads one spelling
+        to.append(t.substr(0, t.find(':'))) += '>';
+      } else {
+        to += t;
+      }
       return;
     }
     if (reasoning_) {
@@ -186,7 +193,7 @@ class Glm47Parser final : public text::OutputParser {
     else out_->push_back({text::Delta::content, std::string(t), 0});
   }
 
-  const bool thinking_, tools_, suppress_;
+  const bool thinking_, tools_, suppress_, hy41_;
   const Value *schemas_;
   std::vector<text::Delta> *out_ = nullptr;
   Lexer lex_;
@@ -198,8 +205,8 @@ class Glm47Parser final : public text::OutputParser {
 
 }  // namespace
 
-std::unique_ptr<text::OutputParser> make_glm47_parser(bool thinking, bool tools, const Value *schemas, bool suppress) {
-  return std::make_unique<Glm47Parser>(thinking, tools, schemas, suppress);
+std::unique_ptr<text::OutputParser> make_glm47_parser(bool thinking, bool tools, const Value *schemas, bool suppress, bool hy41) {
+  return std::make_unique<Glm47Parser>(thinking, tools, schemas, suppress, hy41);
 }
 
 }  // namespace xenithium:text:chat:detail
