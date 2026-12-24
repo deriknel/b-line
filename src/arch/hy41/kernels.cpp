@@ -2578,19 +2578,380 @@ void k_mla_project_v_and_gate(sycl::queue &q, int rows, int n_heads, int qk_nope
 // ---------------------------------------------------------------------------
 // 11) Compressed Indexer (DSA > 2048 tokens)
 // ---------------------------------------------------------------------------
-void k_compressed_indexer_update_and_select(
-    sycl::queue &q, int rows, int max_ctx, int group_size, int group_topk, int candidate_topk,
-    const bf16 *q_idx, const bf16 *k_tok, const bf16 *h_in,
-    const float *comp_val_w, const float *comp_gate_w, const float *comp_pos_bias, const bf16 *comp_norm_w,
-    const bf16 *head_w_proj, float rms_eps, float rope_theta,
+void k_idx_update_groups(
+    sycl::queue &q, int rows, int max_groups,
+    const bf16 *k_tok_raw, const bf16 *k_norm_w,
+    const float *comp_val_w, const float *comp_gate_w, const float *comp_pos_bias, const float *comp_norm_w,
+    float rms_eps, float rope_theta,
     const int32_t *slot_ids, const int32_t *positions,
-    bf16 *tail_keys, bf16 *group_keys_cache, int32_t *out_indices) {
-  (void)q; (void)rows; (void)max_ctx; (void)group_size; (void)group_topk; (void)candidate_topk;
-  (void)q_idx; (void)k_tok; (void)h_in; (void)comp_val_w; (void)comp_gate_w; (void)comp_pos_bias;
-  (void)comp_norm_w; (void)head_w_proj; (void)rms_eps; (void)rope_theta; (void)slot_ids; (void)positions;
-  (void)tail_keys; (void)group_keys_cache; (void)out_indices;
-  // Note: for pos < 2048 (Wave 1 bring-up & golden taps), DSA attends to all causal tokens exactly.
-  // Full 4x FP32 KeyCompressor + top-512 group selector plugs in here cleanly for >2K contexts!
+    bf16 *k_tok_norm_scratch, bf16 *tail_keys_ring16, bf16 *group_keys_cache) {
+  if (rows <= 0 || max_groups <= 0) return;
+
+  // Stage A: RMSNorm(token_keys) -> k_tok_norm_scratch [rows, 128]
+  sycl::event ev_a = q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<float, 1> sm(sycl::range<1>(128), h);
+    h.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows) * 128u), sycl::range<1>(128u)),
+                   [=](sycl::nd_item<1> it) {
+                     const int r = static_cast<int>(it.get_group(0));
+                     const int d = static_cast<int>(it.get_local_id(0));
+                     const float v = static_cast<float>(k_tok_raw[static_cast<size_t>(r) * 128u + d]);
+                     sm[d] = v * v;
+                     sycl::group_barrier(it.get_group());
+                     for (int s = 64; s > 0; s >>= 1) {
+                       if (d < s) sm[d] += sm[d + s];
+                       sycl::group_barrier(it.get_group());
+                     }
+                     const float inv = sycl::rsqrt(sm[0] / 128.0f + rms_eps);
+                     k_tok_norm_scratch[static_cast<size_t>(r) * 128u + d] =
+                         bf16(v * inv * static_cast<float>(k_norm_w[d]));
+                   });
+  });
+
+  // Stage B: For each row completing a 4-token group ((pos & 3) == 3), run exact FP32 HYV4FlashKeyCompressor
+  //          + FP32 RMSNorm + C14-clean trailing-64 GLM RoPE at group-start position 4*g -> group_keys_cache[slot, g, 128].
+  sycl::event ev_b = q.submit([&](sycl::handler &h) {
+    h.depends_on(ev_a);
+    sycl::local_accessor<float, 1> tk(sycl::range<1>(4 * 128), h);
+    sycl::local_accessor<float, 1> pooled(sycl::range<1>(128), h);
+    sycl::local_accessor<float, 1> sm_sq(sycl::range<1>(128), h);
+    h.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows) * 128u), sycl::range<1>(128u)),
+                   [=](sycl::nd_item<1> it) {
+                     const int r = static_cast<int>(it.get_group(0));
+                     const int d = static_cast<int>(it.get_local_id(0));
+                     const int pos = positions[r];
+                     if ((pos & 3) != 3) return;
+                     const int g = pos >> 2;
+                     if (g < 0 || g >= max_groups) return;
+                     const int slot = slot_ids[r];
+
+                     for (int t = 0; t < 4; ++t) {
+                       const int target_p = pos - 3 + t;
+                       const int r_src = r - (3 - t);
+                       float val;
+                       if (r_src >= 0 && slot_ids[r_src] == slot && positions[r_src] == target_p) {
+                         val = static_cast<float>(k_tok_norm_scratch[static_cast<size_t>(r_src) * 128u + d]);
+                       } else {
+                         const int rslot = target_p & 15;
+                         val = static_cast<float>(
+                             tail_keys_ring16[(static_cast<size_t>(slot) * 16u + static_cast<size_t>(rslot)) * 128u + d]);
+                       }
+                       tk[t * 128 + d] = val;
+                     }
+                     sycl::group_barrier(it.get_group());
+
+                     const float *vw = comp_val_w + static_cast<size_t>(d) * 128u;
+                     const float *gw = comp_gate_w + static_cast<size_t>(d) * 128u;
+                     float vals[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                     float gates[4] = {comp_pos_bias[0 * 128 + d], comp_pos_bias[1 * 128 + d],
+                                       comp_pos_bias[2 * 128 + d], comp_pos_bias[3 * 128 + d]};
+                     for (int c = 0; c < 128; ++c) {
+                       const float wv = vw[c];
+                       const float wg = gw[c];
+                       const float x0 = tk[0 * 128 + c];
+                       const float x1 = tk[1 * 128 + c];
+                       const float x2 = tk[2 * 128 + c];
+                       const float x3 = tk[3 * 128 + c];
+                       vals[0] += x0 * wv; vals[1] += x1 * wv; vals[2] += x2 * wv; vals[3] += x3 * wv;
+                       gates[0] += x0 * wg; gates[1] += x1 * wg; gates[2] += x2 * wg; gates[3] += x3 * wg;
+                     }
+                     const float gm = sycl::fmax(sycl::fmax(gates[0], gates[1]), sycl::fmax(gates[2], gates[3]));
+                     const float e0 = sycl::exp(gates[0] - gm);
+                     const float e1 = sycl::exp(gates[1] - gm);
+                     const float e2 = sycl::exp(gates[2] - gm);
+                     const float e3 = sycl::exp(gates[3] - gm);
+                     const float inv_es = 1.0f / (e0 + e1 + e2 + e3);
+                     const float pv = (vals[0] * e0 + vals[1] * e1 + vals[2] * e2 + vals[3] * e3) * inv_es;
+                     pooled[d] = pv;
+                     sm_sq[d] = pv * pv;
+                     sycl::group_barrier(it.get_group());
+
+                     for (int s = 64; s > 0; s >>= 1) {
+                       if (d < s) sm_sq[d] += sm_sq[d + s];
+                       sycl::group_barrier(it.get_group());
+                     }
+                     const float inv_r = sycl::rsqrt(sm_sq[0] / 128.0f + rms_eps);
+                     const float kn = static_cast<float>(bf16(pooled[d] * inv_r * comp_norm_w[d]));
+                     pooled[d] = kn;
+                     sycl::group_barrier(it.get_group());
+
+                     float out_v = kn;
+                     if (d >= 64) {
+                       const int rd = d - 64;
+                       const int pair = rd >> 1;
+                       const float x0 = pooled[64 + pair * 2];
+                       const float x1 = pooled[64 + pair * 2 + 1];
+                       const float inv_f = 1.0f / sycl::pow(rope_theta, static_cast<float>(2 * pair) / 64.0f);
+                       const float ang = static_cast<float>(g * 4) * inv_f;
+                       const float cs = sycl::cos(ang);
+                       const float sn = sycl::sin(ang);
+                       out_v = ((rd & 1) == 0) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
+                     }
+                     group_keys_cache[(static_cast<size_t>(slot) * static_cast<size_t>(max_groups) + static_cast<size_t>(g)) * 128u + d] =
+                         bf16(out_v);
+                   });
+  });
+
+  // Stage C: Update 16-slot rollback-safe tail_keys ring (race-free for decode rows<=16 and prefill rows>16)
+  q.submit([&](sycl::handler &h) {
+    h.depends_on(ev_b);
+    const int start_r = (rows > 16) ? (rows - 16) : 0;
+    const int n_upd = rows - start_r;
+    h.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(n_upd) * 128u), sycl::range<1>(128u)),
+                   [=](sycl::nd_item<1> it) {
+                     const int r = start_r + static_cast<int>(it.get_group(0));
+                     const int d = static_cast<int>(it.get_local_id(0));
+                     const int slot = slot_ids[r];
+                     const int rslot = positions[r] & 15;
+                     tail_keys_ring16[(static_cast<size_t>(slot) * 16u + static_cast<size_t>(rslot)) * 128u + d] =
+                         k_tok_norm_scratch[static_cast<size_t>(r) * 128u + d];
+                   });
+  });
+}
+
+void k_idx_rope_q_tail64(sycl::queue &q, int rows, bf16 *q_idx, const int32_t *positions, float rope_theta) {
+  if (rows <= 0) return;
+  const size_t total_pairs = static_cast<size_t>(rows) * 16u * 32u;
+  constexpr size_t kWg = 256;
+  const size_t grid = ((total_pairs + kWg - 1) / kWg) * kWg;
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for(sycl::nd_range<1>(sycl::range<1>(grid), sycl::range<1>(kWg)), [=](sycl::nd_item<1> it) {
+      const size_t idx = it.get_global_id(0);
+      if (idx >= total_pairs) return;
+      const int pair = static_cast<int>(idx & 31u);
+      const size_t rh = idx >> 5;
+      const int r = static_cast<int>(rh >> 4);
+      const float pos = static_cast<float>(positions[r]);
+      const float inv_f = 1.0f / sycl::pow(rope_theta, static_cast<float>(2 * pair) / 64.0f);
+      const float ang = pos * inv_f;
+      const float cs = sycl::cos(ang);
+      const float sn = sycl::sin(ang);
+      bf16 *p = q_idx + rh * 128u + 64u + static_cast<size_t>(pair) * 2u;
+      const float x0 = static_cast<float>(p[0]);
+      const float x1 = static_cast<float>(p[1]);
+      p[0] = bf16(x0 * cs - x1 * sn);
+      p[1] = bf16(x1 * cs + x0 * sn);
+    });
+  });
+}
+
+void k_idx_score_and_select(
+    sycl::queue &q, int rows, int max_ctx, int max_groups,
+    const bf16 *q_idx, const float *head_w, const bf16 *group_keys_cache,
+    const int32_t *slot_ids, const int32_t *positions,
+    float *scores_tile_scratch, int32_t *out_indices_2048) {
+  if (rows <= 0 || max_groups <= 0) return;
+  constexpr int kIdxQTile = 8;
+  constexpr int kScoreWgs = 128;  // Fixed grid-stride WGs/query: 100% static SYCL graph-safe from 2K to 1M!
+  constexpr int kSg = 16;
+  constexpr int kWg = 256;        // 16 SG16s per WG
+  constexpr float kHeadScale = 0.02209708691207961f;  // (16^-0.5) * (128^-0.5)
+
+  for (int q0 = 0; q0 < rows; q0 += kIdxQTile) {
+    const int qt = std::min(kIdxQTile, rows - q0);
+
+    // Stage 1: Score all prior groups g in [0, own_group) across 16 heads (ReLU + weighted sum)
+    sycl::event ev_sc = q.submit([&](sycl::handler &h) {
+      sycl::local_accessor<float, 1> slm_q(sycl::range<1>(16 * 128), h);
+      sycl::local_accessor<float, 1> slm_hw(sycl::range<1>(16), h);
+      const size_t n_wgs = static_cast<size_t>(qt) * static_cast<size_t>(kScoreWgs);
+      h.parallel_for(
+          sycl::nd_range<1>(sycl::range<1>(n_wgs * kWg), sycl::range<1>(kWg)),
+          [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
+            const size_t wg = it.get_group(0);
+            const int qr = static_cast<int>(wg / static_cast<size_t>(kScoreWgs));
+            const int wgx = static_cast<int>(wg % static_cast<size_t>(kScoreWgs));
+            const int r = q0 + qr;
+            const int pos = positions[r];
+            const int pos_clamped = (pos < max_ctx) ? pos : (max_ctx - 1);
+            const int own_group = pos_clamped >> 2;
+            if (own_group < 512) return;
+
+            const int tid = static_cast<int>(it.get_local_id(0));
+            const int sg_id = tid >> 4;
+            const int lane = tid & 15;
+            auto sg = it.get_sub_group();
+            const int slot = slot_ids[r];
+
+            const bf16 *qr_ptr = q_idx + static_cast<size_t>(r) * 2048u;
+            for (int i = tid; i < 2048; i += kWg) slm_q[i] = static_cast<float>(qr_ptr[i]);
+            if (tid < 16) slm_hw[tid] = head_w[static_cast<size_t>(r) * 16u + tid] * kHeadScale;
+            sycl::group_barrier(it.get_group());
+
+            const bf16 *gk_base = group_keys_cache + static_cast<size_t>(slot) * static_cast<size_t>(max_groups) * 128u;
+            float *sc_row = scores_tile_scratch + static_cast<size_t>(qr) * static_cast<size_t>(max_groups);
+
+            auto bf16_lo = [](uint32_t p) -> float { return sycl::bit_cast<float>((p & 0xFFFFu) << 16); };
+            auto bf16_hi = [](uint32_t p) -> float { return sycl::bit_cast<float>(p & 0xFFFF0000u); };
+
+            for (int g_base = wgx * 16; g_base < own_group; g_base += kScoreWgs * 16) {
+              const int g = g_base + sg_id;
+              if (g < own_group) {
+                const bf16 *kp = gk_base + static_cast<size_t>(g) * 128u;
+                const sycl::vec<uint32_t, 4> kv = *reinterpret_cast<const sycl::vec<uint32_t, 4> *>(kp + lane * 8);
+                const float k0 = bf16_lo(kv[0]), k1 = bf16_hi(kv[0]);
+                const float k2 = bf16_lo(kv[1]), k3 = bf16_hi(kv[1]);
+                const float k4 = bf16_lo(kv[2]), k5 = bf16_hi(kv[2]);
+                const float k6 = bf16_lo(kv[3]), k7 = bf16_hi(kv[3]);
+                float total_s = 0.0f;
+                for (int hd = 0; hd < 16; ++hd) {
+                  const int qo = hd * 128 + lane * 8;
+                  const float d = slm_q[qo + 0] * k0 + slm_q[qo + 1] * k1 + slm_q[qo + 2] * k2 + slm_q[qo + 3] * k3 +
+                                  slm_q[qo + 4] * k4 + slm_q[qo + 5] * k5 + slm_q[qo + 6] * k6 + slm_q[qo + 7] * k7;
+                  const float tot = sycl::reduce_over_group(sg, d, sycl::plus<float>());
+                  if (lane == 0 && tot > 0.0f) total_s += slm_hw[hd] * tot;
+                }
+                if (lane == 0) sc_row[g] = total_s;
+              }
+            }
+          });
+    });
+
+    // Stage 2: Exact deterministic O(G) 2-pass radix histogram top-511 group selection -> 2048 token indices
+    q.submit([&](sycl::handler &h) {
+      h.depends_on(ev_sc);
+      sycl::local_accessor<uint32_t, 1> hist(sycl::range<1>(2048), h);
+      sycl::local_accessor<uint32_t, 1> meta(sycl::range<1>(8), h);
+      h.parallel_for(
+          sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(qt) * kWg), sycl::range<1>(kWg)),
+          [=](sycl::nd_item<1> it) {
+            const int qr = static_cast<int>(it.get_group(0));
+            const int r = q0 + qr;
+            const int tid = static_cast<int>(it.get_local_id(0));
+            const int pos = positions[r];
+            const int pos_clamped = (pos < max_ctx) ? pos : (max_ctx - 1);
+            const int own_group = pos_clamped >> 2;
+            if (own_group < 512) return;
+
+            const float *sc_row = scores_tile_scratch + static_cast<size_t>(qr) * static_cast<size_t>(max_groups);
+            int32_t *out_row = out_indices_2048 + static_cast<size_t>(r) * 2048u;
+
+            auto f32_to_ord = [](float v) -> uint32_t {
+              const uint32_t b = sycl::bit_cast<uint32_t>(v);
+              return (b & 0x80000000u) ? ~b : (b ^ 0x80000000u);
+            };
+
+            for (int i = tid; i < 2048; i += kWg) hist[i] = 0u;
+            if (tid < 8) meta[tid] = 0u;
+            sycl::group_barrier(it.get_group());
+
+            for (int g = tid; g < own_group; g += kWg) {
+              const uint32_t bin = f32_to_ord(sc_row[g]) >> 21;
+              sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                               sycl::access::address_space::local_space>
+                  a(hist[bin]);
+              a.fetch_add(1u);
+            }
+            sycl::group_barrier(it.get_group());
+
+            if (tid == 0) {
+              uint32_t acc = 0;
+              uint32_t cut_bin = 0;
+              for (int b = 2047; b >= 0; --b) {
+                const uint32_t cnt = hist[b];
+                if (acc + cnt >= 511u) {
+                  cut_bin = static_cast<uint32_t>(b);
+                  break;
+                }
+                acc += cnt;
+              }
+              meta[0] = cut_bin;
+              meta[1] = acc;
+              meta[2] = 0u;
+              meta[3] = 511u - acc;
+            }
+            sycl::group_barrier(it.get_group());
+
+            const uint32_t cut1 = meta[0];
+            for (int i = tid; i < 2048; i += kWg) hist[i] = 0u;
+            sycl::group_barrier(it.get_group());
+
+            for (int g = tid; g < own_group; g += kWg) {
+              const uint32_t u = f32_to_ord(sc_row[g]);
+              const uint32_t b1 = u >> 21;
+              if (b1 > cut1) {
+                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                 sycl::access::address_space::local_space>
+                    cur(meta[2]);
+                const uint32_t idx = cur.fetch_add(1u);
+                if (idx < 511u) {
+                  out_row[idx * 4u + 0] = g * 4 + 0;
+                  out_row[idx * 4u + 1] = g * 4 + 1;
+                  out_row[idx * 4u + 2] = g * 4 + 2;
+                  out_row[idx * 4u + 3] = g * 4 + 3;
+                }
+              } else if (b1 == cut1) {
+                const uint32_t b2 = (u >> 10) & 2047u;
+                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                 sycl::access::address_space::local_space>
+                    a(hist[b2]);
+                a.fetch_add(1u);
+              }
+            }
+            sycl::group_barrier(it.get_group());
+
+            if (tid == 0) {
+              const uint32_t rem = meta[3];
+              uint32_t acc2 = 0;
+              uint32_t cut2 = 0;
+              for (int b = 2047; b >= 0; --b) {
+                const uint32_t cnt = hist[b];
+                if (acc2 + cnt >= rem) {
+                  cut2 = static_cast<uint32_t>(b);
+                  break;
+                }
+                acc2 += cnt;
+              }
+              meta[4] = cut2;
+            }
+            sycl::group_barrier(it.get_group());
+
+            const uint32_t cut2 = meta[4];
+            for (int g = tid; g < own_group; g += kWg) {
+              const uint32_t u = f32_to_ord(sc_row[g]);
+              if ((u >> 21) == cut1 && ((u >> 10) & 2047u) > cut2) {
+                sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
+                                 sycl::access::address_space::local_space>
+                    cur(meta[2]);
+                const uint32_t idx = cur.fetch_add(1u);
+                if (idx < 511u) {
+                  out_row[idx * 4u + 0] = g * 4 + 0;
+                  out_row[idx * 4u + 1] = g * 4 + 1;
+                  out_row[idx * 4u + 2] = g * 4 + 2;
+                  out_row[idx * 4u + 3] = g * 4 + 3;
+                }
+              }
+            }
+            sycl::group_barrier(it.get_group());
+
+            // Deterministic tie-break for boundary bin (cut1, cut2): smallest group id first on tid==0
+            if (tid == 0) {
+              uint32_t cur = meta[2];
+              for (int g = 0; g < own_group && cur < 511u; ++g) {
+                const uint32_t u = f32_to_ord(sc_row[g]);
+                if ((u >> 21) == cut1 && ((u >> 10) & 2047u) == cut2) {
+                  out_row[cur * 4u + 0] = g * 4 + 0;
+                  out_row[cur * 4u + 1] = g * 4 + 1;
+                  out_row[cur * 4u + 2] = g * 4 + 2;
+                  out_row[cur * 4u + 3] = g * 4 + 3;
+                  ++cur;
+                }
+              }
+              while (cur < 511u) {
+                out_row[cur * 4u + 0] = -1;
+                out_row[cur * 4u + 1] = -1;
+                out_row[cur * 4u + 2] = -1;
+                out_row[cur * 4u + 3] = -1;
+                ++cur;
+              }
+            }
+            // Unconditionally include causal tokens of query own group in slots 2044..2047
+            if (tid < 4) {
+              const int own_t = own_group * 4 + tid;
+              out_row[2044 + tid] = (own_t <= pos_clamped) ? own_t : -1;
+            }
+          });
+    });
+  }
 }
 
 // ---------------------------------------------------------------------------

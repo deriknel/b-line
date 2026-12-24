@@ -54,6 +54,17 @@ struct LayerWeights {
   bf16 *post_proj_norm = nullptr;      // [H] (replicated, applied AFTER AllReduce)
   float *sinks = nullptr;              // [local_heads] F32
 
+  // Compressed Sparse Indexer (12 DSA layers: 96 tensors total, ~36 MiB/card, exact HYV4FlashIndexer top-2048!)
+  bool has_indexer = false;
+  LinearW idx_wq_b;                    // [2048, 1024] Q8_G32 VNNI-2 (16 heads x 128)
+  LinearW idx_wk;                      // [128, 3072] Q8_G32 VNNI-2
+  LinearW idx_head_w_proj;             // [16, 3072] Q8_G32 VNNI-2 (FP32 logits)
+  bf16 *idx_k_norm = nullptr;          // [128] BF16 token_key_norm
+  float *idx_comp_val_w = nullptr;     // [128, 128] F32 key_value_projection
+  float *idx_comp_gate_w = nullptr;    // [128, 128] F32 key_gate_projection
+  float *idx_comp_pos_bias = nullptr;  // [4, 128] F32 intra_group_ape
+  float *idx_comp_norm_w = nullptr;    // [128] F32 key_norm
+
   // Dense MLP (L0 only, TP-sharded across ranks: dense_inter_local = 13824 / tp!)
   int dense_inter_local = 0;
   LinearW dense_gate;                  // [dense_inter_local, H]

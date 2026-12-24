@@ -69,8 +69,10 @@ int auto_hot_experts_per_layer(const Config &cfg, int tp, int slots, int max_ctx
   const size_t dsa_kv = static_cast<size_t>(cfg.n_dsa_layers()) * static_cast<size_t>(slots) *
                         static_cast<size_t>(max_ctx) *
                         static_cast<size_t>(static_cast<double>(cfg.kv_lora_rank + cfg.qk_rope_head_dim) * kv_bpe);
+  const size_t idx_kv = static_cast<size_t>(cfg.n_dsa_layers()) * static_cast<size_t>(slots) *
+                        static_cast<size_t>((max_ctx + 3) / 4) * 128u * 2u + size_t{48} * 1024 * 1024;
   const size_t swa_kv = static_cast<size_t>(cfg.n_swa_layers()) * static_cast<size_t>(slots) *
-                        static_cast<size_t>(cfg.sliding_window + kSwaSafetySlots) * 576u * 2u;
+                        static_cast<size_t>(cfg.sliding_window + kSwaSafetySlots) * 576u * 2u + idx_kv;
   const size_t extra_res = static_cast<size_t>(std::max(0.0, extra_reserve_gib) * 1073741824.0);
   if (!pack_fmts.has_any_iq) {
     // Exact Wave 1E INT4-Main formula (unchanged!)
@@ -225,6 +227,16 @@ struct CardScratch {
   std::vector<uint8_t *> dsa_kv_i4;
   std::vector<uint16_t *> dsa_kv_i4_s;
 
+  // Compressed Sparse Indexer (12 DSA layers: 16-slot rollback-safe tail ring + BF16 group keys + scratch)
+  std::vector<bf16 *> idx_tail_keys;     // [12] each [slots, 16, 128] BF16
+  std::vector<bf16 *> idx_group_keys;    // [12] each [slots, max_groups, 128] BF16
+  bf16 *idx_q = nullptr;                 // [max_rows, 2048]
+  bf16 *idx_k_tok = nullptr;             // [max_rows, 128]
+  bf16 *idx_k_norm = nullptr;            // [max_rows, 128]
+  float *idx_hw = nullptr;               // [max_rows, 16]
+  float *idx_scores = nullptr;           // [8, max_groups] (8 MiB @ 1M!)
+  int32_t *idx_topk_out = nullptr;       // [max_rows, 2048] (4 MiB)
+
   ~CardScratch() { free_all(); }
   void free_all() {
     if (!q) return;
@@ -314,6 +326,8 @@ struct Model::Impl {
   Config cfg;
   int tp = 1;
   int swa_ring_cap = 528;
+  int max_groups = 0;
+  bool use_sparse_indexer = true;
   bool use_p2p_ar = false;
   bool use_wire_i8 = true;
   bool use_dense_i8 = true;
@@ -356,6 +370,7 @@ struct Model::Impl {
     int32_t prev1 = 0;
     int32_t prev2 = 0;
     std::vector<bf16> swa_rings;                    // [n_swa * swa_ring_cap * 576]
+    std::vector<bf16> idx_tails;                    // [n_dsa * 16 * 128]
     std::vector<float> h_final;                     // [3072] (CPU DFly2.1)
     std::vector<uint16_t> h_norm_bf16;              // [3072] (GPU DFly2.1)
     std::vector<uint16_t> dfly_ring_bf16;           // [5 * ring_cap * 576] (GPU DFly2.1)
@@ -645,6 +660,26 @@ struct Model::Impl {
           s.dsa_kv_i4_s[static_cast<size_t>(i)] =
               s.alloc_dev<uint16_t>(static_cast<size_t>(opt.slots) * static_cast<size_t>(opt.max_ctx) * 18u, /*is_kv=*/true);
         }
+      }
+
+      // Allocate 12 DSA Compressed Sparse Indexer caches & scratch (only if checkpoint has indexer tensors!)
+      max_groups = std::max(1, (opt.max_ctx + 3) / 4);
+      use_sparse_indexer = env_flag_on("XEN_HY41_SPARSE_INDEXER", true);
+      if (cw[static_cast<size_t>(r)].layers[0].has_indexer && use_sparse_indexer) {
+        s.idx_tail_keys.resize(static_cast<size_t>(n_dsa));
+        s.idx_group_keys.resize(static_cast<size_t>(n_dsa));
+        for (int i = 0; i < n_dsa; ++i) {
+          s.idx_tail_keys[static_cast<size_t>(i)] =
+              s.alloc_dev<bf16>(static_cast<size_t>(opt.slots) * 16u * 128u, /*is_kv=*/true);
+          s.idx_group_keys[static_cast<size_t>(i)] =
+              s.alloc_dev<bf16>(static_cast<size_t>(opt.slots) * static_cast<size_t>(max_groups) * 128u, /*is_kv=*/true);
+        }
+        s.idx_q = s.alloc_dev<bf16>(static_cast<size_t>(mr) * 2048u);
+        s.idx_k_tok = s.alloc_dev<bf16>(static_cast<size_t>(mr) * 128u);
+        s.idx_k_norm = s.alloc_dev<bf16>(static_cast<size_t>(mr) * 128u);
+        s.idx_hw = s.alloc_dev<float>(static_cast<size_t>(mr) * 16u);
+        s.idx_scores = s.alloc_dev<float>(8u * static_cast<size_t>(max_groups));
+        s.idx_topk_out = s.alloc_dev<int32_t>(static_cast<size_t>(mr) * 2048u);
       }
     }
 
@@ -1078,6 +1113,27 @@ struct Model::Impl {
           (!is_swa && opt.kv_mode == 1) ? s.dsa_kv_i4_s[static_cast<size_t>(cache_slot)] : nullptr,
           dfly_tap);
 
+      const int32_t *sparse_ptr = nullptr;
+      int sparse_k = 0;
+      if (!is_swa && lw.has_indexer && use_sparse_indexer && !s.idx_group_keys.empty()) {
+        lin(q, s, rows, 128, H, s.h_norm, lw.idx_wk, nullptr, s.idx_k_tok);
+        k_idx_update_groups(
+            q, rows, max_groups, s.idx_k_tok, lw.idx_k_norm,
+            lw.idx_comp_val_w, lw.idx_comp_gate_w, lw.idx_comp_pos_bias, lw.idx_comp_norm_w,
+            cfg.rms_eps, rope_theta, s.d_slots, s.d_pos,
+            s.idx_k_norm, s.idx_tail_keys[static_cast<size_t>(cache_slot)],
+            s.idx_group_keys[static_cast<size_t>(cache_slot)]);
+        lin(q, s, rows, 2048, cfg.q_lora_rank, qa_ptr, lw.idx_wq_b, nullptr, s.idx_q);
+        k_idx_rope_q_tail64(q, rows, s.idx_q, s.d_pos, rope_theta);
+        lin(q, s, rows, 16, H, s.h_norm, lw.idx_head_w_proj, nullptr, nullptr, s.idx_hw);
+        k_idx_score_and_select(
+            q, rows, opt.max_ctx, max_groups, s.idx_q, s.idx_hw,
+            s.idx_group_keys[static_cast<size_t>(cache_slot)],
+            s.d_slots, s.d_pos, s.idx_scores, s.idx_topk_out);
+        sparse_ptr = s.idx_topk_out;
+        sparse_k = 2048;
+      }
+
       k_mla_attend_latent_sinks(
           q, rows, nh, cfg.kv_lora_rank, cfg.qk_rope_head_dim, s.q_abs, lw.sinks,
           s.d_slots, s.d_pos, is_swa, cfg.sliding_window, swa_ring_cap, opt.max_ctx, opt.kv_mode,
@@ -1086,7 +1142,7 @@ struct Model::Impl {
           (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_s_f32[static_cast<size_t>(cache_slot)] : nullptr,
           (!is_swa && opt.kv_mode == 1) ? s.dsa_kv_i4[static_cast<size_t>(cache_slot)] : nullptr,
           (!is_swa && opt.kv_mode == 1) ? s.dsa_kv_i4_s[static_cast<size_t>(cache_slot)] : nullptr,
-          nullptr, 0, s.o_lat,
+          sparse_ptr, sparse_k, s.o_lat,
           (rows <= 8) ? s.mla_split_acc : nullptr,
           (rows <= 8) ? s.mla_split_ml : nullptr);
       if (lw.kv_b_uv_i8) {
@@ -2026,6 +2082,16 @@ int Model::snap_save(int slot) {
     const bf16 *src = s0.swa_kv_bf16[static_cast<size_t>(i)] + static_cast<size_t>(slot) * ring_elems;
     q0.memcpy(sn.swa_rings.data() + static_cast<size_t>(i) * ring_elems, src, ring_elems * sizeof(bf16));
   }
+  if (!s0.idx_tail_keys.empty()) {
+    const int n_dsa = m_->cfg.n_dsa_layers();
+    constexpr size_t kTailElems = 16u * 128u;
+    sn.idx_tails.resize(static_cast<size_t>(n_dsa) * kTailElems);
+    for (int i = 0; i < n_dsa; ++i) {
+      q0.memcpy(sn.idx_tails.data() + static_cast<size_t>(i) * kTailElems,
+                s0.idx_tail_keys[static_cast<size_t>(i)] + static_cast<size_t>(slot) * kTailElems,
+                kTailElems * sizeof(bf16));
+    }
+  }
   q0.wait();
   if (m_->dfly21) {
     if (!m_->dfly21->stats().cpu_mode) {
@@ -2059,6 +2125,15 @@ void Model::snap_restore(int slot, int id) {
     for (int i = 0; i < n_swa; ++i) {
       bf16 *dst = s.swa_kv_bf16[static_cast<size_t>(i)] + static_cast<size_t>(slot) * ring_elems;
       q.memcpy(dst, sn.swa_rings.data() + static_cast<size_t>(i) * ring_elems, ring_elems * sizeof(bf16));
+    }
+    if (!s.idx_tail_keys.empty() && !sn.idx_tails.empty()) {
+      const int n_dsa = m_->cfg.n_dsa_layers();
+      constexpr size_t kTailElems = 16u * 128u;
+      for (int i = 0; i < n_dsa; ++i) {
+        q.memcpy(s.idx_tail_keys[static_cast<size_t>(i)] + static_cast<size_t>(slot) * kTailElems,
+                 sn.idx_tails.data() + static_cast<size_t>(i) * kTailElems,
+                 kTailElems * sizeof(bf16));
+      }
     }
   }
   for (int r = 0; r < m_->tp; ++r) m_->qs[static_cast<size_t>(r)]->wait();
@@ -2104,6 +2179,13 @@ void Model::snap_fork(int dst, int src, int id) {
                    s.dsa_kv_i4_s[static_cast<size_t>(i)] + static_cast<size_t>(src) * max_c * 18u,
                    static_cast<size_t>(pos) * 18u * sizeof(uint16_t));
         }
+        if (!s.idx_group_keys.empty() && (pos >> 2) > 0) {
+          const size_t n_g = static_cast<size_t>(pos >> 2);
+          const size_t mg = static_cast<size_t>(m_->max_groups);
+          q.memcpy(s.idx_group_keys[static_cast<size_t>(i)] + static_cast<size_t>(dst) * mg * 128u,
+                   s.idx_group_keys[static_cast<size_t>(i)] + static_cast<size_t>(src) * mg * 128u,
+                   n_g * 128u * sizeof(uint16_t));
+        }
       }
     }
   }
@@ -2116,6 +2198,8 @@ void Model::snap_free(int id) {
   sn.used = false;
   sn.swa_rings.clear();
   sn.swa_rings.shrink_to_fit();
+  sn.idx_tails.clear();
+  sn.idx_tails.shrink_to_fit();
   sn.h_final.clear();
   sn.h_norm_bf16.clear();
   sn.h_norm_bf16.shrink_to_fit();

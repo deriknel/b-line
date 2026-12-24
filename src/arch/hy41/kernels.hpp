@@ -142,13 +142,27 @@ void k_mla_project_v_and_gate_q8(sycl::queue &q, int rows, int n_heads,
 
 // 11) Compressed Indexer (DSA layers when pos >= index_topk = 2048):
 //     Updates token_key tail & pooled FP32 group keys (every 4 tokens) and selects top-512 groups -> 2048 token indices!
-void k_compressed_indexer_update_and_select(
-    sycl::queue &q, int rows, int max_ctx, int group_size, int group_topk, int candidate_topk,
-    const bf16 *q_idx, const bf16 *k_tok, const bf16 *h_in,
-    const float *comp_val_w, const float *comp_gate_w, const float *comp_pos_bias, const bf16 *comp_norm_w,
-    const bf16 *head_w_proj, float rms_eps, float rope_theta,
+// Exact HYV4FlashIndexer (96 shipped compressed_indexer.* weights across 12 DSA layers):
+// 11a) Normalize token keys, compress completed 4-token groups in FP32 + trailing-64 GLM RoPE at 4*g,
+//      and update 16-slot rollback-safe tail_keys ring [slots, 16, 128].
+void k_idx_update_groups(
+    sycl::queue &q, int rows, int max_groups,
+    const bf16 *k_tok_raw, const bf16 *k_norm_w,
+    const float *comp_val_w, const float *comp_gate_w, const float *comp_pos_bias, const float *comp_norm_w,
+    float rms_eps, float rope_theta,
     const int32_t *slot_ids, const int32_t *positions,
-    bf16 *tail_keys, bf16 *group_keys_cache, int32_t *out_indices);
+    bf16 *k_tok_norm_scratch, bf16 *tail_keys_ring16, bf16 *group_keys_cache);
+
+// 11b) Apply C14-clean trailing-64 GLM interleaved RoPE to indexer queries [rows, 16, 128].
+void k_idx_rope_q_tail64(sycl::queue &q, int rows, bf16 *q_idx, const int32_t *positions, float rope_theta);
+
+// 11c) Score all prior groups g in [0, pos>>2) across 16 heads (ReLU + weighted sum),
+//      exact O(G) 2-stage radix top-511 group selection -> 2044 tokens + own causal group (2048 total).
+void k_idx_score_and_select(
+    sycl::queue &q, int rows, int max_ctx, int max_groups,
+    const bf16 *q_idx, const float *head_w, const bf16 *group_keys_cache,
+    const int32_t *slot_ids, const int32_t *positions,
+    float *scores_tile_scratch, int32_t *out_indices_2048);
 
 // 12) Sigmoid Top-K Router (512 experts, top-16, bias + norm_topk_prob * 3.998)
 void k_moe_route_sigmoid(sycl::queue &q, int rows, int n_experts, int topk,

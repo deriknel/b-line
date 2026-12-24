@@ -427,6 +427,18 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
       std::vector<float> loc_sinks(full_sinks.begin() + hr.begin, full_sinks.begin() + hr.begin + hr.count);
       lw.sinks = up_f32(loc_sinks);
     }
+    if (!cfg.is_swa_layer(lid) && ck.find(ap + ".compressed_indexer.query_projection.weight") != nullptr) {
+      lw.has_indexer = true;
+      const std::string ip = ap + ".compressed_indexer";
+      lw.idx_wq_b = up_linear(read_bf16_linear(ck, ip + ".query_projection"), 2048, cfg.q_lora_rank);
+      lw.idx_wk = up_linear(read_bf16_linear(ck, ip + ".token_key_projection"), 128, cfg.hidden);
+      lw.idx_head_w_proj = up_linear(read_bf16_linear(ck, ip + ".head_weight_projection"), 16, cfg.hidden);
+      lw.idx_k_norm = up_bf16(read_bf16_vec(ck, ip + ".token_key_norm.weight"));
+      lw.idx_comp_val_w = up_f32(read_f32_tensor(ck, ip + ".key_value_projection.weight"));
+      lw.idx_comp_gate_w = up_f32(read_f32_tensor(ck, ip + ".key_gate_projection.weight"));
+      lw.idx_comp_pos_bias = up_f32(read_f32_tensor(ck, ip + ".intra_group_ape"));
+      lw.idx_comp_norm_w = up_f32(read_f32_tensor(ck, ip + ".key_norm.weight"));
+    }
 
     // Engram projections (rank 0 executes before attn iHC; broadcast streams cleanly on TP>1 or run on all ranks)
     if (cfg.engram_slot(lid) >= 0) {
