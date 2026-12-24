@@ -350,6 +350,7 @@ struct Model::Impl {
   // Per-slot DFly2.1 shared state (only populated when dfly21 != nullptr)
   std::vector<std::vector<float>> slot_h_final;             // [slots][3072]
   std::vector<std::array<std::vector<float>, 5>> slot_dfly_kv;  // [slots][5][pos * 576]
+  std::vector<int> slot_dfly_on_card;                           // rows of it the drafter's card holds
   std::vector<VerifySegState> last_verify_segs;
 
   // One prefix-cache snapshot: each card's window rows in pinned host memory (its CardScratch owns it), allocated on first use.
@@ -430,13 +431,15 @@ struct Model::Impl {
       };
     }
 
-    // Optional DFly2.1 5-layer KV/Index-shared drafter (reserve ~1.25 GiB on card 0 if GPU mode)
+    // Optional DFly2.1 5-layer KV/Index-shared drafter (reserve ~1.25 GiB plus its context on the last card if GPU mode)
     std::string dfly_path;
     if (opt.drafter_enabled) {
       dfly_path = resolve_dfly_dir(opt.model_dir, opt.drafter_dir);
     }
     const bool dfly_gpu = !dfly_path.empty() && !opt.drafter_cpu && !env_flag_on("XEN_HY41_DFLY_CPU", false);
-    const double total_reserve_gib = opt.reserve_vram_gib + (dfly_gpu ? 1.35 : 0.0);
+    const double dfly_gib = dfly_gpu ? 1.35 + 5.0 * 576.0 * 2.0 * opt.slots * opt.max_ctx / 1073741824.0 : 0.0;
+    // The plan sizes card 0. The last card, where the drafter goes, has no lm_head and final scratch (0.5 GiB).
+    const double total_reserve_gib = tp > 1 ? std::max(opt.reserve_vram_gib, dfly_gib - 0.5) : opt.reserve_vram_gib + dfly_gib;
 
     // Open checkpoint index first so we know whether this is Wave 1 INT4-Main or Wave 2 pure-VRAM IQ!
     const auto ck = model::Checkpoint::open(opt.model_dir);
@@ -632,7 +635,10 @@ struct Model::Impl {
 
     // Load DFly2.1 5-layer KV/Index-shared speculative drafter if enabled & present
     if (!dfly_path.empty()) {
-      dfly21 = std::make_unique<Hy41Dfly21Drafter>(dfly_gpu ? qs[0] : nullptr, dfly_path, !dfly_gpu, 16);
+      // on the last card: card 0 carries the embeddings, the lm_head and the vision tower already
+      dfly21 = std::make_unique<Hy41Dfly21Drafter>(dfly_gpu ? qs[static_cast<size_t>(tp - 1)] : nullptr, dfly_path, !dfly_gpu, 16);
+      dfly21->reserve_context(opt.slots, opt.max_ctx);
+      slot_dfly_on_card.assign(static_cast<size_t>(opt.slots), 0);
       slot_h_final.assign(static_cast<size_t>(opt.slots), std::vector<float>(static_cast<size_t>(cfg.hidden), 0.0f));
       slot_dfly_kv.resize(static_cast<size_t>(opt.slots));
       const auto &dst = dfly21->stats();
@@ -1576,6 +1582,7 @@ struct Model::Impl {
       for (int r = 0; r < rows; ++r) {
         const int sl = slots_h[r];
         const size_t need = static_cast<size_t>(pos_h[static_cast<size_t>(r)] + 1) * 576u;
+        slot_dfly_on_card[static_cast<size_t>(sl)] = std::min(slot_dfly_on_card[static_cast<size_t>(sl)], pos_h[static_cast<size_t>(r)]);
         for (int dl = 0; dl < 5; ++dl) {
           auto &vec = slot_dfly_kv[static_cast<size_t>(sl)][dl];
           if (vec.size() < need) vec.resize(need, 0.0f);
@@ -1698,6 +1705,8 @@ struct Model::Impl {
 
     Dfly21ContextView ctx;
     ctx.ctx_len = ctx_len;
+    ctx.slot = slot;
+    ctx.on_card = &slot_dfly_on_card[static_cast<size_t>(slot)];
     for (int dl = 0; dl < 5; ++dl) {
       const auto &v = slot_dfly_kv[static_cast<size_t>(slot)][dl];
       if (static_cast<int>(v.size()) < ctx_len * 576) return {};
@@ -1718,7 +1727,7 @@ struct Model::Impl {
     std::string err;
     const bool ok = dfly21->draft_block(
         anchor_tok, ctx_len, slot_h_final[static_cast<size_t>(slot)].data(),
-        ctx, embed_lookup, dout, dms, err, /*want_full_logits=*/false, /*want_taps=*/false);
+        ctx, embed_lookup, dout, dms, err, /*want_full_logits=*/false, /*want_taps=*/false, want);
     if (prof.enabled) prof.dfly_ms += dms;
     if (!ok || dout.draft_tokens.empty()) return {};
 
@@ -1826,6 +1835,7 @@ void Model::snap_fork(int dst, int src, int id) {
   if (dst < 0 || dst >= m_->opt.slots || dst == src) throw std::invalid_argument("hy41: snap_fork: bad slot");
   auto &s = m_->snap_at(src, id, "snap_fork");
   m_->copy_kv(dst, src, s.pos);
+  if (m_->dfly21) m_->slot_dfly_on_card[static_cast<size_t>(dst)] = 0;
   if (m_->dfly21)
     for (size_t l = 0; l < 5; ++l) {
       const auto &from = m_->slot_dfly_kv[static_cast<size_t>(src)][l];
