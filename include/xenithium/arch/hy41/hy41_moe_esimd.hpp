@@ -63,6 +63,27 @@ void k_hy41_moe_int4_batched_esimd_bf16(sycl::queue &q, int total_rows, int max_
                                         float swiglu_limit, bf16 *act_scratch, float *part_scratch,
                                         bf16 *lat_out_bf16);
 
+// Lossless on-load SOA-16 tile repack for Wave 1 INT4-g128 (+0 bytes VRAM, exact 64B cache-line loads):
+// Input  pk: [n_exp, out_dim, cols/8] uint32_t, sc: [n_exp, out_dim, cols/128] uint16_t (BF16 bits)
+// Output pk: [n_exp, out_dim/16, cols/128, 16, 16] uint32_t, sc: [n_exp, out_dim/16, cols/128, 16] uint16_t
+void repack_hy41_int4_soa16(const uint32_t *pk_in, const uint16_t *sc_in,
+                            int n_exp, int out_dim, int cols,
+                            uint32_t *pk_out, uint16_t *sc_out);
+
+// Battlemage XMX DPAS + SOA-16 + intra-WG SLM Split-K (kSplit=2) INT4-g128 MoE batched kernels!
+// Reads every 1536x1536 expert ONCE across all M=1..8 rows via xmx::dpas<8, M> with L2::uncached streaming.
+void k_hy41_moe_int4_soa16_xmx_batched_esimd(sycl::queue &q, int total_rows, int n_jobs,
+                                             int moe_hidden, int moe_inter,
+                                             const bf16 *lat_in, const Hy41Int4BatchedJob *jobs_dev,
+                                             float swiglu_limit, bf16 *act_scratch, float *part_scratch,
+                                             float *lat_out_f32, bool zero_out = true, int max_nt_hint = 8);
+
+void k_hy41_moe_int4_soa16_xmx_batched_esimd_bf16(sycl::queue &q, int total_rows, int max_jobs,
+                                                  const int32_t *n_jobs_dev, int moe_hidden, int moe_inter,
+                                                  const bf16 *lat_in, const Hy41Int4BatchedJob *jobs_dev,
+                                                  float swiglu_limit, bf16 *act_scratch, float *part_scratch,
+                                                  bf16 *lat_out_bf16, int max_nt_hint = 8);
+
 // ---------------------------------------------------------------------------
 // 2) Wave 2 SOA-16 IQ3_S / IQ2_S / IQ2_XXS Multi-Row (k=1..8) ESIMD Kernels
 // ---------------------------------------------------------------------------
@@ -200,7 +221,8 @@ void k_hy41_moe_mixed_batched_esimd(sycl::queue &q, int total_rows, int n_jobs, 
                                     const Hy41Int4BatchedJob *int4_jobs_dev,
                                     const Hy41IqBatchedJob *iq_jobs_dev,
                                     float swiglu_limit, bf16 *act_scratch, float *part_scratch,
-                                    float *lat_out_f32, bool zero_out = true, int max_nt_hint = 8);
+                                    float *lat_out_f32, bool zero_out = true, int max_nt_hint = 8,
+                                    bool int4_soa16 = false);
 
 // Graph-optimized pure-VRAM Wave 1+2 mixed-matrix overload: ZERO q.memset, direct BF16 output,
 // device-side *n_jobs_dev early exit -> 100% capturable inside L0-42L-single SYCL graph!
@@ -212,6 +234,7 @@ void k_hy41_moe_mixed_batched_esimd_bf16(sycl::queue &q, int total_rows, int max
                                          const Hy41Int4BatchedJob *int4_jobs_dev,
                                          const Hy41IqBatchedJob *iq_jobs_dev,
                                          float swiglu_limit, bf16 *act_scratch, float *part_scratch,
-                                         bf16 *lat_out_bf16, int max_nt_hint = 8);
+                                         bf16 *lat_out_bf16, int max_nt_hint = 8,
+                                         bool int4_soa16 = false);
 
 }  // namespace xenithium::arch::hy41

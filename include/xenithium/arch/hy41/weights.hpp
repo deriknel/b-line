@@ -79,6 +79,7 @@ struct LayerWeights {
   // Wave 2 IQ3_S / IQ2_S / IQ2_XXS pure-VRAM SOA-16 buffers (when gu_fmt or dn_fmt is IQ)
   Hy41MatrixFmt gu_fmt = Hy41MatrixFmt::int4;
   Hy41MatrixFmt dn_fmt = Hy41MatrixFmt::int4;
+  bool int4_is_soa16 = false;
   uint16_t *gu_iq_soa16_dev = nullptr;
   uint16_t *dn_iq_soa16_dev = nullptr;
   size_t gu_iq_expert_u16 = 0;

@@ -230,6 +230,31 @@ void test_iq_soa16_and_dequant() {
     check(exact, "SOA-16 repack lossless round-trip exact");
   }
   std::printf("[PASS] Wave 2 IQ3_S / IQ2_S / IQ2_XXS host dequant & SOA-16 repack verified\n");
+  {
+    const int E = 2, N = 32, K = 256, n_grp = K / 128, k_u32 = K / 8;
+    std::vector<uint32_t> pk_in(E * N * k_u32), pk_out(E * N * k_u32, 0);
+    std::vector<uint16_t> sc_in(E * N * n_grp), sc_out(E * N * n_grp, 0);
+    for (size_t i = 0; i < pk_in.size(); ++i) pk_in[i] = static_cast<uint32_t>(i * 2654435761u + 7u);
+    for (size_t i = 0; i < sc_in.size(); ++i) sc_in[i] = static_cast<uint16_t>(0x3C00u + (i & 0xFFu));
+    repack_hy41_int4_soa16(pk_in.data(), sc_in.data(), E, N, K, pk_out.data(), sc_out.data());
+    bool ok = true;
+    for (int e = 0; e < E && ok; ++e) {
+      for (int r = 0; r < N && ok; ++r) {
+        const int tile = r >> 4, lane = r & 15;
+        for (int g = 0; g < n_grp && ok; ++g) {
+          const uint16_t s0 = sc_in[(e * N + r) * n_grp + g];
+          const uint16_t s1 = sc_out[((e * (N / 16) + tile) * n_grp + g) * 16 + lane];
+          if (s0 != s1) ok = false;
+          for (int w = 0; w < 16 && ok; ++w) {
+            const uint32_t p0 = pk_in[(e * N + r) * k_u32 + g * 16 + w];
+            const uint32_t p1 = pk_out[(((e * (N / 16) + tile) * n_grp + g) * 16 + w) * 16 + lane];
+            if (p0 != p1) ok = false;
+          }
+        }
+      }
+    }
+    check(ok, "INT4-g128 SOA-16 host repack exact bijective mapping");
+  }
 }
 
 void bench_epyc_cold_moe() {
@@ -467,6 +492,95 @@ void maybe_run_gpu_parity() {
     sycl::free(rout_d, q); sycl::free(rpart_d, q); sycl::free(ract_d, q); sycl::free(rin_d, q);
   }
 
+  // Wave 1 INT4-g128 SOA-16 XMX parity (k=1,4,8 vs scalar oracle) + 4-expert 1536x1536 microbench!
+  {
+    std::vector<uint32_t> gu_soa(e0.gu_pk.size()), dn_soa(e0.dn_pk.size());
+    std::vector<uint16_t> gus_soa(e0.gu_sc.size()), dns_soa(e0.dn_sc.size());
+    repack_hy41_int4_soa16(e0.gu_pk.data(), e0.gu_sc.data(), 1, 2 * I, H, gu_soa.data(), gus_soa.data());
+    repack_hy41_int4_soa16(e0.dn_pk.data(), e0.dn_sc.data(), 1, H, I, dn_soa.data(), dns_soa.data());
+    uint32_t *gu_sd = sycl::malloc_device<uint32_t>(gu_soa.size(), q);
+    bf16 *gus_sd = sycl::malloc_device<bf16>(gus_soa.size(), q);
+    uint32_t *dn_sd = sycl::malloc_device<uint32_t>(dn_soa.size(), q);
+    bf16 *dns_sd = sycl::malloc_device<bf16>(dns_soa.size(), q);
+    bf16 *out_b16_d = sycl::malloc_device<bf16>(8u * H, q);
+    q.memcpy(gu_sd, gu_soa.data(), gu_soa.size() * 4);
+    q.memcpy(gus_sd, gus_soa.data(), gus_soa.size() * 2);
+    q.memcpy(dn_sd, dn_soa.data(), dn_soa.size() * 4);
+    q.memcpy(dns_sd, dns_soa.data(), dns_soa.size() * 2);
+    q.wait();
+    for (int k : {1, 4, 8}) {
+      std::vector<int32_t> pos(k);
+      std::vector<float> wt(k);
+      for (int t = 0; t < k; ++t) { pos[t] = t; wt[t] = 0.25f + 0.05f * t; }
+      Hy41CpuExpertJob cjob{e0.gu_pk.data(), e0.gu_sc.data(), e0.dn_pk.data(), e0.dn_sc.data(), pos.data(), wt.data(), k};
+      Hy41Int4BatchedJob gjob{gu_sd, gus_sd, dn_sd, dns_sd, {}, {}, k, 0};
+      for (int t = 0; t < k; ++t) { gjob.tok_pos[t] = pos[t]; gjob.tok_w[t] = wt[t]; }
+      std::vector<float> ref(8u * H, 0.0f), got(8u * H, 0.0f);
+      hy41_cpu_moe_int4_scalar_ref(8, H, I, 10.0f, lat_in_h.data(), &cjob, 1, ref.data(), true);
+      q.memcpy(j_d, &gjob, sizeof(Hy41Int4BatchedJob)).wait();
+      k_hy41_moe_int4_soa16_xmx_batched_esimd(q, 8, 1, H, I, lat_in_d, j_d, 10.0f, act_d, part_d, out_d, true, k);
+      q.memcpy(got.data(), out_d, got.size() * 4).wait();
+      float max_err = 0.0f;
+      for (size_t idx = 0; idx < ref.size(); ++idx) max_err = std::max(max_err, std::fabs(ref[idx] - got[idx]));
+      char msg[128];
+      std::snprintf(msg, sizeof(msg), "GPU INT4-SOA16-XMX k=%d parity (max_err=%.3e)", k, max_err);
+      check(max_err < 2e-2f, msg);
+      std::printf("[PASS] %s\n", msg);
+
+      k_hy41_moe_int4_soa16_xmx_batched_esimd_bf16(q, 8, 1, nullptr, H, I, lat_in_d, j_d, 10.0f, act_d, part_d, out_b16_d, k);
+      std::vector<uint16_t> got_b16(8u * H, 0);
+      q.memcpy(got_b16.data(), out_b16_d, got_b16.size() * 2).wait();
+      float max_b16_err = 0.0f;
+      for (size_t idx = 0; idx < ref.size(); ++idx) {
+        uint32_t u = static_cast<uint32_t>(got_b16[idx]) << 16;
+        float fv = 0.0f;
+        std::memcpy(&fv, &u, 4);
+        max_b16_err = std::max(max_b16_err, std::fabs(ref[idx] - fv));
+      }
+      check(max_b16_err < 5e-2f, "GPU INT4-SOA16-XMX direct-BF16 parity");
+    }
+    // 4-expert 1536x1536 BMG microbench for INT4-SOA16-XMX!
+    const int RH = 1536, RI = 1536, NE = 4;
+    const size_t gu_pk_e = static_cast<size_t>(2 * RI) * (RH / 8);
+    const size_t gu_sc_e = static_cast<size_t>(2 * RI) * (RH / 128);
+    const size_t dn_pk_e = static_cast<size_t>(RH) * (RI / 8);
+    const size_t dn_sc_e = static_cast<size_t>(RH) * (RI / 128);
+    const double i4_mb = NE * static_cast<double>(gu_pk_e * 4 + gu_sc_e * 2 + dn_pk_e * 4 + dn_sc_e * 2) / (1024.0 * 1024.0);
+    bf16 *rin_d = sycl::malloc_device<bf16>(8u * RH, q);
+    bf16 *ract_d = sycl::malloc_device<bf16>(NE * 8u * RI, q);
+    float *rpart_d = sycl::malloc_device<float>(NE * 8u * RH, q);
+    bf16 *rout_b_d = sycl::malloc_device<bf16>(8u * RH, q);
+    Hy41Int4BatchedJob *rj_d = sycl::malloc_device<Hy41Int4BatchedJob>(NE, q);
+    uint32_t *rgup = sycl::malloc_device<uint32_t>(NE * gu_pk_e, q);
+    bf16 *rgus = sycl::malloc_device<bf16>(NE * gu_sc_e, q);
+    uint32_t *rdnp = sycl::malloc_device<uint32_t>(NE * dn_pk_e, q);
+    bf16 *rdns = sycl::malloc_device<bf16>(NE * dn_sc_e, q);
+    q.memset(rin_d, 0, 8u * RH * 2); q.memset(rgup, 0, NE * gu_pk_e * 4); q.memset(rgus, 0, NE * gu_sc_e * 2);
+    q.memset(rdnp, 0, NE * dn_pk_e * 4); q.memset(rdns, 0, NE * dn_sc_e * 2); q.wait();
+    for (int k : {1, 4, 8}) {
+      std::vector<Hy41Int4BatchedJob> rjh(NE);
+      for (int e = 0; e < NE; ++e) {
+        rjh[e] = {rgup + e * gu_pk_e, rgus + e * gu_sc_e, rdnp + e * dn_pk_e, rdns + e * dn_sc_e, {}, {}, k, 0};
+        for (int t = 0; t < k; ++t) { rjh[e].tok_pos[t] = t; rjh[e].tok_w[t] = 0.25f; }
+      }
+      q.memcpy(rj_d, rjh.data(), NE * sizeof(Hy41Int4BatchedJob)).wait();
+      k_hy41_moe_int4_soa16_xmx_batched_esimd_bf16(q, 8, NE, nullptr, RH, RI, rin_d, rj_d, 10.0f, ract_d, rpart_d, rout_b_d, k);
+      q.wait();
+      const int iters = 20;
+      const auto t0 = std::chrono::steady_clock::now();
+      for (int it = 0; it < iters; ++it)
+        k_hy41_moe_int4_soa16_xmx_batched_esimd_bf16(q, 8, NE, nullptr, RH, RI, rin_d, rj_d, 10.0f, ract_d, rpart_d, rout_b_d, k);
+      q.wait();
+      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / iters;
+      const double gbps = (i4_mb * 1024.0 * 1024.0 / 1e9) / (ms / 1e3);
+      std::printf("[GPU BENCH BMG] INT4XMX batched %d exp (%.2f MiB) k=%d: %.3f ms/layer (%.1f GB/s eff, 41L=%.1f ms)\n",
+                  NE, i4_mb, k, ms, gbps, ms * 41.0);
+    }
+    sycl::free(rdns, q); sycl::free(rdnp, q); sycl::free(rgus, q); sycl::free(rgup, q);
+    sycl::free(rj_d, q); sycl::free(rout_b_d, q); sycl::free(rpart_d, q); sycl::free(ract_d, q); sycl::free(rin_d, q);
+    sycl::free(out_b16_d, q);
+    sycl::free(dns_sd, q); sycl::free(dn_sd, q); sycl::free(gus_sd, q); sycl::free(gu_sd, q);
+  }
   free_hy41_iq_tables(q, tabs);
   sycl::free(iqj_d, q);
   sycl::free(j_d, q);

@@ -869,7 +869,7 @@ struct Model::Impl {
                 lw.gu_fmt, lw.dn_fmt, &wcard.iq_tables, s.lat_in,
                 need_int4 ? s.jobs_dev : nullptr, s.iq_jobs_dev,
                 cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.lat_out_f32,
-                /*zero_out=*/(w0 == 0), /*max_nt_hint=*/(rows <= 8 ? rows : 8));
+                /*zero_out=*/(w0 == 0), /*max_nt_hint=*/(rows <= 8 ? rows : 8), lw.int4_is_soa16);
             if (w0 + static_cast<size_t>(nj) < iq_jobs.size()) q.wait();
           }
         }
@@ -924,7 +924,7 @@ struct Model::Impl {
               lw.gu_scale_dev + static_cast<size_t>(sp.slot) * gu_sc_e,
               lw.dn_packed_dev + static_cast<size_t>(sp.slot) * dn_pk_e,
               lw.dn_scale_dev + static_cast<size_t>(sp.slot) * dn_sc_e,
-              cfg.swiglu_limit, s.mlp_gate, s.mlp_up, s.lat_out_f32);
+              cfg.swiglu_limit, s.mlp_gate, s.mlp_up, s.lat_out_f32, lw.int4_is_soa16);
         }
       }
 
@@ -937,10 +937,18 @@ struct Model::Impl {
           const int nj = static_cast<int>(std::min<size_t>(kMaxBatchedJobs, gpu_jobs.size() - w0));
           std::memcpy(s.jobs_host, gpu_jobs.data() + w0, static_cast<size_t>(nj) * sizeof(Hy41Int4BatchedJob));
           q.memcpy(s.jobs_dev, s.jobs_host, static_cast<size_t>(nj) * sizeof(Hy41Int4BatchedJob));
-          k_hy41_moe_int4_batched_esimd(
-              q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
-              s.lat_in, s.jobs_dev, cfg.swiglu_limit,
-              s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/(!zeroed_out && w0 == 0));
+          if (lw.int4_is_soa16) {
+            k_hy41_moe_int4_soa16_xmx_batched_esimd(
+                q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
+                s.lat_in, s.jobs_dev, cfg.swiglu_limit,
+                s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/(!zeroed_out && w0 == 0),
+                /*max_nt_hint=*/(rows <= 8 ? rows : 8));
+          } else {
+            k_hy41_moe_int4_batched_esimd(
+                q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
+                s.lat_in, s.jobs_dev, cfg.swiglu_limit,
+                s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/(!zeroed_out && w0 == 0));
+          }
           if (w0 + static_cast<size_t>(nj) < gpu_jobs.size()) q.wait();
         }
       }
@@ -1173,9 +1181,16 @@ struct Model::Impl {
                              s.topk_idx, s.topk_w,
                              lw.gu_packed_dev, lw.gu_scale_dev, lw.dn_packed_dev, lw.dn_scale_dev,
                              cfg.moe_hidden, cfg.moe_intermediate, s.jobs_dev, s.n_jobs_dev);
-        k_hy41_moe_int4_batched_esimd_bf16(q, rows, max_jobs, s.n_jobs_dev, cfg.moe_hidden, cfg.moe_intermediate,
-                                           lat_ptr, s.jobs_dev, cfg.swiglu_limit,
-                                           s.moe_act_batch, s.moe_part_batch, s.lat_out_bf16);
+        if (lw.int4_is_soa16) {
+          k_hy41_moe_int4_soa16_xmx_batched_esimd_bf16(q, rows, max_jobs, s.n_jobs_dev, cfg.moe_hidden, cfg.moe_intermediate,
+                                                       lat_ptr, s.jobs_dev, cfg.swiglu_limit,
+                                                       s.moe_act_batch, s.moe_part_batch, s.lat_out_bf16,
+                                                       /*max_nt_hint=*/rows);
+        } else {
+          k_hy41_moe_int4_batched_esimd_bf16(q, rows, max_jobs, s.n_jobs_dev, cfg.moe_hidden, cfg.moe_intermediate,
+                                             lat_ptr, s.jobs_dev, cfg.swiglu_limit,
+                                             s.moe_act_batch, s.moe_part_batch, s.lat_out_bf16);
+        }
       } else {
         const bool need_int4 = (lw.gu_fmt == Hy41MatrixFmt::int4) || (lw.dn_fmt == Hy41MatrixFmt::int4);
         k_build_moe_mixed_jobs_gpu(q, rows, cfg.topk, lw.e_begin, lw.hot_experts, max_jobs,
@@ -1189,7 +1204,7 @@ struct Model::Impl {
                                             lw.gu_fmt, lw.dn_fmt, &wcard.iq_tables, lat_ptr,
                                             need_int4 ? s.jobs_dev : nullptr, s.iq_jobs_dev,
                                             cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.lat_out_bf16,
-                                            /*max_nt_hint=*/rows);
+                                            /*max_nt_hint=*/rows, lw.int4_is_soa16);
       }
     }
   }

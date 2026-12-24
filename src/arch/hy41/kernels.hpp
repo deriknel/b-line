@@ -192,7 +192,7 @@ void k_hy41_moe_int4_prefill_xmx(sycl::queue &q, int n_tok, int moe_hidden, int 
                                  const uint32_t *gu_packed, const bf16 *gu_scale,
                                  const uint32_t *dn_packed, const bf16 *dn_scale,
                                  float swiglu_limit, bf16 *scratch_a, bf16 *scratch_b,
-                                 float *lat_out_f32);
+                                 float *lat_out_f32, bool soa16 = false);
 
 // 14) Shared / Dense MLP helpers & Combine Norm:
 void k_silu_mul_bf16(sycl::queue &q, int n, const bf16 *gate, const bf16 *up, bf16 *out);

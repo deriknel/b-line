@@ -2377,7 +2377,7 @@ void k_latent_moe_expert_int4_esimd(sycl::queue &q, int n_tok, int moe_hidden, i
 // ---------------------------------------------------------------------------
 namespace {
 void k_dequant_int4_g128_to_bf16(sycl::queue &q, int rows, int cols,
-                                 const uint32_t *packed, const bf16 *scales, bf16 *out_bf16) {
+                                 const uint32_t *packed, const bf16 *scales, bf16 *out_bf16, bool soa16 = false) {
   const int k_u32 = cols / 8;
   const int n_grp = cols / 128;
   const size_t tot_u32 = static_cast<size_t>(rows) * static_cast<size_t>(k_u32);
@@ -2390,8 +2390,18 @@ void k_dequant_int4_g128_to_bf16(sycl::queue &q, int rows, int cols,
       const int u = static_cast<int>(idx % static_cast<size_t>(k_u32));
       const int r = static_cast<int>(idx / static_cast<size_t>(k_u32));
       const int g = u >> 4;  // 16 uint32 = 128 weights = 1 scale group
-      const float sc = static_cast<float>(scales[static_cast<size_t>(r) * static_cast<size_t>(n_grp) + static_cast<size_t>(g)]);
-      const uint32_t word = packed[idx];
+      float sc = 0.0f;
+      uint32_t word = 0u;
+      if (soa16) {
+        const int tile = r >> 4;
+        const int lane = r & 15;
+        const int wi = u & 15;
+        sc = static_cast<float>(scales[(static_cast<size_t>(tile) * static_cast<size_t>(n_grp) + static_cast<size_t>(g)) * 16u + static_cast<size_t>(lane)]);
+        word = packed[((static_cast<size_t>(tile) * static_cast<size_t>(n_grp) + static_cast<size_t>(g)) * 16u + static_cast<size_t>(wi)) * 16u + static_cast<size_t>(lane)];
+      } else {
+        sc = static_cast<float>(scales[static_cast<size_t>(r) * static_cast<size_t>(n_grp) + static_cast<size_t>(g)]);
+        word = packed[idx];
+      }
       bf16 *dst = out_bf16 + idx * 8u;
 #pragma unroll
       for (int b = 0; b < 8; ++b) {
@@ -2408,7 +2418,7 @@ void k_hy41_moe_int4_prefill_xmx(sycl::queue &q, int n_tok, int moe_hidden, int 
                                  const uint32_t *gu_packed, const bf16 *gu_scale,
                                  const uint32_t *dn_packed, const bf16 *dn_scale,
                                  float swiglu_limit, bf16 *scratch_a, bf16 *scratch_b,
-                                 float *lat_out_f32) {
+                                 float *lat_out_f32, bool soa16) {
   if (n_tok <= 0) return;
   if (n_tok > 512 || moe_hidden <= 0 || moe_inter <= 0 || (moe_hidden % 128) != 0 || (moe_inter % 128) != 0)
     throw std::invalid_argument("k_hy41_moe_int4_prefill_xmx: invalid dims or n_tok > 512");
@@ -2444,7 +2454,7 @@ void k_hy41_moe_int4_prefill_xmx(sycl::queue &q, int n_tok, int moe_hidden, int 
   }
 
   // 2) Dequant gu_packed -> gu_bf16 & XMX BF16 GEMM: [m_pad, 1536] x [3072, 1536]^T -> gu_out [m_pad, 3072]
-  k_dequant_int4_g128_to_bf16(q, 2 * moe_inter, moe_hidden, gu_packed, gu_scale, gu_bf16);
+  k_dequant_int4_g128_to_bf16(q, 2 * moe_inter, moe_hidden, gu_packed, gu_scale, gu_bf16, soa16);
   kernels::onednn_bf16_gemm_ext(q, m_pad, 2 * moe_inter, moe_hidden, x_gather, gu_bf16, nullptr, gu_out, nullptr, 2 * moe_inter);
 
   // 3) Clamped SwiGLU(limit=10.0) -> act_bf16 [m_pad, moe_inter]
@@ -2474,7 +2484,7 @@ void k_hy41_moe_int4_prefill_xmx(sycl::queue &q, int n_tok, int moe_hidden, int 
   }
 
   // 4) Dequant dn_packed -> dn_bf16 & XMX BF16 GEMM: [m_pad, 1536] x [1536, 1536]^T -> dn_out [m_pad, 1536]
-  k_dequant_int4_g128_to_bf16(q, moe_hidden, moe_inter, dn_packed, dn_scale, dn_bf16);
+  k_dequant_int4_g128_to_bf16(q, moe_hidden, moe_inter, dn_packed, dn_scale, dn_bf16, soa16);
   kernels::onednn_bf16_gemm_ext(q, m_pad, moe_hidden, moe_inter, act_bf16, dn_bf16, nullptr, dn_out, nullptr, moe_hidden);
 
   // 5) Weighted scatter-add into lat_out_f32 [rows, moe_hidden] (only 0..n_tok-1)

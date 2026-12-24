@@ -257,6 +257,11 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
     out.hc_head_scale = up_f32(read_f32_tensor(ck, "model.hc_head.hc_head_scale"));
   }
 
+  const bool int4_xmx = []() {
+    const char *e = std::getenv("XEN_HY41_INT4_XMX");
+    if (!e || !*e) return true;
+    return std::string_view(e) != "0" && std::string_view(e) != "off" && std::string_view(e) != "false";
+  }();
   const ShardRange er = cfg.expert_range(rank, tp);
   const int e_local = er.count;
   const int hot_e = std::clamp(hot_experts_per_layer, 0, e_local);
@@ -454,8 +459,18 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
           } else {
             lw.gu_packed_dev = out.alloc_dev<uint32_t>(host_exp.gu_int4_packed.size());
             lw.gu_scale_dev = out.alloc_dev<bf16>(host_exp.gu_int4_scale.size());
-            out.upload_pinned(lw.gu_packed_dev, host_exp.gu_int4_packed.data(), host_exp.gu_int4_packed.size() * 4);
-            out.upload_pinned(lw.gu_scale_dev, host_exp.gu_int4_scale.data(), host_exp.gu_int4_scale.size() * 2);
+            if (int4_xmx) {
+              std::vector<uint32_t> pk_s(host_exp.gu_int4_packed.size());
+              std::vector<uint16_t> sc_s(host_exp.gu_int4_scale.size());
+              repack_hy41_int4_soa16(host_exp.gu_int4_packed.data(), host_exp.gu_int4_scale.data(),
+                                     hot_e, 2 * cfg.moe_intermediate, cfg.moe_hidden, pk_s.data(), sc_s.data());
+              out.upload_pinned(lw.gu_packed_dev, pk_s.data(), pk_s.size() * 4);
+              out.upload_pinned(lw.gu_scale_dev, sc_s.data(), sc_s.size() * 2);
+              lw.int4_is_soa16 = true;
+            } else {
+              out.upload_pinned(lw.gu_packed_dev, host_exp.gu_int4_packed.data(), host_exp.gu_int4_packed.size() * 4);
+              out.upload_pinned(lw.gu_scale_dev, host_exp.gu_int4_scale.data(), host_exp.gu_int4_scale.size() * 2);
+            }
           }
           if (hy41_fmt_is_iq(lw.dn_fmt)) {
             lw.dn_iq_expert_u16 = host_exp.dn_iq_soa16.size() / static_cast<size_t>(hot_e);
@@ -464,8 +479,18 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
           } else {
             lw.dn_packed_dev = out.alloc_dev<uint32_t>(host_exp.dn_int4_packed.size());
             lw.dn_scale_dev = out.alloc_dev<bf16>(host_exp.dn_int4_scale.size());
-            out.upload_pinned(lw.dn_packed_dev, host_exp.dn_int4_packed.data(), host_exp.dn_int4_packed.size() * 4);
-            out.upload_pinned(lw.dn_scale_dev, host_exp.dn_int4_scale.data(), host_exp.dn_int4_scale.size() * 2);
+            if (int4_xmx) {
+              std::vector<uint32_t> pk_s(host_exp.dn_int4_packed.size());
+              std::vector<uint16_t> sc_s(host_exp.dn_int4_scale.size());
+              repack_hy41_int4_soa16(host_exp.dn_int4_packed.data(), host_exp.dn_int4_scale.data(),
+                                     hot_e, cfg.moe_hidden, cfg.moe_intermediate, pk_s.data(), sc_s.data());
+              out.upload_pinned(lw.dn_packed_dev, pk_s.data(), pk_s.size() * 4);
+              out.upload_pinned(lw.dn_scale_dev, sc_s.data(), sc_s.size() * 2);
+              lw.int4_is_soa16 = true;
+            } else {
+              out.upload_pinned(lw.dn_packed_dev, host_exp.dn_int4_packed.data(), host_exp.dn_int4_packed.size() * 4);
+              out.upload_pinned(lw.dn_scale_dev, host_exp.dn_int4_scale.data(), host_exp.dn_int4_scale.size() * 2);
+            }
           }
         }
         continue;
@@ -493,10 +518,26 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
           lw.gu_scale_dev = out.alloc_dev<bf16>(gus.size() / 2);
           lw.dn_packed_dev = out.alloc_dev<uint32_t>(dnp.size() / 4);
           lw.dn_scale_dev = out.alloc_dev<bf16>(dns.size() / 2);
-          out.upload_pinned(lw.gu_packed_dev, gup.data(), gup.size());
-          out.upload_pinned(lw.gu_scale_dev, gus.data(), gus.size());
-          out.upload_pinned(lw.dn_packed_dev, dnp.data(), dnp.size());
-          out.upload_pinned(lw.dn_scale_dev, dns.data(), dns.size());
+          if (int4_xmx) {
+            std::vector<uint32_t> gu_pk_s(gup.size() / 4), dn_pk_s(dnp.size() / 4);
+            std::vector<uint16_t> gu_sc_s(gus.size() / 2), dn_sc_s(dns.size() / 2);
+            repack_hy41_int4_soa16(reinterpret_cast<const uint32_t *>(gup.data()),
+                                   reinterpret_cast<const uint16_t *>(gus.data()),
+                                   hot_e, 2 * cfg.moe_intermediate, cfg.moe_hidden, gu_pk_s.data(), gu_sc_s.data());
+            repack_hy41_int4_soa16(reinterpret_cast<const uint32_t *>(dnp.data()),
+                                   reinterpret_cast<const uint16_t *>(dns.data()),
+                                   hot_e, cfg.moe_hidden, cfg.moe_intermediate, dn_pk_s.data(), dn_sc_s.data());
+            out.upload_pinned(lw.gu_packed_dev, gu_pk_s.data(), gup.size());
+            out.upload_pinned(lw.gu_scale_dev, gu_sc_s.data(), gus.size());
+            out.upload_pinned(lw.dn_packed_dev, dn_pk_s.data(), dnp.size());
+            out.upload_pinned(lw.dn_scale_dev, dn_sc_s.data(), dns.size());
+            lw.int4_is_soa16 = true;
+          } else {
+            out.upload_pinned(lw.gu_packed_dev, gup.data(), gup.size());
+            out.upload_pinned(lw.gu_scale_dev, gus.data(), gus.size());
+            out.upload_pinned(lw.dn_packed_dev, dnp.data(), dnp.size());
+            out.upload_pinned(lw.dn_scale_dev, dns.data(), dns.size());
+          }
         }
         if (cold_e > 0) {
           const uint64_t c0 = static_cast<uint64_t>(er.begin + hot_e);
@@ -537,10 +578,26 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
           lw.gu_scale_dev = out.alloc_dev<bf16>(h_gus.size() / 2);
           lw.dn_packed_dev = out.alloc_dev<uint32_t>(h_dnp.size() / 4);
           lw.dn_scale_dev = out.alloc_dev<bf16>(h_dns.size() / 2);
-          out.upload_pinned(lw.gu_packed_dev, h_gup.data(), h_gup.size());
-          out.upload_pinned(lw.gu_scale_dev, h_gus.data(), h_gus.size());
-          out.upload_pinned(lw.dn_packed_dev, h_dnp.data(), h_dnp.size());
-          out.upload_pinned(lw.dn_scale_dev, h_dns.data(), h_dns.size());
+          if (int4_xmx) {
+            std::vector<uint32_t> gu_pk_s(h_gup.size() / 4), dn_pk_s(h_dnp.size() / 4);
+            std::vector<uint16_t> gu_sc_s(h_gus.size() / 2), dn_sc_s(h_dns.size() / 2);
+            repack_hy41_int4_soa16(reinterpret_cast<const uint32_t *>(h_gup.data()),
+                                   reinterpret_cast<const uint16_t *>(h_gus.data()),
+                                   hot_e, 2 * cfg.moe_intermediate, cfg.moe_hidden, gu_pk_s.data(), gu_sc_s.data());
+            repack_hy41_int4_soa16(reinterpret_cast<const uint32_t *>(h_dnp.data()),
+                                   reinterpret_cast<const uint16_t *>(h_dns.data()),
+                                   hot_e, cfg.moe_hidden, cfg.moe_intermediate, dn_pk_s.data(), dn_sc_s.data());
+            out.upload_pinned(lw.gu_packed_dev, gu_pk_s.data(), h_gup.size());
+            out.upload_pinned(lw.gu_scale_dev, gu_sc_s.data(), h_gus.size());
+            out.upload_pinned(lw.dn_packed_dev, dn_pk_s.data(), h_dnp.size());
+            out.upload_pinned(lw.dn_scale_dev, dn_sc_s.data(), h_dns.size());
+            lw.int4_is_soa16 = true;
+          } else {
+            out.upload_pinned(lw.gu_packed_dev, h_gup.data(), h_gup.size());
+            out.upload_pinned(lw.gu_scale_dev, h_gus.data(), h_gus.size());
+            out.upload_pinned(lw.dn_packed_dev, h_dnp.data(), h_dnp.size());
+            out.upload_pinned(lw.dn_scale_dev, h_dns.data(), h_dns.size());
+          }
         }
         if (cold_e > 0) {
           lw.gu_packed_host = out.alloc_host<uint32_t>(static_cast<size_t>(cold_e) * gu_pk_per_e / 4);
