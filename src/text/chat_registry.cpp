@@ -33,7 +33,7 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view arch_id) {
   if (arch_id == "inkling2") return make_inkling_chat_format();
   if (arch_id == "nemotron_h") return make_chat_format();
   if (arch_id == "dory2") return make_chat_format();
-  if (arch_id == "hy41") return make_chat_format();
+  if (arch_id == "hy41") return make_chat_format(ChatTemplate::hy41);
   // DeepSeek-V4.1-Flash: DSML tool calls, numeric reasoning effort (c360 ds41-ready)
   if (arch_id == "deepseek41") return make_chat_format(ChatTemplate::dsv41);
   return nullptr;
