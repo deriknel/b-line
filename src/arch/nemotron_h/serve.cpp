@@ -33,6 +33,10 @@ void check_options(const serve::Options &o) {
     throw serve::OptionError("nemotron_h supports --kv int8 or --kv int4");
   if (o.slots < 1 || o.slots > 16)
     throw serve::OptionError("nemotron_h supports --slots 1..16");
+  if (o.kv_spill_dir == "ram" || o.kv_spill_dir == "memory" || o.kv_spill_dir == "host")
+    throw serve::OptionError("nemotron_h --kv-spill-dir takes a directory on disk");
+  if (!o.kv_spill_dir.empty() && !o.engram_graft.empty())
+    std::fprintf(stderr, "server: nemotron_h: --kv-spill-dir is off with --engram-graft\n");
   if (o.context < 2 || o.context > 1048576)
     throw serve::OptionError("nemotron_h context must be 2..1048576");
   if (o.drafter != 0 && !o.drafter_model.empty()) {
@@ -128,6 +132,13 @@ ModelOptions make_opts(const serve::Options &o) {
 class Backend final : public serve::Backend {
  public:
   explicit Backend(const serve::Options &o) : model_(make_opts(o)) {
+    if (!o.kv_spill_dir.empty()) {
+      std::string err;
+      if (!model_.spill_init(o.kv_spill_dir, o.kv_spill_gib > 0 ? static_cast<uint64_t>(o.kv_spill_gib * 1073741824.0) : 0, &err))
+        throw serve::OptionError("nemotron_h --kv-spill-dir failed: " + err);
+      std::fprintf(stderr, "server: nemotron_h Tier-2 KV spill (NVMe): %s (cap %.1f GiB, %.1f MiB for a full context)\n",
+                   o.kv_spill_dir.c_str(), o.kv_spill_gib, static_cast<double>(model_.spill_record_bytes(o.context)) / 1048576.0);
+    }
 #if XEN_CASCADE3_HAS_INKLING2_VISION
     if (o.vision != 0 || o.vision_cpu != 0) {
       const auto vdec = serve::decide_vision_cpu_fallback(

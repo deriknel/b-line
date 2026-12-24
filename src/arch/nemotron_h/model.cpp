@@ -42,6 +42,7 @@
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/pack.hpp"
 #include "xenithium/model/config.hpp"
+#include "xenithium/model/kv_spill.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/l0.hpp"
 #include "xenithium/util/json.hpp"
@@ -388,6 +389,7 @@ struct Model::Impl {
     std::array<uint8_t *, 2> host{};
   };
   std::vector<Snap> snaps;
+  std::unique_ptr<Snap> spill_state;  // the buffers a spilled conversation's state is read into
 
   using ExecGraph =
       sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
@@ -1300,20 +1302,58 @@ struct Model::Impl {
     wait_all();
   }
 
-  // KV rows [0, n) of the attention layers, slot src to slot dst.
-  void copy_kv(int dst, int src, int n) {
+  // Slot's KV rows [0, n) on card c: every attention layer's K codes, K scales, V codes and V scales.
+  std::vector<std::pair<uint8_t *, size_t>> kv_pieces(int c, int slot, int n) const {
     const size_t rows = static_cast<size_t>(n) * static_cast<size_t>(kvh_c);
-    const size_t slot_rows = static_cast<size_t>(opt.context) * static_cast<size_t>(kvh_c);
-    const size_t cs = (opt.kv_mode == 1) ? 64u : 128u, ss = (opt.kv_mode == 1) ? 8u : 1u;
+    const size_t at = static_cast<size_t>(slot) * static_cast<size_t>(opt.context) * static_cast<size_t>(kvh_c);
+    const size_t cs = (opt.kv_mode == 1) ? 64u : 128u, ss = ((opt.kv_mode == 1) ? 8u : 1u) * sizeof(sycl::half);
+    std::vector<std::pair<uint8_t *, size_t>> v;
+    for (const auto &kv : cards[static_cast<size_t>(c)]->kv_layers) {
+      v.emplace_back(kv.k_codes + at * cs, rows * cs);
+      v.emplace_back(reinterpret_cast<uint8_t *>(kv.k_scales) + at * ss, rows * ss);
+      v.emplace_back(kv.v_codes + at * cs, rows * cs);
+      v.emplace_back(reinterpret_cast<uint8_t *>(kv.v_scales) + at * ss, rows * ss);
+    }
+    return v;
+  }
+
+  // KV rows [0, n), slot src to slot dst.
+  void copy_kv(int dst, int src, int n) {
     for (int c = 0; c < nc; ++c) {
-      Card &K = *cards[static_cast<size_t>(c)];
-      auto cp = [&](auto *base, size_t stride) {
-        K.q->memcpy(base + static_cast<size_t>(dst) * slot_rows * stride, base + static_cast<size_t>(src) * slot_rows * stride,
-                    rows * stride * sizeof(*base));
-      };
-      for (auto &kv : K.kv_layers) cp(kv.k_codes, cs), cp(kv.k_scales, ss), cp(kv.v_codes, cs), cp(kv.v_scales, ss);
+      const auto d = kv_pieces(c, dst, n), s = kv_pieces(c, src, n);
+      for (size_t i = 0; i < d.size(); ++i) cards[static_cast<size_t>(c)]->q->memcpy(d[i].first, s[i].first, d[i].second);
     }
     wait_all();
+  }
+
+  // The disk tier. A record: every card's snapshot bytes, then every card's KV rows, through one pinned bounce buffer.
+  static constexpr size_t kSpillBounce = size_t{32} << 20;
+  model::KvSpill spill;
+  uint8_t *spill_bounce = nullptr;
+  uint64_t spill_tag = 0;
+  size_t spill_bytes(int pos) const {
+    size_t b = 0;
+    for (int c = 0; c < nc; ++c) {
+      b += snap_bytes(c);
+      for (const auto &[p, n] : kv_pieces(c, 0, pos)) b += n;
+    }
+    return b;
+  }
+  // f(bounce, bytes) between the card and the file, bounce by bounce: after the copy off the card (save) or before the
+  // copy onto it. false = f failed.
+  template <class F>
+  bool spill_kv(int slot, int pos, bool save, F &&f) {
+    for (int c = 0; c < nc; ++c) {
+      sycl::queue &q = *cards[static_cast<size_t>(c)]->q;
+      for (const auto &[p, n] : kv_pieces(c, slot, pos))
+        for (size_t at = 0; at < n; at += kSpillBounce) {
+          const size_t k = std::min(kSpillBounce, n - at);
+          if (save) q.memcpy(spill_bounce, p + at, k).wait_and_throw();
+          if (!f(spill_bounce, k)) return false;
+          if (!save) q.memcpy(p + at, spill_bounce, k).wait_and_throw();
+        }
+    }
+    return true;
   }
 
   void reset_slot(int slot) {
@@ -2475,6 +2515,89 @@ void Model::snap_free(int id) {
   m_->snaps[static_cast<size_t>(id)].pos = 0;
   m_->snaps[static_cast<size_t>(id)].slot = -1;
   if (m_->graft) m_->graft->snap_free(id);
+}
+
+bool Model::spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err) {
+  if (!m_->spill.open(dir, cap_bytes, err)) return false;
+  m_->spill_bounce = static_cast<uint8_t *>(m_->host_alloc(Impl::kSpillBounce));
+  // what a record's bytes depend on; the engine's index of another model or layout is dropped at the start (FNV-1a)
+  const std::string id = m_->opt.model_dir + "|" + m_->opt.drafter_dir + "|" + std::to_string(m_->opt.drafter_int4) + "|" +
+                         std::to_string(m_->opt.kv_mode) + "|" + std::to_string(m_->nc);
+  m_->spill_tag = 0xcbf29ce484222325ull;
+  for (const unsigned char ch : id) m_->spill_tag = (m_->spill_tag ^ ch) * 0x100000001b3ull;
+  return true;
+}
+
+size_t Model::spill_record_bytes(int64_t tokens) const { return m_->spill_bytes(static_cast<int>(tokens)); }
+bool Model::spill_on() const { return m_->spill.is_open() && !m_->graft && snap_capacity() > 0; }
+uint64_t Model::spill_model_tag() const { return m_->spill_tag; }
+bool Model::spill_has(uint64_t key) const { return key != 0 && m_->spill.has(key); }
+uint64_t Model::spill_disk_bytes() const { return m_->spill.stats().bytes; }
+uint64_t Model::spill_evictions() const { return m_->spill.stats().evictions; }
+
+void Model::spill_drop(uint64_t kv_key, uint64_t snap_key) {
+  if (kv_key != 0) m_->spill.erase(kv_key);
+  if (snap_key != 0 && snap_key != kv_key) m_->spill.erase(snap_key);
+}
+
+uint64_t Model::snap_spill(int slot, int id) {
+  if (!spill_on() || slot < 0 || slot >= m_->opt.slots || id < 0 || id >= snap_capacity()) return 0;
+  const auto &s = m_->snaps[static_cast<size_t>(id)];
+  if (s.pos <= 0 || s.slot != slot || s.pos > m_->slot_pos[static_cast<size_t>(slot)]) return 0;
+  try {
+    m_->wait_all();
+    model::KvSpill::Meta meta;
+    meta.key = m_->spill.next_key();
+    meta.kind = model::KvSpill::kSnapshot;
+    meta.slot = slot;
+    meta.pos = s.pos;
+    meta.aux[0] = static_cast<int64_t>(m_->spill_tag);
+    meta.bytes = m_->spill_bytes(s.pos);
+    model::KvSpill::Out out;
+    std::string err;
+    if (!out.open(m_->spill, meta, &err)) return 0;
+    for (int c = 0; c < m_->nc; ++c)
+      if (!out.write(s.host[static_cast<size_t>(c)], m_->snap_bytes(c))) return 0;
+    if (!m_->spill_kv(slot, s.pos, true, [&](uint8_t *p, size_t n) { return out.write(p, n); })) return 0;
+    return out.finish(&err) ? meta.key : 0;
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "nemotron_h: spill of slot %d failed: %s\n", slot, e.what());
+    return 0;
+  }
+}
+
+bool Model::snap_restore_disk(int slot, uint64_t key) {
+  if (!spill_on() || slot < 0 || slot >= m_->opt.slots || key == 0) return false;
+  model::KvSpill::In in;
+  model::KvSpill::Meta meta;
+  std::string err;
+  if (!in.open(m_->spill, key, &meta, &err)) return false;
+  if (meta.aux[0] != static_cast<int64_t>(m_->spill_tag) || meta.pos <= 0 || meta.pos > m_->opt.context ||
+      meta.bytes != m_->spill_bytes(static_cast<int>(meta.pos)))
+    return false;
+  const int pos = static_cast<int>(meta.pos);
+  bool ok = false;
+  try {
+    m_->reset_slot(slot);
+    m_->wait_all();
+    if (!m_->spill_state) m_->spill_state = std::make_unique<Impl::Snap>();
+    auto &s = *m_->spill_state;
+    ok = true;
+    for (int c = 0; ok && c < m_->nc; ++c) {
+      const size_t n = m_->snap_bytes(c);
+      if (!s.host[static_cast<size_t>(c)]) s.host[static_cast<size_t>(c)] = static_cast<uint8_t *>(m_->host_alloc(n));
+      ok = in.read(s.host[static_cast<size_t>(c)], n) == n;
+    }
+    ok = ok && m_->spill_kv(slot, pos, false, [&](uint8_t *p, size_t n) { return in.read(p, n) == n; });
+    ok = ok && in.finish(&err);  // the CRC: a bad record leaves an empty slot, and the engine reads the prompt cold
+    if (ok) m_->copy_state(slot, s, false);
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "nemotron_h: reading a spilled conversation failed: %s\n", e.what());
+    ok = false;
+  }
+  if (ok) m_->slot_pos[static_cast<size_t>(slot)] = pos;
+  else m_->reset_slot(slot), m_->wait_all();
+  return ok;
 }
 
 int32_t Model::prefill_pick() {
