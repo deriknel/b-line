@@ -381,6 +381,14 @@ struct Model::Impl {
   std::vector<int> df_feat_at;
   int opt_draft_depth = 0;
 
+  // One prefix-cache snapshot: each card's state bytes in pinned host memory (host_mem owns it), allocated on first use.
+  struct Snap {
+    int pos = 0;    // 0 = free
+    int slot = -1;  // whose KV rows [0, pos) it continues
+    std::array<uint8_t *, 2> host{};
+  };
+  std::vector<Snap> snaps;
+
   using ExecGraph =
       sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
   // Keyed by (n_slots, split_bucket_hint, graft_active, run_lm_head)
@@ -1169,6 +1177,10 @@ struct Model::Impl {
                    dc.target_layers.size(), static_cast<double>(dflash->card_bytes(0)) / 1073741824.0);
     }
 
+    size_t snap_total = 0;
+    for (int c = 0; c < nc; ++c) snap_total += snap_bytes(c);
+    snaps.resize(static_cast<size_t>(std::clamp(opt.prefix_cache_gib * 1073741824.0 / static_cast<double>(snap_total), 0.0, 128.0)));
+
     wait_all();
     const size_t scratch_bytes_c0 = cards[0]->bytes_allocated - weights_bytes_c0 - mamba_bytes_c0 - kv_bytes_c0;
     std::fprintf(stderr,
@@ -1255,6 +1267,51 @@ struct Model::Impl {
     for (int c = 0; c < nc; ++c) {
       cards[static_cast<size_t>(c)]->q->memcpy(cards[static_cast<size_t>(c)]->d_norm,
                                                vis_h_out.data(), total_elems * sizeof(uint16_t));
+    }
+    wait_all();
+  }
+
+  size_t conv_slot_bytes() const { return static_cast<size_t>(3) * c_dim_c * sizeof(bf16); }
+  size_t ssm_slot_bytes() const { return static_cast<size_t>(mh_c) * cfg.mamba_head_dim * cfg.ssm_state_size * sizeof(float); }
+  size_t snap_bytes(int c) const {
+    return cards[static_cast<size_t>(c)]->mamba_ssm_states.size() * (conv_slot_bytes() + ssm_slot_bytes()) +
+           (dflash ? dflash->ring_slot_bytes(c) : 0);
+  }
+
+  // A slot's Mamba-2 states and drafter rings into a snapshot (save) or back from it.
+  void copy_state(int slot, Snap &s, bool save) {
+    if (dflash) dflash->settle(slot, save ? std::numeric_limits<int64_t>::max() : 0);
+    wait_all();
+    for (int c = 0; c < nc; ++c) {
+      Card &K = *cards[static_cast<size_t>(c)];
+      uint8_t *h = s.host[static_cast<size_t>(c)];
+      auto cp = [&](void *base, size_t bytes) {
+        uint8_t *dev = static_cast<uint8_t *>(base) + static_cast<size_t>(slot) * bytes;
+        if (save) K.q->memcpy(h, dev, bytes);
+        else K.q->memcpy(dev, h, bytes);
+        h += bytes;
+      };
+      for (size_t m = 0; m < K.mamba_ssm_states.size(); ++m) {
+        cp(K.mamba_conv_states[m], conv_slot_bytes());
+        cp(K.mamba_ssm_states[m], ssm_slot_bytes());
+      }
+      if (dflash) dflash->ring_copy(c, *K.q, slot, h, save);
+    }
+    wait_all();
+  }
+
+  // KV rows [0, n) of the attention layers, slot src to slot dst.
+  void copy_kv(int dst, int src, int n) {
+    const size_t rows = static_cast<size_t>(n) * static_cast<size_t>(kvh_c);
+    const size_t slot_rows = static_cast<size_t>(opt.context) * static_cast<size_t>(kvh_c);
+    const size_t cs = (opt.kv_mode == 1) ? 64u : 128u, ss = (opt.kv_mode == 1) ? 8u : 1u;
+    for (int c = 0; c < nc; ++c) {
+      Card &K = *cards[static_cast<size_t>(c)];
+      auto cp = [&](auto *base, size_t stride) {
+        K.q->memcpy(base + static_cast<size_t>(dst) * slot_rows * stride, base + static_cast<size_t>(src) * slot_rows * stride,
+                    rows * stride * sizeof(*base));
+      };
+      for (auto &kv : K.kv_layers) cp(kv.k_codes, cs), cp(kv.k_scales, ss), cp(kv.v_codes, cs), cp(kv.v_scales, ss);
     }
     wait_all();
   }
@@ -2355,6 +2412,69 @@ void Model::prefill_rows(int slot, const int32_t *tokens, int n, int32_t next, c
   }
   m_->slot_pos[static_cast<size_t>(slot)] = pos0 + n;
   m_->last_rows = 1;
+}
+
+int Model::snap_capacity() const { return m_->vision_store ? 0 : static_cast<int>(m_->snaps.size()); }
+size_t Model::snapshot_card_bytes(int c) const { return c < m_->nc ? m_->snap_bytes(c) : 0; }
+
+int64_t Model::kv_fill_tokens() const { return std::accumulate(m_->slot_pos.begin(), m_->slot_pos.end(), int64_t{0}); }
+
+bool Model::snap_live(int slot) const {
+  return slot >= 0 && slot < m_->opt.slots && snap_capacity() > 0 && m_->slot_pos[static_cast<size_t>(slot)] > 0;
+}
+
+void Model::resume(int slot) {
+  if (!snap_live(slot)) throw std::runtime_error("nemotron_h: resume without a live sequence on slot " + std::to_string(slot));
+}
+
+int Model::snap_save(int slot) {
+  if (!snap_live(slot)) throw std::runtime_error("nemotron_h: snap_save without a sequence on slot " + std::to_string(slot));
+  for (size_t id = 0; id < m_->snaps.size(); ++id) {
+    auto &s = m_->snaps[id];
+    if (s.pos) continue;
+    try {
+      for (int c = 0; c < m_->nc; ++c)
+        if (!s.host[static_cast<size_t>(c)]) s.host[static_cast<size_t>(c)] = static_cast<uint8_t *>(m_->host_alloc(m_->snap_bytes(c)));
+    } catch (const std::exception &) {  // no pinned memory left: the engine frees a snapshot and asks again
+      return -1;
+    }
+    m_->copy_state(slot, s, true);
+    s.pos = m_->slot_pos[static_cast<size_t>(slot)];
+    s.slot = slot;
+    if (m_->graft) m_->graft->snap_save(slot, static_cast<int>(id));
+    return static_cast<int>(id);
+  }
+  return -1;
+}
+
+void Model::snap_restore(int slot, int id) {
+  if (slot < 0 || slot >= m_->opt.slots || id < 0 || id >= snap_capacity()) throw std::invalid_argument("nemotron_h: snap_restore: bad slot or id");
+  auto &s = m_->snaps[static_cast<size_t>(id)];
+  if (s.pos <= 0 || s.slot != slot || s.pos > m_->slot_pos[static_cast<size_t>(slot)])
+    throw std::runtime_error("nemotron_h: snap_restore: snapshot " + std::to_string(id) + " is not of slot " + std::to_string(slot));
+  m_->copy_state(slot, s, false);
+  m_->slot_pos[static_cast<size_t>(slot)] = s.pos;
+  if (m_->graft) m_->graft->snap_restore(slot, id);
+}
+
+void Model::snap_fork(int dst, int src, int id) {
+  if (dst < 0 || dst >= m_->opt.slots || src < 0 || src >= m_->opt.slots || dst == src || id < 0 || id >= snap_capacity())
+    throw std::invalid_argument("nemotron_h: snap_fork: bad slot or id");
+  auto &s = m_->snaps[static_cast<size_t>(id)];
+  if (s.pos <= 0 || s.slot != src || s.pos > m_->slot_pos[static_cast<size_t>(src)])
+    throw std::runtime_error("nemotron_h: snap_fork: snapshot " + std::to_string(id) + " is not of slot " + std::to_string(src));
+  m_->wait_all();
+  m_->copy_kv(dst, src, s.pos);
+  m_->copy_state(dst, s, false);
+  m_->slot_pos[static_cast<size_t>(dst)] = s.pos;
+  if (m_->graft) m_->graft->snap_fork(dst, id);
+}
+
+void Model::snap_free(int id) {
+  if (id < 0 || id >= static_cast<int>(m_->snaps.size())) throw std::invalid_argument("nemotron_h: snap_free: bad id");
+  m_->snaps[static_cast<size_t>(id)].pos = 0;
+  m_->snaps[static_cast<size_t>(id)].slot = -1;
+  if (m_->graft) m_->graft->snap_free(id);
 }
 
 int32_t Model::prefill_pick() {
