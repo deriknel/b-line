@@ -621,10 +621,14 @@ struct MuseVisionEncoder::Impl {
   int32_t *g_pos_idx = nullptr, *g_win_idx = nullptr, *g_inv_idx = nullptr, *g_shuf_idx = nullptr;
   float *g_cos = nullptr, *g_sin = nullptr;
   std::vector<void *> gpu_scratch_allocs;
+  // The encoder's own in-order queue on card 0. Pictures are encoded on the HTTP thread while the engine thread
+  // records its step graph on compute(0): work submitted to that queue in between would be recorded into the graph
+  // and replayed with every later step, on scratch that a larger picture has freed by then (page fault, device lost).
+  std::unique_ptr<sycl::queue> vis_q;
 
   template <class T>
   T *gpu_alloc(size_t count, std::vector<void *> &track) {
-    sycl::queue &q = fab->compute(0);
+    sycl::queue &q = *vis_q;
     T *p = sycl::malloc_device<T>(count, q);
     if (!p) vfail("sycl::malloc_device failed (" + std::to_string(count * sizeof(T)) + " bytes)");
     track.push_back(p);
@@ -633,8 +637,8 @@ struct MuseVisionEncoder::Impl {
   }
 
   void free_gpu_scratch() {
-    if (!fab || gpu_scratch_allocs.empty()) return;
-    sycl::queue &q = fab->compute(0);
+    if (!vis_q || gpu_scratch_allocs.empty()) return;
+    sycl::queue &q = *vis_q;
     q.wait();
     for (void *p : gpu_scratch_allocs) sycl::free(p, q);
     gpu_scratch_allocs.clear();
@@ -672,8 +676,8 @@ struct MuseVisionEncoder::Impl {
 
   ~Impl() {
     free_gpu_scratch();
-    if (fab && !gpu_weight_allocs.empty()) {
-      sycl::queue &q = fab->compute(0);
+    if (vis_q && !gpu_weight_allocs.empty()) {
+      sycl::queue &q = *vis_q;
       q.wait();
       for (void *p : gpu_weight_allocs) sycl::free(p, q);
       gpu_weight_allocs.clear();
@@ -765,7 +769,9 @@ struct MuseVisionEncoder::Impl {
       stats.host_bytes += max_w * sizeof(float);
     } else {
       if (!fab) vfail("GPU vision mode requires a valid Fabric");
-      sycl::queue &q = fab->compute(0);
+      sycl::queue &eq = fab->compute(0);
+      vis_q = std::make_unique<sycl::queue>(eq.get_context(), eq.get_device(), sycl::property::queue::in_order{});
+      sycl::queue &q = *vis_q;
       auto upload_bf16 = [&](const std::string &name) -> bf16 * {
         const auto &ti = read_raw(name, tmp);
         if (ti.dtype != model::DType::bf16) vfail("expected BF16 for " + name);
@@ -827,7 +833,7 @@ struct MuseVisionEncoder::Impl {
     const int H = cfg.hidden, I = cfg.intermediate, Pdim = cfg.patch_dim();
     const int heads = cfg.heads, hd = cfg.head_dim();
     ensure_gpu_scratch(N, M);
-    sycl::queue &q = fab->compute(0);
+    sycl::queue &q = *vis_q;
 
     std::vector<uint16_t> pv_bf16(static_cast<size_t>(N) * Pdim);
     for (size_t i = 0; i < pv_bf16.size(); ++i) pv_bf16[i] = kernels::bf16_bits(pv_f32[i]);
