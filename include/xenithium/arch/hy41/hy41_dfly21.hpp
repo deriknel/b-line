@@ -120,6 +120,25 @@ class Hy41Dfly21Drafter {
   const Dfly21Config &config() const;
   const Dfly21Stats &stats() const;
 
+  static constexpr int kDefaultRingCap = 2048;
+  static constexpr int kRingSink = 16;
+  static constexpr int kRingMargin = 8;
+
+  // Resident Card-0 BF16 KV ring buffer (0 host<->GPU latent traffic, O(1) attention from ctx=1..1M!)
+  void init_gpu_kv_ring(int slots, int ring_cap = kDefaultRingCap);
+  int gpu_kv_ring_cap() const;
+  void append_gpu_kv_ring(int rows, const int32_t *d_slots, const int32_t *d_pos, float *const dfly_lat_dev[5]);
+  void save_kv_ring_slot(int slot, std::vector<uint16_t> &out_bf16) const;
+  void restore_kv_ring_slot(int slot, const std::vector<uint16_t> &in_bf16);
+  void fork_kv_ring_slot(int dst, int src);
+
+  // Zero-copy fast GPU draft using resident Card-0 BF16 KV ring, XMX DPAS Q8_G32, persistent SYCL graph,
+  // early-stop max_steps (depth) + conf_cut break, and GPU MTP fuse + GPU logit correction!
+  bool draft_block_resident_gpu(int slot, int32_t anchor_tok, int block_pos0, int ctx_len,
+                                const uint16_t *d_h_tgt_bf16, const uint16_t *embed_host_bf16, int vocab_size,
+                                int max_steps, float conf_cut, bool use_graph,
+                                Dfly21DraftOutput &out, double &draft_ms, std::string &err);
+
   // Run one full 8-slot DFly2.1 speculative draft block (5 absorbed MLA+SwiGLU layers + FP8 lm_head +
   // 7-step autoregressive INT4-g128 logit_correction + confidence_head).
   bool draft_block(int32_t anchor_tok, int block_pos0, const float *h_target_final_f32,

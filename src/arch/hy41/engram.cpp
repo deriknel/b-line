@@ -84,8 +84,12 @@ class EngramWorkerPool {
     std::unique_lock<std::mutex> lk(mu_);
     done_cv_.wait(lk, [&]() { return active_workers_ == 0; });
     fn_ = nullptr;
-    std::exception_ptr rethrow = err_;
-    err_ = nullptr;
+    std::exception_ptr rethrow;
+    {
+      std::lock_guard<std::mutex> elk(err_mu_);
+      rethrow = err_;
+      err_ = nullptr;
+    }
     if (rethrow) std::rethrow_exception(rethrow);
   }
 
@@ -619,6 +623,10 @@ EngramStore::EngramStore(EngramStore &&o) noexcept {
   backend_ = o.backend_;
   layers_ = std::move(o.layers_);
   async_ = std::move(o.async_);
+  if (async_) {
+    std::lock_guard<std::mutex> lk(async_->mu);
+    async_->owner = this;
+  }
 }
 EngramStore &EngramStore::operator=(EngramStore &&o) noexcept {
   if (this != &o) {
@@ -632,6 +640,10 @@ EngramStore &EngramStore::operator=(EngramStore &&o) noexcept {
     backend_ = o.backend_;
     layers_ = std::move(o.layers_);
     async_ = std::move(o.async_);
+    if (async_) {
+      std::lock_guard<std::mutex> lk(async_->mu);
+      async_->owner = this;
+    }
   }
   return *this;
 }

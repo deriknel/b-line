@@ -199,10 +199,11 @@ struct CardScratch {
   uint8_t *mask_host[2] = {nullptr, nullptr};
   uint16_t *eng_host_pinned[2][4] = {};
 
-  // Rank 0 logits, picks, h_norm_f32 & DFly2.1 5-layer latent shadow staging
-  float *logits_f32 = nullptr;      // [max_rows, vocab]
-  int32_t *picks_dev = nullptr;     // [max_rows]
-  float *h_norm_f32_dev = nullptr;  // [max_rows, H]
+  // Rank 0 logits, picks, h_norm & DFly2.1 5-layer latent staging
+  float *logits_f32 = nullptr;       // [max_rows, vocab]
+  int32_t *picks_dev = nullptr;      // [max_rows]
+  float *h_norm_f32_dev = nullptr;   // [max_rows, H] (used only in CPU DFly2.1 fallback)
+  bf16 *slot_h_norm_bf16 = nullptr;  // [slots, H] Card-0 resident final norm hidden state for GPU DFly2.1
   float *dfly_lat_dev[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};  // each [max_rows, 576]
 
   // Pinned host staging for host-fallback AllReduce & routing
@@ -352,8 +353,10 @@ struct Model::Impl {
     int32_t prev1 = 0;
     int32_t prev2 = 0;
     std::vector<bf16> swa_rings;                    // [n_swa * swa_ring_cap * 576]
-    std::vector<float> h_final;                     // [3072]
-    std::array<std::vector<float>, 5> dfly_kv;      // [5][pos * 576]
+    std::vector<float> h_final;                     // [3072] (CPU DFly2.1)
+    std::vector<uint16_t> h_norm_bf16;              // [3072] (GPU DFly2.1)
+    std::vector<uint16_t> dfly_ring_bf16;           // [5 * ring_cap * 576] (GPU DFly2.1)
+    std::array<std::vector<float>, 5> dfly_kv;      // [5][pos * 576] (CPU DFly2.1)
   };
   static constexpr int kSnapCapacity = 16;
   std::vector<SlotSnap> snaps = std::vector<SlotSnap>(kSnapCapacity);
@@ -596,6 +599,7 @@ struct Model::Impl {
           s.cpu_lat_out_dev = s.alloc_dev<float>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.moe_hidden));
         }
         if (!dfly_path.empty()) {
+          s.slot_h_norm_bf16 = s.alloc_dev<bf16>(static_cast<size_t>(opt.slots) * static_cast<size_t>(cfg.hidden));
           for (int dl = 0; dl < 5; ++dl) {
             s.dfly_lat_dev[dl] = s.alloc_dev<float>(static_cast<size_t>(mr) * 576u);
           }
@@ -636,12 +640,18 @@ struct Model::Impl {
     // Load DFly2.1 5-layer KV/Index-shared speculative drafter if enabled & present
     if (!dfly_path.empty()) {
       dfly21 = std::make_unique<Hy41Dfly21Drafter>(dfly_gpu ? qs[0] : nullptr, dfly_path, !dfly_gpu, 16);
-      slot_h_final.assign(static_cast<size_t>(opt.slots), std::vector<float>(static_cast<size_t>(cfg.hidden), 0.0f));
-      slot_dfly_kv.resize(static_cast<size_t>(opt.slots));
+      if (!dfly21->stats().cpu_mode) {
+        const int rcap = (opt.slots > 8) ? 1024 : Hy41Dfly21Drafter::kDefaultRingCap;
+        dfly21->init_gpu_kv_ring(opt.slots, rcap);
+      } else {
+        slot_h_final.assign(static_cast<size_t>(opt.slots), std::vector<float>(static_cast<size_t>(cfg.hidden), 0.0f));
+        slot_dfly_kv.resize(static_cast<size_t>(opt.slots));
+      }
       const auto &dst = dfly21->stats();
       std::fprintf(stderr,
-                   "hy41: DFly2.1 drafter loaded (%s, mode=%s, depth=%d, cut=%.3f, GPU=%.2f GiB, host=%.2f GiB, %.2fs)\n",
-                   dfly_path.c_str(), dst.cpu_mode ? "CPU (0 VRAM)" : "GPU FP8+INT4",
+                   "hy41: DFly2.1 drafter loaded (%s, mode=%s, ring=%d, depth=%d, cut=%.3f, GPU=%.2f GiB, host=%.2f GiB, %.2fs)\n",
+                   dfly_path.c_str(), dst.cpu_mode ? "CPU (0 VRAM)" : "GPU XMX-Q8+INT4+Ring",
+                   dfly21->gpu_kv_ring_cap(),
                    opt.drafter_depth, opt.drafter_cut,
                    static_cast<double>(dst.gpu_bytes) / 1073741824.0,
                    static_cast<double>(dst.host_bytes) / 1073741824.0, dst.load_seconds);
@@ -1143,7 +1153,7 @@ struct Model::Impl {
     k_ihc_head_collapse(q0, log_rows, H, streams_tail, cw[0].hc_head_fn, cw[0].hc_head_base, cw[0].hc_head_scale,
                         cfg.hc_eps, cfg.rms_eps, s0.h_in);
     k_rmsnorm_bf16(q0, log_rows, H, s0.h_in, cw[0].final_norm, cfg.rms_eps, s0.h_norm);
-    if (dfly21) {
+    if (dfly21 && dfly21->stats().cpu_mode) {
       k_bf16_to_f32(q0, log_rows * H, s0.h_norm, s0.h_norm_f32_dev);
     }
     lin(q0, s0, log_rows, cfg.vocab, H, s0.h_norm, cw[0].lm_head_w, nullptr, nullptr, s0.logits_f32);
@@ -1632,20 +1642,30 @@ struct Model::Impl {
     last_picks_host.resize(static_cast<size_t>(log_rows));
     q0.memcpy(last_picks_host.data(), s0.picks_dev, static_cast<size_t>(log_rows) * 4);
 
-    // If DFly2.1 drafter is active, pull h_norm_f32 + 5-layer compressed MLA latents in ONE batched sync!
+    // DFly2.1 KV update:
+    //   - GPU mode: ZERO host copies! Device-to-device append into Card-0 BF16 KV ring + D2D slot_h_norm_bf16!
+    //   - CPU fallback mode: pull h_norm_f32 + 5-layer latents into host slot_dfly_kv.
     std::array<std::vector<float>, 5> dfly_lat_tmp;
     if (dfly21) {
-      last_h_norm_f32.resize(static_cast<size_t>(log_rows) * static_cast<size_t>(H));
-      q0.memcpy(last_h_norm_f32.data(), s0.h_norm_f32_dev, last_h_norm_f32.size() * 4);
-      for (int dl = 0; dl < 5; ++dl) {
-        dfly_lat_tmp[dl].resize(static_cast<size_t>(rows) * 576u);
-        q0.memcpy(dfly_lat_tmp[dl].data(), s0.dfly_lat_dev[dl], dfly_lat_tmp[dl].size() * 4);
+      if (!dfly21->stats().cpu_mode) {
+        dfly21->append_gpu_kv_ring(rows, s0.d_slots, s0.d_pos, s0.dfly_lat_dev);
+        if (!compute_logits_all) {
+          const int sl = slots_h[rows - 1];
+          q0.memcpy(s0.slot_h_norm_bf16 + static_cast<size_t>(sl) * static_cast<size_t>(H),
+                    s0.h_norm, static_cast<size_t>(H) * sizeof(bf16));
+        }
+      } else {
+        last_h_norm_f32.resize(static_cast<size_t>(log_rows) * static_cast<size_t>(H));
+        q0.memcpy(last_h_norm_f32.data(), s0.h_norm_f32_dev, last_h_norm_f32.size() * 4);
+        for (int dl = 0; dl < 5; ++dl) {
+          dfly_lat_tmp[dl].resize(static_cast<size_t>(rows) * 576u);
+          q0.memcpy(dfly_lat_tmp[dl].data(), s0.dfly_lat_dev[dl], dfly_lat_tmp[dl].size() * 4);
+        }
       }
     }
     q0.wait();
 
-    if (dfly21) {
-      // Append each row's 5-layer latents into slot_dfly_kv[sl][dl] at exact position pos_h[r]
+    if (dfly21 && dfly21->stats().cpu_mode) {
       for (int r = 0; r < rows; ++r) {
         const int sl = slots_h[r];
         const size_t need = static_cast<size_t>(pos_h[static_cast<size_t>(r)] + 1) * 576u;
@@ -1656,7 +1676,6 @@ struct Model::Impl {
                       dfly_lat_tmp[dl].data() + static_cast<size_t>(r) * 576u, 576u * 4u);
         }
       }
-      // Save last row's h_norm_f32 for prefill (non-verify single-slot)
       if (!compute_logits_all) {
         const int sl = slots_h[rows - 1];
         std::memcpy(slot_h_final[static_cast<size_t>(sl)].data(), last_h_norm_f32.data(), static_cast<size_t>(H) * 4u);
@@ -1700,29 +1719,37 @@ struct Model::Impl {
     const int want = std::min({depth, 7, avail});
     if (want <= 0 || ctx_len <= 0) return {};
 
-    Dfly21ContextView ctx;
-    ctx.ctx_len = ctx_len;
-    for (int dl = 0; dl < 5; ++dl) {
-      const auto &v = slot_dfly_kv[static_cast<size_t>(slot)][dl];
-      if (static_cast<int>(v.size()) < ctx_len * 576) return {};
-      ctx.ctx_latents_f32[dl] = v.data();
-      ctx.sparse_indices[dl] = nullptr;
-      ctx.n_sel[dl] = 0;
-    }
-
     const int H = cfg.hidden;
-    auto embed_lookup = [&](int32_t tok_id, float *out_h) {
-      const int tid = std::clamp(tok_id, 0, cfg.vocab - 1);
-      const uint16_t *row = cw[0].embed_host_bf16.data() + static_cast<size_t>(tid) * static_cast<size_t>(H);
-      for (int i = 0; i < H; ++i) out_h[i] = bf16_to_f32(row[i]);
-    };
-
     Dfly21DraftOutput dout;
     double dms = 0.0;
     std::string err;
-    const bool ok = dfly21->draft_block(
-        anchor_tok, ctx_len, slot_h_final[static_cast<size_t>(slot)].data(),
-        ctx, embed_lookup, dout, dms, err, /*want_full_logits=*/false, /*want_taps=*/false);
+    bool ok = false;
+    if (!dfly21->stats().cpu_mode) {
+      const uint16_t *d_h_tgt = reinterpret_cast<const uint16_t *>(
+          cs[0].slot_h_norm_bf16 + static_cast<size_t>(slot) * static_cast<size_t>(H));
+      ok = dfly21->draft_block_resident_gpu(
+          slot, anchor_tok, ctx_len, ctx_len, d_h_tgt,
+          cw[0].embed_host_bf16.data(), cfg.vocab, want, static_cast<float>(opt.drafter_cut),
+          use_graphs, dout, dms, err);
+    } else {
+      Dfly21ContextView ctx;
+      ctx.ctx_len = ctx_len;
+      for (int dl = 0; dl < 5; ++dl) {
+        const auto &v = slot_dfly_kv[static_cast<size_t>(slot)][dl];
+        if (static_cast<int>(v.size()) < ctx_len * 576) return {};
+        ctx.ctx_latents_f32[dl] = v.data();
+        ctx.sparse_indices[dl] = nullptr;
+        ctx.n_sel[dl] = 0;
+      }
+      auto embed_lookup = [&](int32_t tok_id, float *out_h) {
+        const int tid = std::clamp(tok_id, 0, cfg.vocab - 1);
+        const uint16_t *row = cw[0].embed_host_bf16.data() + static_cast<size_t>(tid) * static_cast<size_t>(H);
+        for (int i = 0; i < H; ++i) out_h[i] = bf16_to_f32(row[i]);
+      };
+      ok = dfly21->draft_block(
+          anchor_tok, ctx_len, slot_h_final[static_cast<size_t>(slot)].data(),
+          ctx, embed_lookup, dout, dms, err, /*want_full_logits=*/false, /*want_taps=*/false);
+    }
     if (prof.enabled) prof.dfly_ms += dms;
     if (!ok || dout.draft_tokens.empty()) return {};
 
@@ -1760,7 +1787,7 @@ void Model::begin(int slot) {
   m_->slot_pos[static_cast<size_t>(slot)] = 0;
   m_->slot_prev1[static_cast<size_t>(slot)] = m_->cfg.engram_pad_id;
   m_->slot_prev2[static_cast<size_t>(slot)] = m_->cfg.engram_pad_id;
-  if (m_->dfly21) {
+  if (m_->dfly21 && m_->dfly21->stats().cpu_mode) {
     for (int dl = 0; dl < 5; ++dl) m_->slot_dfly_kv[static_cast<size_t>(slot)][dl].clear();
   }
   if (m_->vision_hook) m_->vision_hook->on_slot_reset(slot);
@@ -1776,11 +1803,17 @@ void Model::prefill_rows(int slot, const int32_t *tokens, int n, int32_t /*next*
   if (n <= 0) return;
   std::vector<int32_t> sls(static_cast<size_t>(n), slot);
   m_->forward_batch(n, sls.data(), tokens, /*compute_logits_all=*/true);
-  if (m_->dfly21 && !m_->last_h_norm_f32.empty()) {
+  if (m_->dfly21) {
     const int H = m_->cfg.hidden;
-    std::memcpy(m_->slot_h_final[static_cast<size_t>(slot)].data(),
-                m_->last_h_norm_f32.data() + static_cast<size_t>(n - 1) * static_cast<size_t>(H),
-                static_cast<size_t>(H) * 4u);
+    if (!m_->dfly21->stats().cpu_mode) {
+      m_->qs[0]->memcpy(m_->cs[0].slot_h_norm_bf16 + static_cast<size_t>(slot) * static_cast<size_t>(H),
+                        m_->cs[0].h_norm + static_cast<size_t>(n - 1) * static_cast<size_t>(H),
+                        static_cast<size_t>(H) * sizeof(bf16)).wait();
+    } else if (!m_->last_h_norm_f32.empty()) {
+      std::memcpy(m_->slot_h_final[static_cast<size_t>(slot)].data(),
+                  m_->last_h_norm_f32.data() + static_cast<size_t>(n - 1) * static_cast<size_t>(H),
+                  static_cast<size_t>(H) * 4u);
+    }
   }
   if (on_rows) {
     std::vector<float> all_lg(static_cast<size_t>(n) * static_cast<size_t>(m_->cfg.vocab));
@@ -1870,15 +1903,19 @@ std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &a
     }
 
     if (m_->dfly21) {
-      // Truncate 5-layer DFly2.1 shared KV shadow to exact accepted length `new_pos`
-      for (int dl = 0; dl < 5; ++dl) {
-        m_->slot_dfly_kv[static_cast<size_t>(sl)][dl].resize(static_cast<size_t>(new_pos) * 576u);
-      }
-      // Capture h_norm_f32 of the last accepted row (seg.row_offset + n - 1)
       const size_t h_off = static_cast<size_t>(seg.row_offset + (n - 1)) * static_cast<size_t>(H);
-      if (h_off + static_cast<size_t>(H) <= m_->last_h_norm_f32.size()) {
-        std::memcpy(m_->slot_h_final[static_cast<size_t>(sl)].data(),
-                    m_->last_h_norm_f32.data() + h_off, static_cast<size_t>(H) * 4u);
+      if (!m_->dfly21->stats().cpu_mode) {
+        // Device-to-device copy of last accepted row h_norm on Card 0 (ring handles rollback automatically!)
+        m_->qs[0]->memcpy(m_->cs[0].slot_h_norm_bf16 + static_cast<size_t>(sl) * static_cast<size_t>(H),
+                          m_->cs[0].h_norm + h_off, static_cast<size_t>(H) * sizeof(bf16));
+      } else {
+        for (int dl = 0; dl < 5; ++dl) {
+          m_->slot_dfly_kv[static_cast<size_t>(sl)][dl].resize(static_cast<size_t>(new_pos) * 576u);
+        }
+        if (h_off + static_cast<size_t>(H) <= m_->last_h_norm_f32.size()) {
+          std::memcpy(m_->slot_h_final[static_cast<size_t>(sl)].data(),
+                      m_->last_h_norm_f32.data() + h_off, static_cast<size_t>(H) * 4u);
+        }
       }
       if (a[s].depth > 0 && a[s].next != nullptr) {
         const int32_t bonus_tok = a[s].next[n - 1];
@@ -1935,8 +1972,17 @@ int Model::snap_save(int slot) {
   }
   q0.wait();
   if (m_->dfly21) {
-    sn.h_final = m_->slot_h_final[static_cast<size_t>(slot)];
-    sn.dfly_kv = m_->slot_dfly_kv[static_cast<size_t>(slot)];
+    if (!m_->dfly21->stats().cpu_mode) {
+      const int H = m_->cfg.hidden;
+      sn.h_norm_bf16.resize(static_cast<size_t>(H));
+      q0.memcpy(sn.h_norm_bf16.data(),
+                s0.slot_h_norm_bf16 + static_cast<size_t>(slot) * static_cast<size_t>(H),
+                static_cast<size_t>(H) * sizeof(uint16_t)).wait();
+      m_->dfly21->save_kv_ring_slot(slot, sn.dfly_ring_bf16);
+    } else {
+      sn.h_final = m_->slot_h_final[static_cast<size_t>(slot)];
+      sn.dfly_kv = m_->slot_dfly_kv[static_cast<size_t>(slot)];
+    }
   }
   sn.used = true;
   return id;
@@ -1961,8 +2007,17 @@ void Model::snap_restore(int slot, int id) {
   }
   for (int r = 0; r < m_->tp; ++r) m_->qs[static_cast<size_t>(r)]->wait();
   if (m_->dfly21) {
-    m_->slot_h_final[static_cast<size_t>(slot)] = sn.h_final;
-    m_->slot_dfly_kv[static_cast<size_t>(slot)] = sn.dfly_kv;
+    if (!m_->dfly21->stats().cpu_mode) {
+      const int H = m_->cfg.hidden;
+      if (sn.h_norm_bf16.size() == static_cast<size_t>(H)) {
+        m_->qs[0]->memcpy(m_->cs[0].slot_h_norm_bf16 + static_cast<size_t>(slot) * static_cast<size_t>(H),
+                          sn.h_norm_bf16.data(), static_cast<size_t>(H) * sizeof(uint16_t)).wait();
+      }
+      m_->dfly21->restore_kv_ring_slot(slot, sn.dfly_ring_bf16);
+    } else {
+      m_->slot_h_final[static_cast<size_t>(slot)] = sn.h_final;
+      m_->slot_dfly_kv[static_cast<size_t>(slot)] = sn.dfly_kv;
+    }
   }
 }
 
@@ -2006,6 +2061,10 @@ void Model::snap_free(int id) {
   sn.swa_rings.clear();
   sn.swa_rings.shrink_to_fit();
   sn.h_final.clear();
+  sn.h_norm_bf16.clear();
+  sn.h_norm_bf16.shrink_to_fit();
+  sn.dfly_ring_bf16.clear();
+  sn.dfly_ring_bf16.shrink_to_fit();
   for (auto &v : sn.dfly_kv) {
     v.clear();
     v.shrink_to_fit();
@@ -2026,7 +2085,7 @@ void Model::kv_trim(int slot, int64_t tokens) {
   const int32_t t = static_cast<int32_t>(std::clamp<int64_t>(tokens, 0, m_->opt.max_ctx));
   if (m_->slot_pos[static_cast<size_t>(slot)] > t) {
     m_->slot_pos[static_cast<size_t>(slot)] = t;
-    if (m_->dfly21) {
+    if (m_->dfly21 && m_->dfly21->stats().cpu_mode) {
       for (int dl = 0; dl < 5; ++dl) {
         auto &v = m_->slot_dfly_kv[static_cast<size_t>(slot)][dl];
         const size_t want = static_cast<size_t>(t) * 576u;

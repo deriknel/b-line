@@ -3,6 +3,8 @@
 // Supports BOTH Intel Arc Battlemage GPU (SYCL) AND pure-C++ 0-VRAM CPU execution.
 #include "xenithium/arch/hy41/hy41_dfly21.hpp"
 
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/esimd/memory.hpp>
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
@@ -10,11 +12,14 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -29,6 +34,14 @@ namespace {
 
 using bf16 = sycl::ext::oneapi::bfloat16;
 namespace fs = std::filesystem;
+namespace esimd = sycl::ext::intel::esimd;
+namespace xmx = sycl::ext::intel::esimd::xmx;
+using ExecGraph = sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
+
+constexpr esimd::properties kDflyPastL2{
+    esimd::cache_hint_L1<esimd::cache_hint::cached>,
+    esimd::cache_hint_L2<esimd::cache_hint::uncached>,
+    esimd::alignment<16>};
 
 [[noreturn]] void dfail(const std::string &msg) { throw std::runtime_error("hy41 dfly21: " + msg); }
 
@@ -380,23 +393,544 @@ class DflyResAddK;
 class DflySiluMulK;
 class DflyArgmaxStage1K;
 class DflyArgmaxStage2K;
+class DflyAbsorbQFastK;
+class DflyProjVGateFastK;
+class DflyRingAppendK;
+class DflyRopeMetaK;
+class DflyAbsorbedAttnRingK;
+class DflyMtpCatNormK;
+class DflyMtpScatterK;
+class DflyLcCatNormK;
+class DflyConfLogitK;
+
+template <int kM, int KS, bool STREAM>
+class DflyQ8VnniSmallK;
+
+struct DflyQ8Args {
+  const int8_t *wdata;
+  const bf16 *wscale;
+  const float *x;
+  float *y;
+  int rows;
+  int N;
+  int K;
+  int ntiles;
+  int ng;
+};
+
+template <bool STREAM>
+SYCL_ESIMD_FUNCTION inline void dfly_load_q8_vnni_blk(const int8_t *wdata, size_t blk,
+                                                      esimd::simd<bf16, 256> &b0,
+                                                      esimd::simd<bf16, 256> &b1) {
+  const int8_t *p = wdata + blk * 512u;
+  esimd::simd<int8_t, 256> q0, q1;
+  if constexpr (STREAM) {
+    q0 = esimd::block_load<int8_t, 256>(p, kDflyPastL2);
+    q1 = esimd::block_load<int8_t, 256>(p + 256, kDflyPastL2);
+  } else {
+    q0 = esimd::block_load<int8_t, 256>(p);
+    q1 = esimd::block_load<int8_t, 256>(p + 256);
+  }
+  b0 = esimd::simd<float, 256>(q0);
+  b1 = esimd::simd<float, 256>(q1);
+}
+
+template <int kM, int KS, bool STREAM>
+void launch_dfly_q8_vnni_small(sycl::queue &q, const DflyQ8Args &args) {
+  constexpr int kAcc = kM * 16;
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<DflyQ8VnniSmallK<kM, KS, STREAM>>(
+        sycl::nd_range<1>(static_cast<size_t>(args.ntiles) * KS, KS),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          if constexpr (KS > 1) esimd::slm_init<KS * kAcc * sizeof(float)>();
+          const int tile = static_cast<int>(it.get_group(0));
+          const int part = static_cast<int>(it.get_local_id(0));
+          const int g_begin = part * args.ng / KS;
+          const int g_end = (part + 1) * args.ng / KS;
+
+          esimd::simd<float, kAcc> acc(0.0f);
+          for (int g = g_begin; g < g_end; ++g) {
+            const size_t blk = static_cast<size_t>(g) * static_cast<size_t>(args.ntiles) + static_cast<size_t>(tile);
+            esimd::simd<bf16, 256> b0, b1;
+            dfly_load_q8_vnni_blk<STREAM>(args.wdata, blk, b0, b1);
+
+            esimd::simd<bf16, kM * 16> a0, a1;
+#pragma unroll
+            for (int r = 0; r < kM; ++r) {
+              const int rs = (r < args.rows) ? r : (args.rows - 1);
+              const float *xp = args.x + static_cast<size_t>(rs) * static_cast<size_t>(args.K) + g * 32;
+              a0.template select<16, 1>(r * 16) = esimd::simd<bf16, 16>(esimd::block_load<float, 16>(xp));
+              a1.template select<16, 1>(r * 16) = esimd::simd<bf16, 16>(esimd::block_load<float, 16>(xp + 16));
+            }
+
+            esimd::simd<float, kAcc> gsum(0.0f);
+            gsum = xmx::dpas<8, kM, float, float, bf16, bf16>(gsum, b0, a0);
+            gsum = xmx::dpas<8, kM, float, float, bf16, bf16>(gsum, b1, a1);
+            const esimd::simd<float, 16> sc = esimd::block_load<bf16, 16>(args.wscale + blk * 16u);
+#pragma unroll
+            for (int r = 0; r < kM; ++r) {
+              acc.template select<16, 1>(r * 16) += gsum.template select<16, 1>(r * 16) * sc;
+            }
+          }
+
+          if constexpr (KS == 1) {
+#pragma unroll
+            for (int r = 0; r < kM; ++r) {
+              if (r < args.rows) {
+                esimd::block_store<float, 16>(
+                    args.y + static_cast<size_t>(r) * static_cast<size_t>(args.N) + static_cast<size_t>(tile) * 16u,
+                    acc.template select<16, 1>(r * 16));
+              }
+            }
+          } else {
+            esimd::slm_block_store<float, kAcc>(static_cast<uint32_t>(part * kAcc * sizeof(float)), acc);
+            esimd::barrier();
+            for (int r = part; r < args.rows; r += KS) {
+              esimd::simd<float, 16> sum(0.0f);
+#pragma unroll
+              for (int p = 0; p < KS; ++p) {
+                sum += esimd::slm_block_load<float, 16>(
+                    static_cast<uint32_t>((p * kAcc + r * 16) * sizeof(float)));
+              }
+              esimd::block_store<float, 16>(
+                  args.y + static_cast<size_t>(r) * static_cast<size_t>(args.N) + static_cast<size_t>(tile) * 16u,
+                  sum);
+            }
+          }
+        });
+  });
+}
+
+template <int kM, bool STREAM>
+void dispatch_dfly_q8_ks(sycl::queue &q, const DflyQ8Args &a) {
+  int ks = 1;
+  if (a.ntiles >= 2048) {
+    ks = 1;
+  } else if (a.ntiles >= 512) {
+    ks = (a.ng >= 32) ? 2 : 1;
+  } else if (a.ntiles >= 256) {
+    ks = (a.ng >= 64) ? 4 : ((a.ng >= 16) ? 2 : 1);
+  } else {
+    if (a.ng >= 64) ks = 8;
+    else if (a.ng >= 16) ks = 4;
+    else if (a.ng >= 8) ks = 2;
+    else ks = 1;
+  }
+  if (ks >= 8) { launch_dfly_q8_vnni_small<kM, 8, STREAM>(q, a); return; }
+  if (ks >= 4) { launch_dfly_q8_vnni_small<kM, 4, STREAM>(q, a); return; }
+  if (ks >= 2) { launch_dfly_q8_vnni_small<kM, 2, STREAM>(q, a); return; }
+  launch_dfly_q8_vnni_small<kM, 1, STREAM>(q, a);
+}
+
+void gpu_gemm_q8_vnni_xmx(sycl::queue &q, int rows, int N, int K, const float *x,
+                          const int8_t *wdata, const bf16 *wscale, float *y, bool stream_l2) {
+  const DflyQ8Args a{wdata, wscale, x, y, rows, N, K, N / 16, K / 32};
+  if (rows <= 1) {
+    if (stream_l2) dispatch_dfly_q8_ks<1, true>(q, a);
+    else dispatch_dfly_q8_ks<1, false>(q, a);
+  } else if (rows <= 4) {
+    if (stream_l2) dispatch_dfly_q8_ks<4, true>(q, a);
+    else dispatch_dfly_q8_ks<4, false>(q, a);
+  } else {
+    if (stream_l2) dispatch_dfly_q8_ks<8, true>(q, a);
+    else dispatch_dfly_q8_ks<8, false>(q, a);
+  }
+}
+
+// Fast 100% coalesced multi-row Q absorption using pre-transposed W_kc_t [H, 512, 192] BF16!
+// Reads W_kc_t ONCE across all B=8 rows (8x DRAM reduction + 64B coalesced loads)!
+void gpu_absorb_q_fast(sycl::queue &q, int B, int n_heads, int qk_nope, int qk_rope, int kv_lora,
+                       const float *q_st, const bf16 *wkc_t, float *q_abs) {
+  const int qk_dim = qk_nope + qk_rope;
+  const int lat_dim = kv_lora + qk_rope;
+  constexpr int L = 16;
+  constexpr int kItemsPerWg = 8;
+  constexpr size_t kWg = L * kItemsPerWg;
+  const size_t n_items = static_cast<size_t>(n_heads) * static_cast<size_t>(lat_dim);
+  const size_t n_wgs = (n_items + kItemsPerWg - 1) / kItemsPerWg;
+  q.parallel_for<DflyAbsorbQFastK>(
+      sycl::nd_range<1>(n_wgs * kWg, kWg),
+      [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        const size_t item = it.get_global_id(0) / L;
+        const int lane = static_cast<int>(it.get_global_id(0)) & (L - 1);
+        auto sg = it.get_sub_group();
+        if (item >= n_items) return;
+        const int col = static_cast<int>(item % static_cast<size_t>(lat_dim));
+        const int h = static_cast<int>(item / static_cast<size_t>(lat_dim));
+        if (col < kv_lora) {
+          const bf16 *wrow = wkc_t + (static_cast<size_t>(h) * kv_lora + col) * qk_nope;
+          float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+          for (int d = lane; d < qk_nope; d += L) {
+            const float wv = static_cast<float>(wrow[d]);
+            for (int b = 0; b < B; ++b) {
+              acc[b] += q_st[(static_cast<size_t>(b) * n_heads + h) * qk_dim + d] * wv;
+            }
+          }
+          for (int b = 0; b < B; ++b) {
+            const float sum = sycl::reduce_over_group(sg, acc[b], sycl::plus<float>());
+            if (lane == 0) {
+              q_abs[(static_cast<size_t>(b) * n_heads + h) * lat_dim + col] = sum;
+            }
+          }
+        } else {
+          if (lane == 0) {
+            const int pe = col - kv_lora;
+            for (int b = 0; b < B; ++b) {
+              q_abs[(static_cast<size_t>(b) * n_heads + h) * lat_dim + col] =
+                  q_st[(static_cast<size_t>(b) * n_heads + h) * qk_dim + qk_nope + pe];
+            }
+          }
+        }
+      });
+}
+
+// Fast multi-row W_vc projection + sigmoid gate: reads W_vc [H, 256, 512] ONCE for all B=8 rows (8x DRAM reduction!)
+void gpu_proj_v_gate_fast(sycl::queue &q, int B, int n_heads, int qk_nope, int v_dim, int kv_lora,
+                          const float *lat_out, const bf16 *kv_b, const float *gate_s, float *attn_o) {
+  const int kvb_h_stride = (qk_nope + v_dim) * kv_lora;
+  constexpr int L = 16;
+  constexpr int kItemsPerWg = 8;
+  constexpr size_t kWg = L * kItemsPerWg;
+  const size_t n_items = static_cast<size_t>(n_heads) * static_cast<size_t>(v_dim);
+  const size_t n_wgs = (n_items + kItemsPerWg - 1) / kItemsPerWg;
+  q.parallel_for<DflyProjVGateFastK>(
+      sycl::nd_range<1>(n_wgs * kWg, kWg),
+      [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        const size_t item = it.get_global_id(0) / L;
+        const int lane = static_cast<int>(it.get_global_id(0)) & (L - 1);
+        auto sg = it.get_sub_group();
+        if (item >= n_items) return;
+        const int vd = static_cast<int>(item % static_cast<size_t>(v_dim));
+        const int h = static_cast<int>(item / static_cast<size_t>(v_dim));
+        const bf16 *wvc = kv_b + static_cast<size_t>(h) * kvb_h_stride + static_cast<size_t>(qk_nope + vd) * kv_lora;
+        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        for (int m = lane; m < kv_lora; m += L) {
+          const float wv = static_cast<float>(wvc[m]);
+          for (int b = 0; b < B; ++b) {
+            acc[b] += lat_out[(static_cast<size_t>(b) * n_heads + h) * kv_lora + m] * wv;
+          }
+        }
+        for (int b = 0; b < B; ++b) {
+          const float sum = sycl::reduce_over_group(sg, acc[b], sycl::plus<float>());
+          if (lane == 0) {
+            const size_t oidx = (static_cast<size_t>(b) * n_heads + h) * v_dim + vd;
+            const float g = gate_s[oidx];
+            attn_o[oidx] = sum * (1.0f / (1.0f + sycl::native::exp(-g)));
+          }
+        }
+      });
+}
+
+// Device-to-device append of target layers [25, 29, 33, 37, 41] FP32 latents into Card-0 BF16 KV ring!
+void gpu_ring_append(sycl::queue &q, int rows, int ring_slots, int ring_cap, int lat_dim,
+                     const int32_t *d_slots, const int32_t *d_pos,
+                     const float *lat0, const float *lat1, const float *lat2, const float *lat3, const float *lat4,
+                     bf16 *d_ring_all) {
+  constexpr int kWg = 256;
+  const int n_blocks = rows * 5;
+  const int sink = Hy41Dfly21Drafter::kRingSink;
+  const int win = ring_cap - sink;
+  q.parallel_for<DflyRingAppendK>(
+      sycl::nd_range<1>(static_cast<size_t>(n_blocks) * kWg, kWg),
+      [=](sycl::nd_item<1> it) {
+        const int blk = static_cast<int>(it.get_group(0));
+        const int tid = static_cast<int>(it.get_local_id(0));
+        const int r = blk / 5;
+        const int dl = blk - r * 5;
+        const int sl = d_slots[r];
+        const int pos = d_pos[r];
+        if (sl < 0 || sl >= ring_slots || pos < 0) return;
+        const int ridx = (pos < sink) ? pos : (sink + ((pos - sink) % win));
+        const float *src = (dl == 0) ? lat0 : (dl == 1) ? lat1 : (dl == 2) ? lat2 : (dl == 3) ? lat3 : lat4;
+        if (!src) return;
+        const float *srow = src + static_cast<size_t>(r) * lat_dim;
+        bf16 *drow = d_ring_all + ((static_cast<size_t>(sl) * 5u + static_cast<size_t>(dl)) *
+                                       static_cast<size_t>(ring_cap) +
+                                   static_cast<size_t>(ridx)) *
+                                      static_cast<size_t>(lat_dim);
+        for (int d = tid; d < lat_dim; d += kWg) {
+          drow[d] = bf16(srow[d]);
+        }
+      });
+}
+
+// Graph-capturable RoPE + draft latent pack reading block_pos0 from d_meta[0]!
+void gpu_rope_and_pack_draft_meta(sycl::queue &q, int B, int n_heads, int qk_nope, int qk_rope,
+                                  int kv_lora, const int32_t *d_meta, float theta,
+                                  float *q_st, const float *c_d, const float *k_pe_in, float *lat_d) {
+  const int qk_dim = qk_nope + qk_rope;
+  const int lat_dim = kv_lora + qk_rope;
+  const size_t total = static_cast<size_t>(B) * (n_heads + 1) * (qk_rope / 2);
+  constexpr size_t kWg = 256;
+  const size_t gsz = ((total + kWg - 1) / kWg) * kWg;
+  q.parallel_for<DflyRopeMetaK>(sycl::nd_range<1>(gsz, kWg), [=](sycl::nd_item<1> it) {
+    const size_t gid = it.get_global_id(0);
+    if (gid >= total) return;
+    const int pos0 = d_meta[0];
+    const int half = qk_rope / 2;
+    const int pair = static_cast<int>(gid % static_cast<size_t>(half));
+    const int bh = static_cast<int>(gid / static_cast<size_t>(half));
+    const int b = bh / (n_heads + 1);
+    const int h = bh - b * (n_heads + 1);
+    const float inv_f = 1.0f / sycl::pow(theta, static_cast<float>(2 * pair) / static_cast<float>(qk_rope));
+    const float ang = static_cast<float>(pos0 + b) * inv_f;
+    const float cs = sycl::cos(ang);
+    const float sn = sycl::sin(ang);
+    if (h < n_heads) {
+      float *qp = q_st + (static_cast<size_t>(b) * n_heads + h) * qk_dim + qk_nope;
+      const float x0 = qp[2 * pair];
+      const float x1 = qp[2 * pair + 1];
+      qp[2 * pair] = x0 * cs - x1 * sn;
+      qp[2 * pair + 1] = x1 * cs + x0 * sn;
+    } else {
+      const float *kp = k_pe_in + static_cast<size_t>(b) * lat_dim + kv_lora;
+      float *dp = lat_d + static_cast<size_t>(b) * lat_dim + kv_lora;
+      const float x0 = kp[2 * pair];
+      const float x1 = kp[2 * pair + 1];
+      dp[2 * pair] = x0 * cs - x1 * sn;
+      dp[2 * pair + 1] = x1 * cs + x0 * sn;
+      for (int c = pair; c < kv_lora; c += half) {
+        lat_d[static_cast<size_t>(b) * lat_dim + c] = c_d[static_cast<size_t>(b) * kv_lora + c];
+      }
+    }
+  });
+}
+
+// Graph-capturable O(1) resident Card-0 BF16 KV ring absorbed MLA attention (16 sinks + recent <= ring_cap-24)!
+void gpu_absorbed_mla_attn_ring_bf16(sycl::queue &q, int B, int n_heads, int kv_lora, int qk_rope,
+                                     int layer_idx, int ring_cap, bool causal, float scale,
+                                     const int32_t *d_meta, const float *q_abs, const bf16 *d_ring_all,
+                                     const float *draft_lat, const float *sinks, float *lat_out) {
+  if (kv_lora != 512) dfail("gpu_absorbed_mla_attn_ring_bf16 requires kv_lora == 512");
+  const int lat_dim = kv_lora + qk_rope;
+  const int sink = Hy41Dfly21Drafter::kRingSink;
+  const int win = ring_cap - sink;
+  const int max_active = ring_cap - Hy41Dfly21Drafter::kRingMargin;
+  constexpr int L = 16;
+  constexpr int kBhPerWg = 8;
+  constexpr size_t kWg = L * kBhPerWg;
+  const size_t n_bh = static_cast<size_t>(B) * n_heads;
+  const size_t n_wgs = (n_bh + kBhPerWg - 1) / kBhPerWg;
+  q.parallel_for<DflyAbsorbedAttnRingK>(
+      sycl::nd_range<1>(n_wgs * kWg, kWg),
+      [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        const size_t bh = it.get_global_id(0) / L;
+        const int lane = static_cast<int>(it.get_global_id(0)) & (L - 1);
+        auto sg = it.get_sub_group();
+        if (bh >= n_bh) return;
+        const int ctx_len = d_meta[1];
+        const int slot = d_meta[2];
+        const int n_ctx = (ctx_len <= max_active) ? ctx_len : max_active;
+        const int recent_start = ctx_len - (max_active - sink);
+        const bf16 *ring_layer = d_ring_all + (static_cast<size_t>(slot) * 5u + static_cast<size_t>(layer_idx)) *
+                                                  static_cast<size_t>(ring_cap) * static_cast<size_t>(lat_dim);
+
+        const int b = static_cast<int>(bh / static_cast<size_t>(n_heads));
+        const int h = static_cast<int>(bh - static_cast<size_t>(b) * static_cast<size_t>(n_heads));
+        const float *qrow = q_abs + bh * static_cast<size_t>(lat_dim);
+
+        float m_run = sinks[h];
+        float l_run = 1.0f;
+        float acc[32];
+        for (int i = 0; i < 32; ++i) acc[i] = 0.0f;
+
+        const int draft_end = causal ? (b + 1) : B;
+        const int total_k = n_ctx + draft_end;
+        for (int ki = 0; ki < total_k; ++ki) {
+          float dot = 0.0f;
+          if (ki < n_ctx) {
+            const int p = (ctx_len <= max_active || ki < sink) ? ki : (recent_start + (ki - sink));
+            const int ridx = (p < sink) ? p : (sink + ((p - sink) % win));
+            const bf16 *krow = ring_layer + static_cast<size_t>(ridx) * static_cast<size_t>(lat_dim);
+            for (int d = lane; d < lat_dim; d += L) dot += qrow[d] * static_cast<float>(krow[d]);
+            const float sc = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * scale;
+            const float m_new = sycl::fmax(m_run, sc);
+            const float alpha = sycl::native::exp(m_run - m_new);
+            const float pv = sycl::native::exp(sc - m_new);
+            l_run = l_run * alpha + pv;
+            m_run = m_new;
+            for (int i = 0; i < 32; ++i) {
+              acc[i] = acc[i] * alpha + pv * static_cast<float>(krow[i * L + lane]);
+            }
+          } else {
+            const float *krow = draft_lat + static_cast<size_t>(ki - n_ctx) * static_cast<size_t>(lat_dim);
+            for (int d = lane; d < lat_dim; d += L) dot += qrow[d] * krow[d];
+            const float sc = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * scale;
+            const float m_new = sycl::fmax(m_run, sc);
+            const float alpha = sycl::native::exp(m_run - m_new);
+            const float pv = sycl::native::exp(sc - m_new);
+            l_run = l_run * alpha + pv;
+            m_run = m_new;
+            for (int i = 0; i < 32; ++i) {
+              acc[i] = acc[i] * alpha + pv * krow[i * L + lane];
+            }
+          }
+        }
+        const float inv_l = 1.0f / (l_run + 1e-30f);
+        float *orow = lat_out + bh * static_cast<size_t>(kv_lora);
+        for (int i = 0; i < 32; ++i) orow[i * L + lane] = acc[i] * inv_l;
+      });
+}
+
+// GPU MTP fuse012 prep: RMSNorm(anchor_emb_bf16, enorm) || RMSNorm(h_tgt_bf16, hnorm) -> cat_eh [2*H]
+void gpu_mtp_cat_norm_bf16(sycl::queue &q, int H, float eps,
+                           const bf16 *anchor_emb, const float *enorm,
+                           const bf16 *h_tgt, const float *hnorm, float *cat_eh) {
+  constexpr int kWg = 256;
+  constexpr int kSg = 16;
+  constexpr int kNSg = kWg / kSg;
+  q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<float, 1> smem(sycl::range<1>(kNSg), h);
+    h.parallel_for<DflyMtpCatNormK>(
+        sycl::nd_range<1>(2 * kWg, kWg),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
+          const int grp = static_cast<int>(it.get_group(0));
+          const int tid = static_cast<int>(it.get_local_id(0));
+          const int sg_id = tid >> 4;
+          const int lane = tid & 15;
+          auto sg = it.get_sub_group();
+          const bf16 *src = (grp == 0) ? anchor_emb : h_tgt;
+          const float *w = (grp == 0) ? enorm : hnorm;
+          float *dst = cat_eh + static_cast<size_t>(grp) * H;
+          float ss = 0.0f;
+          for (int i = tid; i < H; i += kWg) {
+            const float v = static_cast<float>(src[i]);
+            ss += v * v;
+          }
+          ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+          if (lane == 0) smem[sg_id] = ss;
+          sycl::group_barrier(it.get_group());
+          float tot = (lane < kNSg) ? smem[lane] : 0.0f;
+          tot = sycl::reduce_over_group(sg, tot, sycl::plus<float>());
+          const float inv = sycl::rsqrt(tot / static_cast<float>(H) + eps);
+          for (int i = tid; i < H; i += kWg) {
+            dst[i] = static_cast<float>(src[i]) * inv * w[i];
+          }
+        });
+  });
+}
+
+// GPU MTP scatter fuse012: fills d_h [B, H] from anchor_emb, mask_emb, f_mtp, gate/gate1/gate2
+void gpu_mtp_scatter_fuse(sycl::queue &q, int B, int H, bool use_fuse012,
+                          const bf16 *anchor_emb, const bf16 *mask_emb, const float *f_mtp,
+                          const float *gate, const float *gate1, const float *gate2, float *d_h) {
+  constexpr size_t kWg = 256;
+  const size_t total = static_cast<size_t>(B) * static_cast<size_t>(H);
+  const size_t gsz = ((total + kWg - 1) / kWg) * kWg;
+  q.parallel_for<DflyMtpScatterK>(sycl::nd_range<1>(gsz, kWg), [=](sycl::nd_item<1> it) {
+    const size_t gid = it.get_global_id(0);
+    if (gid >= total) return;
+    const int s = static_cast<int>(gid / static_cast<size_t>(H));
+    const int d = static_cast<int>(gid - static_cast<size_t>(s) * static_cast<size_t>(H));
+    if (s == 0) {
+      d_h[gid] = static_cast<float>(anchor_emb[d]) + gate[d] * f_mtp[d];
+    } else if (use_fuse012 && s == 1) {
+      d_h[gid] = static_cast<float>(mask_emb[d]) + gate1[d] * f_mtp[d];
+    } else if (use_fuse012 && s == 2) {
+      d_h[gid] = static_cast<float>(mask_emb[d]) + gate2[d] * f_mtp[d];
+    } else {
+      d_h[gid] = static_cast<float>(mask_emb[d]);
+    }
+  });
+}
+
+// GPU Logit Correction cat-norm: RMSNorm(hf_k f32, lc_hnorm) || RMSNorm(prev_emb bf16, lc_enorm) -> d_lc_cat[2*H]
+void gpu_lc_cat_norm(sycl::queue &q, int H, float eps,
+                     const float *hf_k, const float *lc_hnorm,
+                     const bf16 *prev_emb_bf16, const float *lc_enorm, float *d_lc_cat) {
+  constexpr int kWg = 256;
+  constexpr int kSg = 16;
+  constexpr int kNSg = kWg / kSg;
+  q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<float, 1> smem(sycl::range<1>(kNSg), h);
+    h.parallel_for<DflyLcCatNormK>(
+        sycl::nd_range<1>(2 * kWg, kWg),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
+          const int grp = static_cast<int>(it.get_group(0));
+          const int tid = static_cast<int>(it.get_local_id(0));
+          const int sg_id = tid >> 4;
+          const int lane = tid & 15;
+          auto sg = it.get_sub_group();
+          float ss = 0.0f;
+          if (grp == 0) {
+            for (int i = tid; i < H; i += kWg) ss += hf_k[i] * hf_k[i];
+          } else {
+            for (int i = tid; i < H; i += kWg) {
+              const float v = static_cast<float>(prev_emb_bf16[i]);
+              ss += v * v;
+            }
+          }
+          ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+          if (lane == 0) smem[sg_id] = ss;
+          sycl::group_barrier(it.get_group());
+          float tot = (lane < kNSg) ? smem[lane] : 0.0f;
+          tot = sycl::reduce_over_group(sg, tot, sycl::plus<float>());
+          const float inv = sycl::rsqrt(tot / static_cast<float>(H) + eps);
+          float *dst = d_lc_cat + static_cast<size_t>(grp) * H;
+          if (grp == 0) {
+            for (int i = tid; i < H; i += kWg) dst[i] = hf_k[i] * inv * lc_hnorm[i];
+          } else {
+            for (int i = tid; i < H; i += kWg) dst[i] = static_cast<float>(prev_emb_bf16[i]) * inv * lc_enorm[i];
+          }
+        });
+  });
+}
+
+// GPU confidence head dot product: conf_b + dot(conf_w[:H], hf_k) + dot(conf_w[H:], lc_z) -> d_conf_out[0]
+void gpu_conf_logit(sycl::queue &q, int H, int lc_rank, float conf_b,
+                    const float *conf_w, const float *hf_k, const float *lc_z, float *d_conf_out) {
+  constexpr int kWg = 256;
+  constexpr int kSg = 16;
+  constexpr int kNSg = kWg / kSg;
+  q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<float, 1> smem(sycl::range<1>(kNSg), h);
+    h.parallel_for<DflyConfLogitK>(
+        sycl::nd_range<1>(kWg, kWg),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
+          const int tid = static_cast<int>(it.get_local_id(0));
+          const int sg_id = tid >> 4;
+          const int lane = tid & 15;
+          auto sg = it.get_sub_group();
+          float s = 0.0f;
+          for (int i = tid; i < H; i += kWg) s += conf_w[i] * hf_k[i];
+          for (int i = tid; i < lc_rank; i += kWg) s += conf_w[H + i] * lc_z[i];
+          s = sycl::reduce_over_group(sg, s, sycl::plus<float>());
+          if (lane == 0) smem[sg_id] = s;
+          sycl::group_barrier(it.get_group());
+          float tot = (lane < kNSg) ? smem[lane] : 0.0f;
+          tot = sycl::reduce_over_group(sg, tot, sycl::plus<float>());
+          if (tid == 0) d_conf_out[0] = conf_b + tot;
+        });
+  });
+}
 
 void gpu_rmsnorm(sycl::queue &q, const float *x, const float *w, int rows, int dim, float eps, float *y) {
-  constexpr int L = 16;
-  q.parallel_for<DflyRmsNormK>(
-      sycl::nd_range<1>(static_cast<size_t>(rows) * L, L),
-      [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-        const int r = static_cast<int>(it.get_group(0));
-        const int lane = static_cast<int>(it.get_local_id(0));
-        auto sg = it.get_sub_group();
-        const float *xr = x + static_cast<size_t>(r) * dim;
-        float *yr = y + static_cast<size_t>(r) * dim;
-        float s = 0.0f;
-        for (int c = lane; c < dim; c += L) s += xr[c] * xr[c];
-        const float ss = sycl::reduce_over_group(sg, s, sycl::plus<float>());
-        const float inv = sycl::rsqrt(ss / static_cast<float>(dim) + eps);
-        for (int c = lane; c < dim; c += L) yr[c] = xr[c] * inv * w[c];
-      });
+  constexpr int kWg = 256;
+  constexpr int kSg = 16;
+  constexpr int kNSg = kWg / kSg;
+  q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<float, 1> smem(sycl::range<1>(kNSg), h);
+    h.parallel_for<DflyRmsNormK>(
+        sycl::nd_range<1>(static_cast<size_t>(rows) * kWg, kWg),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
+          const int r = static_cast<int>(it.get_group(0));
+          const int tid = static_cast<int>(it.get_local_id(0));
+          const int sg_id = tid >> 4;
+          const int lane = tid & 15;
+          auto sg = it.get_sub_group();
+          const float *xr = x + static_cast<size_t>(r) * dim;
+          float *yr = y + static_cast<size_t>(r) * dim;
+          float s = 0.0f;
+          for (int c = tid; c < dim; c += kWg) s += xr[c] * xr[c];
+          s = sycl::reduce_over_group(sg, s, sycl::plus<float>());
+          if (lane == 0) smem[sg_id] = s;
+          sycl::group_barrier(it.get_group());
+          float tot = (lane < kNSg) ? smem[lane] : 0.0f;
+          tot = sycl::reduce_over_group(sg, tot, sycl::plus<float>());
+          const float inv = sycl::rsqrt(tot / static_cast<float>(dim) + eps);
+          for (int c = tid; c < dim; c += kWg) yr[c] = xr[c] * inv * w[c];
+        });
+  });
 }
 
 void gpu_rmsnorm_strided(sycl::queue &q, const float *x, int x_stride, const float *w, int rows, int dim,
@@ -722,7 +1256,7 @@ void gpu_absorbed_mla_attn(sycl::queue &q, int B, int n_heads, int kv_lora, int 
 }
 
 // Project lat_out [B, H, 512] * W_vc^T [H, 256, 512] * sigmoid(gate_s [B, H*256]) -> attn_o [B, H*256]
-void gpu_proj_v_gate(sycl::queue &q, int B, int n_heads, int qk_nope, int v_dim, int kv_lora,
+[[maybe_unused]] void gpu_proj_v_gate(sycl::queue &q, int B, int n_heads, int qk_nope, int v_dim, int kv_lora,
                      const float *lat_out, const bf16 *kv_b, const float *gate_s, float *attn_o) {
   const int kvb_h_stride = (qk_nope + v_dim) * kv_lora;
   constexpr int L = 16;
@@ -838,6 +1372,8 @@ struct Fp8Linear {
   int n = 0, k = 0;
   uint8_t *d_q = nullptr;
   bf16 *d_sc = nullptr;
+  int8_t *d_vnni_w = nullptr;
+  bf16 *d_vnni_sc = nullptr;
   std::vector<uint8_t> h_q;
   std::vector<uint16_t> h_sc;
 };
@@ -853,6 +1389,8 @@ struct Int4Linear {
 struct Bf16Linear {
   int n = 0, k = 0;
   bf16 *d_w = nullptr;
+  int8_t *d_vnni_w = nullptr;
+  bf16 *d_vnni_sc = nullptr;
   std::vector<uint16_t> h_w;
 };
 
@@ -866,9 +1404,19 @@ struct DflyLayerWeights {
   std::vector<float> h_in_norm, h_post_attn_norm, h_q_a_norm, h_kv_a_norm, h_post_proj_norm, h_sinks;
 
   Bf16Linear q_a_proj, kv_a_proj, kv_b_proj;
+  bf16 *d_wkc_t = nullptr;  // pre-transposed [H, kv_lora, qk_nope] BF16 for 100% coalesced multi-row absorb_q!
   Fp8Linear q_b_proj, linear_gate, o_proj;
   Fp8Linear mlp_gate, mlp_up, mlp_down;
 };
+
+inline uint16_t dfly_f32_to_bf16_rne(float f) {
+  uint32_t u = 0;
+  std::memcpy(&u, &f, 4);
+  if ((u & 0x7FFFFFFFu) > 0x7F800000u) return static_cast<uint16_t>((u >> 16) | 0x0040u);
+  const uint32_t lsb = (u >> 16) & 1u;
+  u += 0x7FFFu + lsb;
+  return static_cast<uint16_t>(u >> 16);
+}
 
 }  // namespace
 
@@ -952,23 +1500,43 @@ struct Hy41Dfly21Drafter::Impl {
   int threads = 16;
   std::mutex mu;
 
-  // MTP fuse012 (kept on host FP32 — tiny 1-row op at block start!)
+  // MTP fuse012 (GPU-resident when !cpu_mode -> 0 CPU thread spawns/step!)
   std::vector<float> mtp_enorm, mtp_hnorm, mtp_gate, mtp_gate1, mtp_gate2;
+  float *d_mtp_enorm = nullptr, *d_mtp_hnorm = nullptr;
+  float *d_mtp_gate = nullptr, *d_mtp_gate1 = nullptr, *d_mtp_gate2 = nullptr;
   Bf16Linear mtp_eh_proj;
 
   // 5 Decoder layers
   std::vector<DflyLayerWeights> layers;
 
-  // Final norm + private FP8 lm_head
+  // Final norm + private FP8/Q8-XMX lm_head
   float *d_final_norm = nullptr;
   std::vector<float> h_final_norm;
   Fp8Linear lm_head;
 
-  // Logit correction (INT4-g128) + Confidence head (tiny [1, 3200] kept on host FP32!)
+  // Logit correction (INT4-g128) + Confidence head (GPU-resident when !cpu_mode -> 0 host RMSNorm!)
   std::vector<float> lc_hnorm, lc_enorm, lc_slot_scale;
+  float *d_lc_hnorm = nullptr, *d_lc_enorm = nullptr;
   Int4Linear lc_gate, lc_up, lc_down, lc_out;
   std::vector<float> conf_w;
+  float *d_conf_w = nullptr;
   float conf_b = 0.0f;
+
+  // Resident Card-0 BF16 KV Ring [ring_slots, 5, ring_cap, 576] + graph metadata + persistent SYCL graphs
+  int ring_slots = 0;
+  int ring_cap = 0;
+  bf16 *d_ring_all = nullptr;
+  int32_t *d_meta = nullptr;           // [4]: {block_pos0, ctx_len, slot, 0}
+  bf16 *d_anchor_emb = nullptr;        // [H]
+  bf16 *d_mask_emb = nullptr;          // [H]
+  bool mask_emb_uploaded = false;
+  bf16 *d_h_tgt_scratch = nullptr;     // [H]
+  float *d_mtp_cat = nullptr;          // [2 * H]
+  float *d_mtp_f = nullptr;            // [H]
+  bf16 *d_prev_emb = nullptr;          // [H]
+  float *d_conf_out = nullptr;         // [1]
+  std::map<int, ExecGraph> resident_graphs;  // keyed by lm_rows (1..7)
+  bool resident_graph_failed = false;
 
   // Owned static GPU buffers & persistent GPU scratch
   std::vector<void *> gpu_ptrs;
@@ -1062,8 +1630,115 @@ struct Hy41Dfly21Drafter::Impl {
     }
   }
 
+  void pack_and_upload_q8_vnni_from_bf16(int N, int K, const uint16_t *src_bf16, int8_t *&d_w, bf16 *&d_sc) {
+    const int ng = K / 32;
+    const int ntiles = N / 16;
+    std::vector<int8_t> q8_vnni(static_cast<size_t>(N) * static_cast<size_t>(K));
+    std::vector<uint16_t> sc_vnni(static_cast<size_t>(N) * static_cast<size_t>(ng));
+    cpu_parallel_for(ng, threads, [&](int g0, int g1) {
+      for (int g = g0; g < g1; ++g) {
+        for (int t = 0; t < ntiles; ++t) {
+          const size_t blk = static_cast<size_t>(g) * static_cast<size_t>(ntiles) + static_cast<size_t>(t);
+          uint16_t *sdst = sc_vnni.data() + blk * 16u;
+          int8_t *bdst0 = q8_vnni.data() + blk * 512u;
+          int8_t *bdst1 = bdst0 + 256u;
+          for (int lane = 0; lane < 16; ++lane) {
+            const int r = t * 16 + lane;
+            const uint16_t *sg = src_bf16 + static_cast<size_t>(r) * static_cast<size_t>(K) + static_cast<size_t>(g) * 32u;
+            float vals[32];
+            float am = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+              const float fv = bf16_bits_to_f32(sg[i]);
+              vals[i] = fv;
+              const float af = std::fabs(fv);
+              if (af > am) am = af;
+            }
+            const float sv = (am > 1e-12f) ? (am / 127.0f) : 1.0f;
+            const uint16_t sb = dfly_f32_to_bf16_rne(sv);
+            sdst[lane] = sb;
+            const float inv = (am > 1e-12f) ? (1.0f / bf16_bits_to_f32(sb)) : 0.0f;
+            int8_t qv[32];
+            for (int i = 0; i < 32; ++i) {
+              int iv = static_cast<int>(std::lrintf(vals[i] * inv));
+              if (iv > 127) iv = 127;
+              if (iv < -127) iv = -127;
+              qv[i] = static_cast<int8_t>(iv);
+            }
+            for (int kp = 0; kp < 8; ++kp) {
+              bdst0[kp * 32 + lane * 2 + 0] = qv[kp * 2 + 0];
+              bdst0[kp * 32 + lane * 2 + 1] = qv[kp * 2 + 1];
+              bdst1[kp * 32 + lane * 2 + 0] = qv[16 + kp * 2 + 0];
+              bdst1[kp * 32 + lane * 2 + 1] = qv[16 + kp * 2 + 1];
+            }
+          }
+        }
+      }
+    });
+    d_w = alloc_gpu<int8_t>(q8_vnni.size());
+    d_sc = alloc_gpu<bf16>(sc_vnni.size());
+    gpu_q->memcpy(d_w, q8_vnni.data(), q8_vnni.size());
+    gpu_q->memcpy(d_sc, sc_vnni.data(), sc_vnni.size() * sizeof(uint16_t));
+    gpu_q->wait();
+  }
+
+  void pack_and_upload_q8_vnni_from_fp8(int N, int K, const uint8_t *qraw, const uint16_t *sraw,
+                                        int8_t *&d_w, bf16 *&d_sc) {
+    const auto &lut = fp8_lut();
+    const int n_kb = (K + 127) / 128;
+    const int ng = K / 32;
+    const int ntiles = N / 16;
+    std::vector<int8_t> q8_vnni(static_cast<size_t>(N) * static_cast<size_t>(K));
+    std::vector<uint16_t> sc_vnni(static_cast<size_t>(N) * static_cast<size_t>(ng));
+    cpu_parallel_for(ng, threads, [&](int g0, int g1) {
+      for (int g = g0; g < g1; ++g) {
+        const int bg = (g * 32) / 128;
+        for (int t = 0; t < ntiles; ++t) {
+          const size_t blk = static_cast<size_t>(g) * static_cast<size_t>(ntiles) + static_cast<size_t>(t);
+          uint16_t *sdst = sc_vnni.data() + blk * 16u;
+          int8_t *bdst0 = q8_vnni.data() + blk * 512u;
+          int8_t *bdst1 = bdst0 + 256u;
+          for (int lane = 0; lane < 16; ++lane) {
+            const int r = t * 16 + lane;
+            const float bsc = bf16_bits_to_f32(sraw[static_cast<size_t>(r / 128) * n_kb + bg]);
+            const uint8_t *qr = qraw + static_cast<size_t>(r) * static_cast<size_t>(K) + static_cast<size_t>(g) * 32u;
+            float vals[32];
+            float am = 0.0f;
+            for (int i = 0; i < 32; ++i) {
+              const float fv = lut[qr[i]] * bsc;
+              vals[i] = fv;
+              const float af = std::fabs(fv);
+              if (af > am) am = af;
+            }
+            const float sv = (am > 1e-12f) ? (am / 127.0f) : 1.0f;
+            const uint16_t sb = dfly_f32_to_bf16_rne(sv);
+            sdst[lane] = sb;
+            const float inv = (am > 1e-12f) ? (1.0f / bf16_bits_to_f32(sb)) : 0.0f;
+            int8_t qv[32];
+            for (int i = 0; i < 32; ++i) {
+              int iv = static_cast<int>(std::lrintf(vals[i] * inv));
+              if (iv > 127) iv = 127;
+              if (iv < -127) iv = -127;
+              qv[i] = static_cast<int8_t>(iv);
+            }
+            for (int kp = 0; kp < 8; ++kp) {
+              bdst0[kp * 32 + lane * 2 + 0] = qv[kp * 2 + 0];
+              bdst0[kp * 32 + lane * 2 + 1] = qv[kp * 2 + 1];
+              bdst1[kp * 32 + lane * 2 + 0] = qv[16 + kp * 2 + 0];
+              bdst1[kp * 32 + lane * 2 + 1] = qv[16 + kp * 2 + 1];
+            }
+          }
+        }
+      }
+    });
+    d_w = alloc_gpu<int8_t>(q8_vnni.size());
+    d_sc = alloc_gpu<bf16>(sc_vnni.size());
+    gpu_q->memcpy(d_w, q8_vnni.data(), q8_vnni.size());
+    gpu_q->memcpy(d_sc, sc_vnni.data(), sc_vnni.size() * sizeof(uint16_t));
+    gpu_q->wait();
+  }
+
   void load_bf16_lin(const StFile &sf, const std::string &name, int exp_n, int exp_k,
-                     Bf16Linear &dst, bool upload_gpu) {
+                     Bf16Linear &dst, bool upload_gpu, bool pack_vnni = false, bool keep_host = false) {
     const auto &e = sf.at(name);
     if (e.shape.size() != 2 || e.shape[0] != exp_n || e.shape[1] != exp_k)
       dfail("BF16 linear shape mismatch for " + name);
@@ -1072,8 +1747,16 @@ struct Hy41Dfly21Drafter::Impl {
     auto u16 = sf.read_bf16_u16(name);
     ++stats.bf16_tensors;
     if (upload_gpu && !stats.cpu_mode) {
-      dst.d_w = alloc_gpu<bf16>(u16.size());
-      gpu_q->memcpy(dst.d_w, u16.data(), u16.size() * sizeof(uint16_t)).wait();
+      if (pack_vnni && (exp_n % 16) == 0 && (exp_k % 32) == 0) {
+        pack_and_upload_q8_vnni_from_bf16(exp_n, exp_k, u16.data(), dst.d_vnni_w, dst.d_vnni_sc);
+      } else {
+        dst.d_w = alloc_gpu<bf16>(u16.size());
+        gpu_q->memcpy(dst.d_w, u16.data(), u16.size() * sizeof(uint16_t)).wait();
+      }
+      if (keep_host) {
+        dst.h_w = std::move(u16);
+        stats.host_bytes += dst.h_w.size() * sizeof(uint16_t);
+      }
     } else {
       dst.h_w = std::move(u16);
       stats.host_bytes += dst.h_w.size() * sizeof(uint16_t);
@@ -1097,10 +1780,14 @@ struct Hy41Dfly21Drafter::Impl {
     auto sraw = sf.read_bf16_u16(base + ".weight_scale");
     ++stats.fp8_tensors;
     if (!stats.cpu_mode) {
-      dst.d_q = alloc_gpu<uint8_t>(qraw.size());
-      dst.d_sc = alloc_gpu<bf16>(sraw.size());
-      gpu_q->memcpy(dst.d_q, qraw.data(), qraw.size()).wait();
-      gpu_q->memcpy(dst.d_sc, sraw.data(), sraw.size() * sizeof(uint16_t)).wait();
+      if ((exp_n % 16) == 0 && (exp_k % 32) == 0) {
+        pack_and_upload_q8_vnni_from_fp8(exp_n, exp_k, qraw.data(), sraw.data(), dst.d_vnni_w, dst.d_vnni_sc);
+      } else {
+        dst.d_q = alloc_gpu<uint8_t>(qraw.size());
+        dst.d_sc = alloc_gpu<bf16>(sraw.size());
+        gpu_q->memcpy(dst.d_q, qraw.data(), qraw.size()).wait();
+        gpu_q->memcpy(dst.d_sc, sraw.data(), sraw.size() * sizeof(uint16_t)).wait();
+      }
     } else {
       dst.h_q = std::move(qraw);
       dst.h_sc = std::move(sraw);
@@ -1419,31 +2106,41 @@ struct Hy41Dfly21Drafter::Impl {
         gpu_q->memcpy(d_sp_idx, ctx.sparse_indices[l], static_cast<size_t>(n_sel) * sizeof(int32_t));
       }
 
-      gpu_rmsnorm(*gpu_q, d_h, L.d_in_norm, B, H, cfg.rms_norm_eps, d_hn);
-      gpu_gemm_fp8_block128(*gpu_q, B, nh * vd, H, d_hn, L.linear_gate.d_q, L.linear_gate.d_sc, d_fp8_lut, d_gate);
-      gpu_gemm_bf16(*gpu_q, B, ql, H, d_hn, L.q_a_proj.d_w, d_qa);
-      gpu_rmsnorm(*gpu_q, d_qa, L.d_q_a_norm, B, ql, cfg.rms_norm_eps, d_qan);
-      gpu_gemm_fp8_block128(*gpu_q, B, nh * qkd, ql, d_qan, L.q_b_proj.d_q, L.q_b_proj.d_sc, d_fp8_lut, d_q);
+      auto lin_fp8 = [&](int m, const Fp8Linear &W, const float *x, float *y, bool stream_l2) {
+        if (W.d_vnni_w) gpu_gemm_q8_vnni_xmx(*gpu_q, m, W.n, W.k, x, W.d_vnni_w, W.d_vnni_sc, y, stream_l2);
+        else gpu_gemm_fp8_block128(*gpu_q, m, W.n, W.k, x, W.d_q, W.d_sc, d_fp8_lut, y);
+      };
+      auto lin_bf16 = [&](int m, const Bf16Linear &W, const float *x, float *y, bool stream_l2) {
+        if (W.d_vnni_w) gpu_gemm_q8_vnni_xmx(*gpu_q, m, W.n, W.k, x, W.d_vnni_w, W.d_vnni_sc, y, stream_l2);
+        else gpu_gemm_bf16(*gpu_q, m, W.n, W.k, x, W.d_w, y);
+      };
 
-      gpu_gemm_bf16(*gpu_q, B, ldim, H, d_hn, L.kv_a_proj.d_w, d_kva);
+      gpu_rmsnorm(*gpu_q, d_h, L.d_in_norm, B, H, cfg.rms_norm_eps, d_hn);
+      lin_fp8(B, L.linear_gate, d_hn, d_gate, true);
+      lin_bf16(B, L.q_a_proj, d_hn, d_qa, true);
+      gpu_rmsnorm(*gpu_q, d_qa, L.d_q_a_norm, B, ql, cfg.rms_norm_eps, d_qan);
+      lin_fp8(B, L.q_b_proj, d_qan, d_q, true);
+
+      lin_bf16(B, L.kv_a_proj, d_hn, d_kva, true);
       gpu_rmsnorm_strided(*gpu_q, d_kva, ldim, L.d_kv_a_norm, B, kvl, cfg.rms_norm_eps, d_cd);
       gpu_rope_and_pack_draft(*gpu_q, B, nh, qkn, qkr, kvl, block_pos0, cfg.rope_theta, d_q, d_cd, d_kva, d_lat_d);
 
-      gpu_absorb_q(*gpu_q, B, nh, qkn, qkr, kvl, vd, d_q, L.kv_b_proj.d_w, d_q_abs);
+      if (L.d_wkc_t) gpu_absorb_q_fast(*gpu_q, B, nh, qkn, qkr, kvl, d_q, L.d_wkc_t, d_q_abs);
+      else gpu_absorb_q(*gpu_q, B, nh, qkn, qkr, kvl, vd, d_q, L.kv_b_proj.d_w, d_q_abs);
       gpu_absorbed_mla_attn(*gpu_q, B, nh, kvl, qkr, n_sel, cfg.attn_causal, attn_scale, d_q_abs,
                             d_ctx_lat, (ctx.sparse_indices[l] && ctx.n_sel[l] > 0) ? d_sp_idx : nullptr,
                             d_lat_d, L.d_sinks, d_lat_out);
-      gpu_proj_v_gate(*gpu_q, B, nh, qkn, vd, kvl, d_lat_out, L.kv_b_proj.d_w, d_gate, d_attn_o);
-      gpu_gemm_fp8_block128(*gpu_q, B, H, nh * vd, d_attn_o, L.o_proj.d_q, L.o_proj.d_sc, d_fp8_lut, d_o);
+      gpu_proj_v_gate_fast(*gpu_q, B, nh, qkn, vd, kvl, d_lat_out, L.kv_b_proj.d_w, d_gate, d_attn_o);
+      lin_fp8(B, L.o_proj, d_attn_o, d_o, true);
       gpu_rmsnorm(*gpu_q, d_o, L.d_post_proj_norm, B, H, cfg.rms_norm_eps, d_on);
       gpu_add_inplace(*gpu_q, static_cast<size_t>(B) * H, d_h, d_on);
 
       // Dense SwiGLU MLP
       gpu_rmsnorm(*gpu_q, d_h, L.d_post_attn_norm, B, H, cfg.rms_norm_eps, d_hn);
-      gpu_gemm_fp8_block128(*gpu_q, B, I, H, d_hn, L.mlp_gate.d_q, L.mlp_gate.d_sc, d_fp8_lut, d_mg);
-      gpu_gemm_fp8_block128(*gpu_q, B, I, H, d_hn, L.mlp_up.d_q, L.mlp_up.d_sc, d_fp8_lut, d_mu);
+      lin_fp8(B, L.mlp_gate, d_hn, d_mg, true);
+      lin_fp8(B, L.mlp_up, d_hn, d_mu, true);
       gpu_silu_mul(*gpu_q, static_cast<size_t>(B) * I, d_mg, d_mu, d_mg);
-      gpu_gemm_fp8_block128(*gpu_q, B, H, I, d_mg, L.mlp_down.d_q, L.mlp_down.d_sc, d_fp8_lut, d_mo);
+      lin_fp8(B, L.mlp_down, d_mg, d_mo, true);
       gpu_add_inplace(*gpu_q, static_cast<size_t>(B) * H, d_h, d_mo);
 
       if (want_taps) {
@@ -1456,7 +2153,8 @@ struct Hy41Dfly21Drafter::Impl {
     // 3. Final norm + private FP8 lm_head
     gpu_rmsnorm(*gpu_q, d_h, d_final_norm, B, H, cfg.rms_norm_eps, d_hfinal);
     const int lm_rows = want_full_logits ? B : cfg.lc_num_slots;
-    gpu_gemm_fp8_block128(*gpu_q, lm_rows, V, H, d_hfinal, lm_head.d_q, lm_head.d_sc, d_fp8_lut, d_base_logits);
+    if (lm_head.d_vnni_w) gpu_gemm_q8_vnni_xmx(*gpu_q, lm_rows, V, H, d_hfinal, lm_head.d_vnni_w, lm_head.d_vnni_sc, d_base_logits, false);
+    else gpu_gemm_fp8_block128(*gpu_q, lm_rows, V, H, d_hfinal, lm_head.d_q, lm_head.d_sc, d_fp8_lut, d_base_logits);
 
     out.h_final.resize(static_cast<size_t>(B) * H);
     gpu_q->memcpy(out.h_final.data(), d_hfinal, out.h_final.size() * sizeof(float)).wait();
@@ -1515,6 +2213,158 @@ struct Hy41Dfly21Drafter::Impl {
       prev = tok_k;
     }
   }
+
+  void enqueue_resident_trunk_and_lm(int lm_rows) {
+    const int B = cfg.block_size;
+    const int H = cfg.hidden_size;
+    const int I = cfg.intermediate_size;
+    const int nh = cfg.num_heads;
+    const int ql = cfg.q_lora_rank;
+    const int kvl = cfg.kv_lora_rank;
+    const int qkn = cfg.qk_nope_head_dim;
+    const int qkr = cfg.qk_rope_head_dim;
+    const int qkd = cfg.qk_head_dim();
+    const int vd = cfg.v_head_dim;
+    const int ldim = cfg.latent_dim();
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(qkd));
+
+    auto lin_fp8 = [&](int m, const Fp8Linear &W, const float *x, float *y, bool stream_l2) {
+      if (W.d_vnni_w) gpu_gemm_q8_vnni_xmx(*gpu_q, m, W.n, W.k, x, W.d_vnni_w, W.d_vnni_sc, y, stream_l2);
+      else gpu_gemm_fp8_block128(*gpu_q, m, W.n, W.k, x, W.d_q, W.d_sc, d_fp8_lut, y);
+    };
+    auto lin_bf16 = [&](int m, const Bf16Linear &W, const float *x, float *y, bool stream_l2) {
+      if (W.d_vnni_w) gpu_gemm_q8_vnni_xmx(*gpu_q, m, W.n, W.k, x, W.d_vnni_w, W.d_vnni_sc, y, stream_l2);
+      else gpu_gemm_bf16(*gpu_q, m, W.n, W.k, x, W.d_w, y);
+    };
+
+    // 1. GPU MTP fuse012 (0 CPU thread spawns!)
+    gpu_mtp_cat_norm_bf16(*gpu_q, H, cfg.rms_norm_eps, d_anchor_emb, d_mtp_enorm, d_h_tgt_scratch, d_mtp_hnorm, d_mtp_cat);
+    lin_bf16(1, mtp_eh_proj, d_mtp_cat, d_mtp_f, true);
+    gpu_mtp_scatter_fuse(*gpu_q, B, H, cfg.use_mtp_fuse012, d_anchor_emb, d_mask_emb, d_mtp_f,
+                         d_mtp_gate, d_mtp_gate1, d_mtp_gate2, d_h);
+
+    // 2. 5 DFly2.1 XMX layers with O(1) resident Card-0 BF16 KV ring!
+    for (int l = 0; l < cfg.num_layers; ++l) {
+      const auto &L = layers[static_cast<size_t>(l)];
+      gpu_rmsnorm(*gpu_q, d_h, L.d_in_norm, B, H, cfg.rms_norm_eps, d_hn);
+      lin_fp8(B, L.linear_gate, d_hn, d_gate, true);
+      lin_bf16(B, L.q_a_proj, d_hn, d_qa, true);
+      gpu_rmsnorm(*gpu_q, d_qa, L.d_q_a_norm, B, ql, cfg.rms_norm_eps, d_qan);
+      lin_fp8(B, L.q_b_proj, d_qan, d_q, true);
+
+      lin_bf16(B, L.kv_a_proj, d_hn, d_kva, true);
+      gpu_rmsnorm_strided(*gpu_q, d_kva, ldim, L.d_kv_a_norm, B, kvl, cfg.rms_norm_eps, d_cd);
+      gpu_rope_and_pack_draft_meta(*gpu_q, B, nh, qkn, qkr, kvl, d_meta, cfg.rope_theta, d_q, d_cd, d_kva, d_lat_d);
+
+      gpu_absorb_q_fast(*gpu_q, B, nh, qkn, qkr, kvl, d_q, L.d_wkc_t, d_q_abs);
+      gpu_absorbed_mla_attn_ring_bf16(*gpu_q, B, nh, kvl, qkr, l, ring_cap, cfg.attn_causal, attn_scale,
+                                      d_meta, d_q_abs, d_ring_all, d_lat_d, L.d_sinks, d_lat_out);
+      gpu_proj_v_gate_fast(*gpu_q, B, nh, qkn, vd, kvl, d_lat_out, L.kv_b_proj.d_w, d_gate, d_attn_o);
+      lin_fp8(B, L.o_proj, d_attn_o, d_o, true);
+      gpu_rmsnorm(*gpu_q, d_o, L.d_post_proj_norm, B, H, cfg.rms_norm_eps, d_on);
+      gpu_add_inplace(*gpu_q, static_cast<size_t>(B) * H, d_h, d_on);
+
+      gpu_rmsnorm(*gpu_q, d_h, L.d_post_attn_norm, B, H, cfg.rms_norm_eps, d_hn);
+      lin_fp8(B, L.mlp_gate, d_hn, d_mg, true);
+      lin_fp8(B, L.mlp_up, d_hn, d_mu, true);
+      gpu_silu_mul(*gpu_q, static_cast<size_t>(B) * I, d_mg, d_mu, d_mg);
+      lin_fp8(B, L.mlp_down, d_mg, d_mo, true);
+      gpu_add_inplace(*gpu_q, static_cast<size_t>(B) * H, d_h, d_mo);
+    }
+
+    // 3. Final norm + lm_head over ONLY lm_rows (max_steps) instead of all 7!
+    gpu_rmsnorm(*gpu_q, d_h, d_final_norm, lm_rows, H, cfg.rms_norm_eps, d_hfinal);
+    lin_fp8(lm_rows, lm_head, d_hfinal, d_base_logits, false);
+  }
+
+  void run_resident_gpu(int slot, int32_t anchor_tok, int block_pos0, int ctx_len,
+                        const uint16_t *d_h_tgt_bf16, const uint16_t *embed_host_bf16, int vocab_size,
+                        int max_steps, float conf_cut, bool use_graph, Dfly21DraftOutput &out) {
+    const int H = cfg.hidden_size;
+    const int V = cfg.vocab_size;
+    const int n_steps = std::clamp(max_steps, 1, cfg.lc_num_slots);
+
+    if (!mask_emb_uploaded) {
+      const int mid = std::clamp(cfg.mask_token_id, 0, vocab_size - 1);
+      gpu_q->memcpy(d_mask_emb, embed_host_bf16 + static_cast<size_t>(mid) * H, static_cast<size_t>(H) * sizeof(uint16_t));
+      mask_emb_uploaded = true;
+    }
+
+    const int aid = std::clamp(anchor_tok, 0, vocab_size - 1);
+    const int32_t meta[4] = {block_pos0, ctx_len, slot, 0};
+    gpu_q->memcpy(d_anchor_emb, embed_host_bf16 + static_cast<size_t>(aid) * H, static_cast<size_t>(H) * sizeof(uint16_t));
+    gpu_q->memcpy(d_h_tgt_scratch, d_h_tgt_bf16, static_cast<size_t>(H) * sizeof(uint16_t));
+    gpu_q->memcpy(d_meta, meta, sizeof(meta));
+
+    bool ran_graph = false;
+    if (use_graph && !resident_graph_failed) {
+      auto it = resident_graphs.find(n_steps);
+      if (it == resident_graphs.end()) {
+        namespace sx = sycl::ext::oneapi::experimental;
+        sx::command_graph<sx::graph_state::modifiable> g(gpu_q->get_context(), gpu_q->get_device());
+        try {
+          g.begin_recording(*gpu_q);
+          enqueue_resident_trunk_and_lm(n_steps);
+          g.end_recording();
+          auto [ins, _] = resident_graphs.emplace(n_steps, g.finalize());
+          it = ins;
+        } catch (const std::exception &ex) {
+          try { g.end_recording(); } catch (...) {}
+          resident_graph_failed = true;
+          std::fprintf(stderr, "hy41 dfly21: warn: SYCL graph recording failed (%s); using direct path\n", ex.what());
+        }
+      }
+      if (!resident_graph_failed && it != resident_graphs.end()) {
+        gpu_q->ext_oneapi_graph(it->second);
+        ran_graph = true;
+      }
+    }
+    if (!ran_graph) {
+      enqueue_resident_trunk_and_lm(n_steps);
+    }
+
+    // 4. Early-stopped GPU autoregressive logit correction (only <= n_steps, breaks on conf_prob < conf_cut!)
+    out.draft_tokens.clear();
+    out.conf_logits.clear();
+    out.conf_probs.clear();
+    out.draft_tokens.reserve(static_cast<size_t>(n_steps));
+    out.conf_logits.reserve(static_cast<size_t>(n_steps));
+    out.conf_probs.reserve(static_cast<size_t>(n_steps));
+
+    int32_t prev = anchor_tok;
+    for (int k = 0; k < n_steps; ++k) {
+      const bf16 *prev_ptr = d_anchor_emb;
+      if (k > 0) {
+        const int pid = std::clamp(prev, 0, vocab_size - 1);
+        gpu_q->memcpy(d_prev_emb, embed_host_bf16 + static_cast<size_t>(pid) * H, static_cast<size_t>(H) * sizeof(uint16_t));
+        prev_ptr = d_prev_emb;
+      }
+      const float *hf_k = d_hfinal + static_cast<size_t>(k) * H;
+      gpu_lc_cat_norm(*gpu_q, H, cfg.rms_norm_eps, hf_k, d_lc_hnorm, prev_ptr, d_lc_enorm, d_lc_cat);
+      gpu_gemv_int4_g128(*gpu_q, cfg.lc_intermediate_size, 2 * H, d_lc_cat, lc_gate.d_pk, lc_gate.d_sc, d_lc_g);
+      gpu_gemv_int4_g128(*gpu_q, cfg.lc_intermediate_size, 2 * H, d_lc_cat, lc_up.d_pk, lc_up.d_sc, d_lc_u);
+      gpu_silu_mul(*gpu_q, static_cast<size_t>(cfg.lc_intermediate_size), d_lc_g, d_lc_u, d_lc_g);
+      gpu_gemv_int4_g128(*gpu_q, cfg.lc_rank, cfg.lc_intermediate_size, d_lc_g, lc_down.d_pk, lc_down.d_sc, d_lc_z);
+      gpu_lc_out_add(*gpu_q, V, d_lc_z, lc_out.d_pk, lc_out.d_sc,
+                     d_base_logits + static_cast<size_t>(k) * V, lc_slot_scale[static_cast<size_t>(k)],
+                     d_corr_logits);
+      gpu_argmax_f32(*gpu_q, d_corr_logits, V, d_am_v, d_am_i, d_am_out);
+      gpu_conf_logit(*gpu_q, H, cfg.lc_rank, conf_b, d_conf_w, hf_k, d_lc_z, d_conf_out);
+
+      int32_t tok_k = 0;
+      float clog = 0.0f;
+      gpu_q->memcpy(&tok_k, d_am_out, sizeof(int32_t));
+      gpu_q->memcpy(&clog, d_conf_out, sizeof(float));
+      gpu_q->wait();
+
+      const float cprob = 1.0f / (1.0f + std::exp(-clog));
+      out.draft_tokens.push_back(tok_k);
+      out.conf_logits.push_back(clog);
+      out.conf_probs.push_back(cprob);
+      if (k > 0 && conf_cut > 0.0f && cprob < conf_cut) break;
+      prev = tok_k;
+    }
+  }
 };
 
 // ---- Public Hy41Dfly21Drafter Methods -------------------------------------------------------------------------------
@@ -1552,14 +2402,13 @@ Hy41Dfly21Drafter::Hy41Dfly21Drafter(sycl::queue *gpu_q, const std::string &pack
   const int V = c.vocab_size;
   const std::string pfx = "model.dfly_layers.";
 
-  // 1. MTP fuse012 (host-resident — 1-row op per block)
-  float *dummy = nullptr;
-  impl_->load_f32_vec(sf, pfx + "mtp_fusion.enorm.weight", H, impl_->mtp_enorm, dummy, false);
-  impl_->load_f32_vec(sf, pfx + "mtp_fusion.hnorm.weight", H, impl_->mtp_hnorm, dummy, false);
-  impl_->load_f32_vec(sf, pfx + "mtp_fusion.gate", H, impl_->mtp_gate, dummy, false);
-  impl_->load_f32_vec(sf, pfx + "mtp_fusion.gate1", H, impl_->mtp_gate1, dummy, false);
-  impl_->load_f32_vec(sf, pfx + "mtp_fusion.gate2", H, impl_->mtp_gate2, dummy, false);
-  impl_->load_bf16_lin(sf, pfx + "mtp_fusion.eh_proj.weight", H, 2 * H, impl_->mtp_eh_proj, /*upload_gpu=*/false);
+  // 1. MTP fuse012 (GPU-resident + host fallback for legacy draft_block)
+  impl_->load_f32_vec(sf, pfx + "mtp_fusion.enorm.weight", H, impl_->mtp_enorm, impl_->d_mtp_enorm, true);
+  impl_->load_f32_vec(sf, pfx + "mtp_fusion.hnorm.weight", H, impl_->mtp_hnorm, impl_->d_mtp_hnorm, true);
+  impl_->load_f32_vec(sf, pfx + "mtp_fusion.gate", H, impl_->mtp_gate, impl_->d_mtp_gate, true);
+  impl_->load_f32_vec(sf, pfx + "mtp_fusion.gate1", H, impl_->mtp_gate1, impl_->d_mtp_gate1, true);
+  impl_->load_f32_vec(sf, pfx + "mtp_fusion.gate2", H, impl_->mtp_gate2, impl_->d_mtp_gate2, true);
+  impl_->load_bf16_lin(sf, pfx + "mtp_fusion.eh_proj.weight", H, 2 * H, impl_->mtp_eh_proj, true, /*pack_vnni=*/true, /*keep_host=*/true);
 
   // 2. 5 Decoder layers
   impl_->layers.resize(static_cast<size_t>(c.num_layers));
@@ -1573,9 +2422,26 @@ Hy41Dfly21Drafter::Hy41Dfly21Drafter(sycl::queue *gpu_q, const std::string &pack
     impl_->load_f32_vec(sf, lp + "self_attn.post_proj_norm.weight", H, L.h_post_proj_norm, L.d_post_proj_norm, true);
     impl_->load_f32_vec(sf, lp + "self_attn.learnable_sink_param", nh, L.h_sinks, L.d_sinks, true);
 
-    impl_->load_bf16_lin(sf, lp + "self_attn.q_a_proj.weight", ql, H, L.q_a_proj, true);
-    impl_->load_bf16_lin(sf, lp + "self_attn.kv_a_proj_with_mqa.weight", ldim, H, L.kv_a_proj, true);
-    impl_->load_bf16_lin(sf, lp + "self_attn.kv_b_proj.weight", nh * (qkn + vd), kvl, L.kv_b_proj, true);
+    impl_->load_bf16_lin(sf, lp + "self_attn.q_a_proj.weight", ql, H, L.q_a_proj, true, /*pack_vnni=*/true);
+    impl_->load_bf16_lin(sf, lp + "self_attn.kv_a_proj_with_mqa.weight", ldim, H, L.kv_a_proj, true, /*pack_vnni=*/true);
+    impl_->load_bf16_lin(sf, lp + "self_attn.kv_b_proj.weight", nh * (qkn + vd), kvl, L.kv_b_proj, true, /*pack_vnni=*/false);
+    if (!cpu_mode) {
+      // Pre-transpose W_kc [nh, qkn, kvl] -> [nh, kvl, qkn] BF16 for 100% coalesced multi-row gpu_absorb_q_fast!
+      auto kvb_u16 = sf.read_bf16_u16(lp + "self_attn.kv_b_proj.weight");
+      std::vector<uint16_t> wkc_t(static_cast<size_t>(nh) * kvl * qkn);
+      const int kvb_h_stride = (qkn + vd) * kvl;
+      for (int hi = 0; hi < nh; ++hi) {
+        const uint16_t *src_h = kvb_u16.data() + static_cast<size_t>(hi) * kvb_h_stride;
+        uint16_t *dst_h = wkc_t.data() + static_cast<size_t>(hi) * kvl * qkn;
+        for (int d = 0; d < qkn; ++d) {
+          for (int col = 0; col < kvl; ++col) {
+            dst_h[static_cast<size_t>(col) * qkn + d] = src_h[static_cast<size_t>(d) * kvl + col];
+          }
+        }
+      }
+      L.d_wkc_t = impl_->alloc_gpu<bf16>(wkc_t.size());
+      impl_->gpu_q->memcpy(L.d_wkc_t, wkc_t.data(), wkc_t.size() * sizeof(uint16_t)).wait();
+    }
 
     impl_->load_fp8_lin(sf, lp + "self_attn.q_b_proj", nh * qkd, ql, L.q_b_proj);
     impl_->load_fp8_lin(sf, lp + "self_attn.linear_gate", nh * vd, H, L.linear_gate);
@@ -1589,17 +2455,18 @@ Hy41Dfly21Drafter::Hy41Dfly21Drafter(sycl::queue *gpu_q, const std::string &pack
   impl_->load_f32_vec(sf, pfx + "final_norm.weight", H, impl_->h_final_norm, impl_->d_final_norm, true);
   impl_->load_fp8_lin(sf, pfx + "lm_head", V, H, impl_->lm_head);
 
-  // 4. Logit correction (INT4-g128) + Confidence head
+  // 4. Logit correction (INT4-g128) + Confidence head (also uploaded to GPU for zero-D2H LC!)
+  float *dummy = nullptr;
   const std::string lcp = pfx + "logit_correction.";
-  impl_->load_f32_vec(sf, lcp + "hidden_norm.weight", H, impl_->lc_hnorm, dummy, false);
-  impl_->load_f32_vec(sf, lcp + "embed_norm.weight", H, impl_->lc_enorm, dummy, false);
+  impl_->load_f32_vec(sf, lcp + "hidden_norm.weight", H, impl_->lc_hnorm, impl_->d_lc_hnorm, true);
+  impl_->load_f32_vec(sf, lcp + "embed_norm.weight", H, impl_->lc_enorm, impl_->d_lc_enorm, true);
   impl_->load_f32_vec(sf, lcp + "slot_scale", c.lc_num_slots, impl_->lc_slot_scale, dummy, false);
   impl_->load_int4_lin(sf, lcp + "gate_proj", c.lc_intermediate_size, 2 * H, impl_->lc_gate);
   impl_->load_int4_lin(sf, lcp + "up_proj", c.lc_intermediate_size, 2 * H, impl_->lc_up);
   impl_->load_int4_lin(sf, lcp + "down_proj", c.lc_rank, c.lc_intermediate_size, impl_->lc_down);
   impl_->load_int4_lin(sf, lcp + "out_proj", V, c.lc_rank, impl_->lc_out);
 
-  impl_->load_f32_vec(sf, pfx + "confidence_head.proj.weight", H + c.lc_rank, impl_->conf_w, dummy, false);
+  impl_->load_f32_vec(sf, pfx + "confidence_head.proj.weight", H + c.lc_rank, impl_->conf_w, impl_->d_conf_w, true);
   std::vector<float> cb;
   impl_->load_f32_vec(sf, pfx + "confidence_head.proj.bias", 1, cb, dummy, false);
   impl_->conf_b = cb[0];
@@ -1639,6 +2506,14 @@ Hy41Dfly21Drafter::Hy41Dfly21Drafter(sycl::queue *gpu_q, const std::string &pack
     impl_->d_am_v = impl_->alloc_gpu<float>(64);
     impl_->d_am_i = impl_->alloc_gpu<int32_t>(64);
     impl_->d_am_out = impl_->alloc_gpu<int32_t>(1);
+    impl_->d_meta = impl_->alloc_gpu<int32_t>(4);
+    impl_->d_anchor_emb = impl_->alloc_gpu<bf16>(static_cast<size_t>(H));
+    impl_->d_mask_emb = impl_->alloc_gpu<bf16>(static_cast<size_t>(H));
+    impl_->d_h_tgt_scratch = impl_->alloc_gpu<bf16>(static_cast<size_t>(H));
+    impl_->d_mtp_cat = impl_->alloc_gpu<float>(static_cast<size_t>(2 * H));
+    impl_->d_mtp_f = impl_->alloc_gpu<float>(static_cast<size_t>(H));
+    impl_->d_prev_emb = impl_->alloc_gpu<bf16>(static_cast<size_t>(H));
+    impl_->d_conf_out = impl_->alloc_gpu<float>(1);
   }
 
   impl_->stats.load_seconds =
@@ -1649,6 +2524,83 @@ Hy41Dfly21Drafter::~Hy41Dfly21Drafter() = default;
 
 const Dfly21Config &Hy41Dfly21Drafter::config() const { return impl_->cfg; }
 const Dfly21Stats &Hy41Dfly21Drafter::stats() const { return impl_->stats; }
+
+void Hy41Dfly21Drafter::init_gpu_kv_ring(int slots, int ring_cap) {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  if (impl_->stats.cpu_mode || !impl_->gpu_q) return;
+  if (slots <= 0 || ring_cap < kRingSink + kRingMargin + 16) dfail("invalid init_gpu_kv_ring dimensions");
+  if (impl_->d_ring_all != nullptr) return;
+  impl_->ring_slots = slots;
+  impl_->ring_cap = ring_cap;
+  const size_t total = static_cast<size_t>(slots) * 5u * static_cast<size_t>(ring_cap) *
+                       static_cast<size_t>(impl_->cfg.latent_dim());
+  impl_->d_ring_all = impl_->alloc_gpu<bf16>(total);
+  impl_->gpu_q->memset(impl_->d_ring_all, 0, total * sizeof(bf16)).wait();
+}
+
+int Hy41Dfly21Drafter::gpu_kv_ring_cap() const { return impl_->ring_cap; }
+
+void Hy41Dfly21Drafter::append_gpu_kv_ring(int rows, const int32_t *d_slots, const int32_t *d_pos,
+                                           float *const dfly_lat_dev[5]) {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  if (impl_->stats.cpu_mode || !impl_->gpu_q || !impl_->d_ring_all || rows <= 0) return;
+  gpu_ring_append(*impl_->gpu_q, rows, impl_->ring_slots, impl_->ring_cap, impl_->cfg.latent_dim(),
+                  d_slots, d_pos, dfly_lat_dev[0], dfly_lat_dev[1], dfly_lat_dev[2], dfly_lat_dev[3],
+                  dfly_lat_dev[4], impl_->d_ring_all);
+}
+
+void Hy41Dfly21Drafter::save_kv_ring_slot(int slot, std::vector<uint16_t> &out_bf16) const {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  if (impl_->stats.cpu_mode || !impl_->gpu_q || !impl_->d_ring_all || slot < 0 || slot >= impl_->ring_slots) {
+    out_bf16.clear();
+    return;
+  }
+  const size_t elems = 5u * static_cast<size_t>(impl_->ring_cap) * static_cast<size_t>(impl_->cfg.latent_dim());
+  out_bf16.resize(elems);
+  impl_->gpu_q->memcpy(out_bf16.data(), impl_->d_ring_all + static_cast<size_t>(slot) * elems, elems * sizeof(uint16_t)).wait();
+}
+
+void Hy41Dfly21Drafter::restore_kv_ring_slot(int slot, const std::vector<uint16_t> &in_bf16) {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  if (impl_->stats.cpu_mode || !impl_->gpu_q || !impl_->d_ring_all || slot < 0 || slot >= impl_->ring_slots) return;
+  const size_t elems = 5u * static_cast<size_t>(impl_->ring_cap) * static_cast<size_t>(impl_->cfg.latent_dim());
+  if (in_bf16.size() != elems) return;
+  impl_->gpu_q->memcpy(impl_->d_ring_all + static_cast<size_t>(slot) * elems, in_bf16.data(), elems * sizeof(uint16_t)).wait();
+}
+
+void Hy41Dfly21Drafter::fork_kv_ring_slot(int dst, int src) {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  if (impl_->stats.cpu_mode || !impl_->gpu_q || !impl_->d_ring_all) return;
+  if (dst < 0 || dst >= impl_->ring_slots || src < 0 || src >= impl_->ring_slots || dst == src) return;
+  const size_t elems = 5u * static_cast<size_t>(impl_->ring_cap) * static_cast<size_t>(impl_->cfg.latent_dim());
+  impl_->gpu_q->memcpy(impl_->d_ring_all + static_cast<size_t>(dst) * elems,
+                       impl_->d_ring_all + static_cast<size_t>(src) * elems, elems * sizeof(uint16_t)).wait();
+}
+
+bool Hy41Dfly21Drafter::draft_block_resident_gpu(int slot, int32_t anchor_tok, int block_pos0, int ctx_len,
+                                                 const uint16_t *d_h_tgt_bf16, const uint16_t *embed_host_bf16,
+                                                 int vocab_size, int max_steps, float conf_cut, bool use_graph,
+                                                 Dfly21DraftOutput &out, double &draft_ms, std::string &err) {
+  std::lock_guard<std::mutex> lk(impl_->mu);
+  try {
+    if (impl_->stats.cpu_mode || !impl_->gpu_q || !impl_->d_ring_all) {
+      err = "resident GPU KV ring not initialized";
+      return false;
+    }
+    if (slot < 0 || slot >= impl_->ring_slots || !d_h_tgt_bf16 || !embed_host_bf16 || ctx_len <= 0 || block_pos0 < 0) {
+      err = "invalid arguments to draft_block_resident_gpu";
+      return false;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    impl_->run_resident_gpu(slot, anchor_tok, block_pos0, ctx_len, d_h_tgt_bf16, embed_host_bf16, vocab_size,
+                            max_steps, conf_cut, use_graph, out);
+    draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+  } catch (const std::exception &ex) {
+    err = ex.what();
+    return false;
+  }
+}
 
 bool Hy41Dfly21Drafter::draft_block(int32_t anchor_tok, int block_pos0, const float *h_target_final_f32,
                                     const Dfly21ContextView &ctx, const EmbedLookupFn &embed_lookup,

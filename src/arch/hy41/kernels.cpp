@@ -2806,6 +2806,10 @@ void k_p2p_allreduce_i8(sycl::queue &q, const P2pMailboxPtrs &p2p, int n_elems,
     return;
   }
   const int n_chunks = n_elems / 128;
+  if (static_cast<uint32_t>(n_chunks) * 36u > p2p.slot_words) {
+    k_p2p_allreduce_bf16(q, p2p, n_elems, local_in, local_out);
+    return;
+  }
   const P2pArArgs a{
       p2p.mb[0], p2p.mb[1], p2p.mb[2], p2p.mb[3], p2p.err_flag,
       local_in, local_out, n_chunks, p2p.rank, p2p.tp,
