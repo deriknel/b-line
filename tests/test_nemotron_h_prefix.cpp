@@ -1,12 +1,14 @@
 // Optional device test of the Cascade 3 prefix cache with a prepared model: a prompt continued from a snapshot, on its
-// own slot or forked to another, gives the logits and drafts of the same prompt read cold, bit for bit.
+// own slot, forked to another or read back from disk, gives the logits and drafts of the same prompt read cold, bit for bit.
 //   XEN_C3_TEST_MODEL=DIR [XEN_C3_TEST_DRAFTER=DIR] [XEN_C3_KV=int8|int4] [XEN_C3_TP=1|2] test_nemotron_h_prefix
 #include "xenithium/arch/nemotron_h/model.hpp"
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 using xenithium::arch::nemotron_h::Model;
@@ -59,6 +61,13 @@ static void exercise(Model &m, int n) {
   check(finish(m, 0, suffix) == cold, "restored snapshot differs from a cold read" + at);
   m.snap_restore(0, id);
   check(finish(m, 0, suffix) == cold, "second restore differs from a cold read" + at);
+  const uint64_t key = m.snap_spill(0, id);
+  check(key != 0 && m.spill_has(key), "conversation not spilled" + at);
+  (void)finish(m, 1, other);
+  check(m.snap_restore_disk(1, key), "spilled conversation not read back" + at);
+  check(finish(m, 1, suffix) == cold, "conversation read back from disk differs from a cold read" + at);
+  m.spill_drop(0, key);
+  check(!m.snap_restore_disk(1, key), "dropped record still resumes" + at);
   m.snap_free(id);
   std::cout << "prefix " << n << " OK" << std::endl;
 }
@@ -80,7 +89,11 @@ int main() try {
   if (drafter) o.drafter_dir = drafter, o.drafter_int4 = true;
   Model m(o);
   check(m.snap_capacity() > 0, "no snapshots");
+  const auto dir_spill = std::filesystem::temp_directory_path() / ("xen-c3-spill-" + std::to_string(getpid()));
+  std::string err;
+  check(m.spill_init(dir_spill.string(), 0, &err) && m.spill_on(), "spill store: " + err);
   for (int n : {64, 512, 1536, 4096}) exercise(m, n);
+  std::filesystem::remove_all(dir_spill);
   return 0;
 } catch (const std::exception &e) {
   std::cerr << e.what() << '\n';

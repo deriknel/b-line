@@ -102,6 +102,20 @@ class Model final : public core::StepModel {
   size_t snapshot_card_bytes(int c) const;
   int64_t kv_fill_tokens() const override;  // the slots' positions: the context they hold
 
+  // Tier-2 spill (--kv-spill-dir): one record per conversation, its snapshot's bytes and then its KV rows, so a
+  // conversation pushed off its slot (or kept over a restart) is read back instead of prefilled again. Off with an
+  // Engram graft (its slot history is not in a record).
+  bool spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err);
+  size_t spill_record_bytes(int64_t tokens) const;
+  bool spill_on() const override;
+  uint64_t spill_model_tag() const override;
+  uint64_t snap_spill(int slot, int id) override;
+  bool snap_restore_disk(int slot, uint64_t key) override;
+  void spill_drop(uint64_t kv_key, uint64_t snap_key) override;
+  bool spill_has(uint64_t key) const override;
+  uint64_t spill_disk_bytes() const override;
+  uint64_t spill_evictions() const override;
+
  private:
   struct Impl;
   std::unique_ptr<Impl> m_;
