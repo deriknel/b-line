@@ -341,6 +341,9 @@ xenithium_test(ds41-idx-xmx-card GPU TIMEOUT 1800 SOURCE ds41_idx_xmx_card_test.
 target_compile_options(xenithium-test-ds41-idx-xmx-card PRIVATE -ffp-contract=off -fno-fast-math)
 
 xenithium_test(nemotron-h-host SOURCE nemotron_h_host.cpp LIBS xenithium_model xenithium_util)
+xenithium_test(nemotron-h-prefix GPU TIMEOUT 600 LIBS xenithium_arch xenithium_serve)
+target_link_options(xenithium-test-nemotron-h-prefix PRIVATE -fiopenmp)
+set_tests_properties(nemotron-h-prefix PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
 target_include_directories(xenithium-test-nemotron-h-host PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 
 xenithium_test(dory2-host SOURCE dory2_host.cpp LIBS xenithium_model xenithium_util)
