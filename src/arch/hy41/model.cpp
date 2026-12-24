@@ -38,6 +38,9 @@ namespace {
 constexpr int kMaxP2pRows = 512;         // P2P ESIMD mailbox covers decode, verify AND full 512-row prefill chunks (~24 MiB/card)!
 constexpr int kMaxBatchedJobs = 128;     // wave size for k_hy41_moe_int4_batched_esimd (~6 MiB scratch/card)
 constexpr int kSwaSafetySlots = 16;      // extra SWA ring slots so DFly2.1 verify+rollback never clobbers live window
+// A call stores all its rows before any of them attends, so the ring holds the window AND one whole prefill chunk: with
+// less, the chunk's first rows read its later tokens where the window's oldest ones were.
+int swa_ring_rows(const Config &cfg, int batch) { return cfg.sliding_window + std::max(kSwaSafetySlots, batch); }
 constexpr int kDflyLayers[5] = {25, 29, 33, 37, 41};
 
 int dfly_layer_slot(int lid) {
@@ -60,7 +63,7 @@ size_t matrix_expert_bytes(Hy41MatrixFmt fmt, int rows, int cols, int int4_group
   return static_cast<size_t>(rows) * static_cast<size_t>(cols / 256) * hy41_iq_block_bytes(hy41_to_iq_fmt(fmt));
 }
 
-int auto_hot_experts_per_layer(const Config &cfg, int tp, int slots, int max_ctx, int kv_mode,
+int auto_hot_experts_per_layer(const Config &cfg, int tp, int slots, int max_ctx, int batch, int kv_mode,
                                size_t card_vram_bytes, double extra_reserve_gib, bool use_dense_i8,
                                const Hy41PackSummary &pack_fmts) {
   const int e_local = cfg.expert_range(0, tp).count;
@@ -69,7 +72,7 @@ int auto_hot_experts_per_layer(const Config &cfg, int tp, int slots, int max_ctx
                         static_cast<size_t>(max_ctx) *
                         static_cast<size_t>(static_cast<double>(cfg.kv_lora_rank + cfg.qk_rope_head_dim) * kv_bpe);
   const size_t swa_kv = static_cast<size_t>(cfg.n_swa_layers()) * static_cast<size_t>(slots) *
-                        static_cast<size_t>(cfg.sliding_window + kSwaSafetySlots) * 576u * 2u;
+                        static_cast<size_t>(swa_ring_rows(cfg, batch)) * 576u * 2u;
   const size_t extra_res = static_cast<size_t>(std::max(0.0, extra_reserve_gib) * 1073741824.0);
   if (!pack_fmts.has_any_iq) {
     // Exact Wave 1E INT4-Main formula (unchanged!)
@@ -357,7 +360,7 @@ struct Model::Impl {
     const auto t0 = std::chrono::steady_clock::now();
     auto mc = model::ModelConfig::load(opt.model_dir);
     cfg = Config::parse(mc);
-    swa_ring_cap = cfg.sliding_window + kSwaSafetySlots;
+    swa_ring_cap = swa_ring_rows(cfg, std::max(opt.batch, 1));
     tp = static_cast<int>(opt.cards.size());
     if (tp < 1 || tp > 4) {
       throw std::invalid_argument("hy41: --tp must be 1, 2, 3, or 4 (got " + std::to_string(tp) + ")");
@@ -433,7 +436,7 @@ struct Model::Impl {
       if (const char *eh = std::getenv("XEN_HY41_HOT_EXPERTS"); eh && *eh) {
         hot_e = std::atoi(eh);
       } else {
-        hot_e = auto_hot_experts_per_layer(cfg, tp, opt.slots, opt.max_ctx, opt.kv_mode, min_vram,
+        hot_e = auto_hot_experts_per_layer(cfg, tp, opt.slots, opt.max_ctx, opt.batch, opt.kv_mode, min_vram,
                                            total_reserve_gib, use_dense_i8, pack_fmts);
       }
     }
