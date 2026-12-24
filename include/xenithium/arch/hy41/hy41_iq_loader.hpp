@@ -57,21 +57,24 @@ struct Hy41LayerExpertsHost {
   // Populated when fmt.gu_fmt == int4:
   std::vector<uint32_t> gu_int4_packed;
   std::vector<uint16_t> gu_int4_scale;
-  // Populated when fmt.gu_fmt is iq3s/iq2s/iq2xxs (already SOA-16 repacked!):
+  // Populated when fmt.gu_fmt is iq3s/iq2s/iq2xxs (SOA-16 if !keep_raw_iq, raw GGML bytes if keep_raw_iq):
   std::vector<uint16_t> gu_iq_soa16;
+  std::vector<uint8_t> gu_iq_raw;
 
   // Populated when fmt.dn_fmt == int4:
   std::vector<uint32_t> dn_int4_packed;
   std::vector<uint16_t> dn_int4_scale;
-  // Populated when fmt.dn_fmt is iq3s/iq2s/iq2xxs (already SOA-16 repacked!):
+  // Populated when fmt.dn_fmt is iq3s/iq2s/iq2xxs (SOA-16 if !keep_raw_iq, raw GGML bytes if keep_raw_iq):
   std::vector<uint16_t> dn_iq_soa16;
+  std::vector<uint8_t> dn_iq_raw;
 };
 
 // Read local experts for layer `lid` directly from `ck` via POSIX pread (supporting arbitrary hot-ranker
 // `slot_to_global` ordering!) and repack any IQ matrices into SOA-16 in-memory (+0 B VRAM).
 Hy41LayerExpertsHost load_hy41_layer_experts_host(const model::Checkpoint &ck, int lid,
                                                   const std::vector<int32_t> &slot_to_global,
-                                                  int moe_hidden = 1536, int moe_inter = 1536);
+                                                  int moe_hidden = 1536, int moe_inter = 1536,
+                                                  bool keep_raw_iq = false);
 
 // Device-resident expert buffers for ONE layer on ONE card (plugs directly into LayerWeights / Model).
 struct Hy41LayerExpertsDev {

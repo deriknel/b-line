@@ -119,7 +119,7 @@ Hy41PackSummary detect_hy41_pack_summary(const model::Checkpoint &ck, int n_laye
 
 Hy41LayerExpertsHost load_hy41_layer_experts_host(const model::Checkpoint &ck, int lid,
                                                   const std::vector<int32_t> &slot_to_global,
-                                                  int moe_hidden, int moe_inter) {
+                                                  int moe_hidden, int moe_inter, bool keep_raw_iq) {
   if (slot_to_global.empty()) throw std::invalid_argument("load_hy41_layer_experts_host: empty slot_to_global");
   if ((moe_hidden % 256) != 0 || (moe_inter % 256) != 0) {
     throw std::invalid_argument("load_hy41_layer_experts_host: dims must be multiples of 256");
@@ -148,9 +148,13 @@ Hy41LayerExpertsHost load_hy41_layer_experts_host(const model::Checkpoint &ck, i
     const size_t exp_b = hy41_matrix_expert_bytes(2 * moe_inter, moe_hidden, out.fmt.gu_fmt);
     std::vector<uint8_t> raw(static_cast<size_t>(out.e_local) * exp_b);
     read_expert_slices(ck, iq_tensor_name(pfx + "gate_up_proj", out.fmt.gu_fmt), slot_to_global, exp_b, raw.data());
-    out.gu_iq_soa16.resize(raw.size() / 2u);
-    repack_hy41_iq_soa16(raw.data(), reinterpret_cast<uint8_t *>(out.gu_iq_soa16.data()),
-                         out.e_local, 2 * moe_inter, moe_hidden, iq);
+    if (keep_raw_iq) {
+      out.gu_iq_raw = std::move(raw);
+    } else {
+      out.gu_iq_soa16.resize(raw.size() / 2u);
+      repack_hy41_iq_soa16(raw.data(), reinterpret_cast<uint8_t *>(out.gu_iq_soa16.data()),
+                           out.e_local, 2 * moe_inter, moe_hidden, iq);
+    }
   }
 
   // 2. down_proj [moe_hidden, moe_inter]
@@ -168,9 +172,13 @@ Hy41LayerExpertsHost load_hy41_layer_experts_host(const model::Checkpoint &ck, i
     const size_t exp_b = hy41_matrix_expert_bytes(moe_hidden, moe_inter, out.fmt.dn_fmt);
     std::vector<uint8_t> raw(static_cast<size_t>(out.e_local) * exp_b);
     read_expert_slices(ck, iq_tensor_name(pfx + "down_proj", out.fmt.dn_fmt), slot_to_global, exp_b, raw.data());
-    out.dn_iq_soa16.resize(raw.size() / 2u);
-    repack_hy41_iq_soa16(raw.data(), reinterpret_cast<uint8_t *>(out.dn_iq_soa16.data()),
-                         out.e_local, moe_hidden, moe_inter, iq);
+    if (keep_raw_iq) {
+      out.dn_iq_raw = std::move(raw);
+    } else {
+      out.dn_iq_soa16.resize(raw.size() / 2u);
+      repack_hy41_iq_soa16(raw.data(), reinterpret_cast<uint8_t *>(out.dn_iq_soa16.data()),
+                           out.e_local, moe_hidden, moe_inter, iq);
+    }
   }
 
   return out;

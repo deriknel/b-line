@@ -93,6 +93,10 @@ struct LayerWeights {
   bf16 *gu_scale_host = nullptr;       // [cold_experts, 3072, 12]
   uint32_t *dn_packed_host = nullptr;  // [cold_experts, 1536, 192]
   bf16 *dn_scale_host = nullptr;       // [cold_experts, 1536, 12]
+  uint8_t *gu_iq_raw_host = nullptr;   // [cold_experts, gu_iq_expert_bytes] pinned host raw GGML IQ
+  uint8_t *dn_iq_raw_host = nullptr;   // [cold_experts, dn_iq_expert_bytes] pinned host raw GGML IQ
+  size_t gu_iq_expert_bytes = 0;
+  size_t dn_iq_expert_bytes = 0;
 
   // Optional Engram projections (only on L1, L11, L21, L31)
   // Fused [key_projs[0..3] ; value_proj] -> 1 launch instead of 5!

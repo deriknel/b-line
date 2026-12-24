@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -17,7 +18,10 @@
 #include "xenithium/arch/hy41/engram.hpp"
 #include "xenithium/arch/hy41/model.hpp"
 #include "xenithium/serve/vision_headroom.hpp"
+#include "xenithium/model/checkpoint.hpp"
 #include "xenithium/util/cards.hpp"
+#include "xenithium/util/json.hpp"
+#include "xenithium/util/video.hpp"
 #include "xenithium/vision/hy41_vision.hpp"
 
 namespace xenithium::arch::hy41 {
@@ -191,7 +195,7 @@ class Hy41VisionStore final : public VisionHook {
 
 class Hy41MediaHook final : public server::MediaHook {
  public:
-  explicit Hy41MediaHook(Hy41VisionStore &store) : store_(store) {}
+  explicit Hy41MediaHook(Hy41VisionStore &store) : store_(store) { std::string why; (void)util::find_video_tools(std::string(util::kDefaultFfmpeg), tools_, why); }
   bool add_image(const util::Image &img, Tokens &out, int &status, std::string &err, uint64_t) override {
     return store_.add_image(img, out, status, err);
   }
@@ -199,10 +203,25 @@ class Hy41MediaHook final : public server::MediaHook {
   int32_t image_start() const override { return -1; }
   int32_t image_end() const override { return -1; }
   int64_t max_pixels() const override { return store_.max_pixels(); }
+  bool decode_image_aux(const std::string &bytes, util::Image &out, std::string &err) override {
+    if (tools_.ffmpeg.empty()) return false;
+    return util::decode_image_ffmpeg(bytes, tools_, 30.0, out, err);
+  }
 
  private:
   Hy41VisionStore &store_;
+  util::VideoTools tools_;
 };
+
+void load_dfly_config(const std::filesystem::path &cfg_p) {
+  std::ifstream ifs(cfg_p);
+  std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  json::Value j;
+  std::string jerr;
+  if (!json::parse(raw, j, &jerr) || !j.is_object() || !j.get("num_hidden_layers")) {
+    throw serve::OptionError("hy41 --drafter-model has invalid dfly_config.json: " + cfg_p.string());
+  }
+}
 
 void check_options(const serve::Options &o) {
   const int tp = o.tp > 0 ? o.tp : 4;
@@ -220,6 +239,34 @@ void check_options(const serve::Options &o) {
   }
   if (o.vision != 0 || o.vision_cpu != 0) {
     (void)resolve_hy41_vision_dir(o.model_dir, o.vision_model);
+  }
+  // Issue #76 pre-load drafter validation: fail fast before loading target weights onto GPUs
+  if (!o.drafter_model.empty() && (!o.drafter_explicit || o.drafter != 0)) {
+    const std::filesystem::path ddir(o.drafter_model);
+    const auto cfg_p = ddir / "dfly_config.json";
+    const auto wt_p = ddir / "model.safetensors";
+    if (!std::filesystem::exists(cfg_p) || !std::filesystem::exists(wt_p)) {
+      throw serve::OptionError(
+          "hy41 --drafter-model must point to a DFly2.1 directory containing dfly_config.json and model.safetensors: " +
+          o.drafter_model);
+    }
+    try {
+      load_dfly_config(cfg_p);
+      const auto ck = model::Checkpoint::open(o.drafter_model);
+      for (const auto &ti : ck.tensors()) {
+        const auto &name = ti.name;
+        if (name.find(".weight_packed") != std::string::npos ||
+            name.find(".qweight") != std::string::npos) {
+          throw serve::OptionError(
+              "hy41 --drafter-model uses unsupported pre-quantized format (" + name +
+              "); use standard DFly2.1 safetensors");
+        }
+      }
+    } catch (const serve::OptionError &) {
+      throw;
+    } catch (const std::exception &e) {
+      throw serve::OptionError(std::string("hy41 --drafter-model validation failed: ") + e.what());
+    }
   }
 }
 
@@ -307,6 +354,7 @@ class Backend final : public serve::Backend {
     mo.drafter_depth = (o.drafter_depth > 0) ? std::clamp(o.drafter_depth, 1, 7) : 5;
     mo.drafter_cut = o.drafter_cut_explicit ? o.drafter_cut : 0.02;
     mo.graphs = o.graphs;
+    mo.copy_lookup = (o.copy_lookup != 0);
     return mo;
   }
 

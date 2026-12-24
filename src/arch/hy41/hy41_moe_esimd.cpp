@@ -16,6 +16,7 @@ namespace esimd = sycl::ext::intel::esimd;
 
 namespace {
 
+
 inline float host_bf16_to_f32(uint16_t b) {
   uint32_t u = static_cast<uint32_t>(b) << 16;
   float f = 0.0f;

@@ -1,4 +1,5 @@
 #include "xenithium/arch/hy41/model.hpp"
+#include "xenithium/serve/backend.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -435,6 +436,11 @@ struct Model::Impl {
           {},
       };
     }
+    // PR #90 real-free-VRAM guard: cap min_vram by runtime Sysman free memory when available
+    if (const double free_gib = serve::vram_free_gib(*loader, *fab); free_gib > 1.0) {
+      const size_t free_bytes = static_cast<size_t>(free_gib * 1073741824.0);
+      if (free_bytes < min_vram) min_vram = free_bytes;
+    }
 
     // Optional DFly2.1 5-layer KV/Index-shared drafter (reserve ~1.25 GiB on card 0 if GPU mode)
     std::string dfly_path;
@@ -531,8 +537,9 @@ struct Model::Impl {
       s.kv_a = s.alloc_dev<bf16>(static_cast<size_t>(mr) * 576u);
       s.gate_raw = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(max_h) * static_cast<size_t>(cfg.v_head_dim));
       s.o_lat = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(max_h) * static_cast<size_t>(cfg.kv_lora_rank));
-      s.mla_split_acc = s.alloc_dev<float>(8u * static_cast<size_t>(max_h) * 16u * 512u);
-      s.mla_split_ml = s.alloc_dev<float>(8u * static_cast<size_t>(max_h) * 16u * 2u);
+      // PR #89 kFaSplitHi=64 scratch: rows<=4 uses up to 64 splits (4*64=256), rows<=8 uses 16 (8*16=128)
+      s.mla_split_acc = s.alloc_dev<float>(static_cast<size_t>(max_h) * 256u * 512u);
+      s.mla_split_ml = s.alloc_dev<float>(static_cast<size_t>(max_h) * 256u * 2u);
       s.o_gated = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(max_h) * static_cast<size_t>(cfg.v_head_dim));
       s.attn_out = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.hidden));
       s.mlp_gate = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.dense_intermediate));
@@ -781,10 +788,20 @@ struct Model::Impl {
           if (toks.empty()) continue;
           const int ce = slot - lw.hot_experts;
           Hy41CpuExpertJob job;
-          job.gu_packed = lw.gu_packed_host + static_cast<size_t>(ce) * gu_pk_e;
-          job.gu_scale_bf16 = reinterpret_cast<const uint16_t *>(lw.gu_scale_host + static_cast<size_t>(ce) * gu_sc_e);
-          job.dn_packed = lw.dn_packed_host + static_cast<size_t>(ce) * dn_pk_e;
-          job.dn_scale_bf16 = reinterpret_cast<const uint16_t *>(lw.dn_scale_host + static_cast<size_t>(ce) * dn_sc_e);
+          job.gu_fmt = static_cast<uint8_t>(lw.gu_fmt);
+          job.dn_fmt = static_cast<uint8_t>(lw.dn_fmt);
+          if (hy41_fmt_is_iq(lw.gu_fmt)) {
+            job.gu_iq_raw = lw.gu_iq_raw_host + static_cast<size_t>(ce) * lw.gu_iq_expert_bytes;
+          } else {
+            job.gu_packed = lw.gu_packed_host + static_cast<size_t>(ce) * gu_pk_e;
+            job.gu_scale_bf16 = reinterpret_cast<const uint16_t *>(lw.gu_scale_host + static_cast<size_t>(ce) * gu_sc_e);
+          }
+          if (hy41_fmt_is_iq(lw.dn_fmt)) {
+            job.dn_iq_raw = lw.dn_iq_raw_host + static_cast<size_t>(ce) * lw.dn_iq_expert_bytes;
+          } else {
+            job.dn_packed = lw.dn_packed_host + static_cast<size_t>(ce) * dn_pk_e;
+            job.dn_scale_bf16 = reinterpret_cast<const uint16_t *>(lw.dn_scale_host + static_cast<size_t>(ce) * dn_sc_e);
+          }
           job.tok_pos = toks.data();
           job.tok_w = e_wts[static_cast<size_t>(g_e)].data();
           job.n_tok = static_cast<int>(toks.size());
@@ -1816,6 +1833,7 @@ int64_t Model::capacity() const { return m_->opt.max_ctx; }
 int64_t Model::vocab() const { return m_->cfg.vocab; }
 int Model::slots() const { return m_->opt.slots; }
 int Model::max_rows() const { return std::max(m_->opt.slots, kMaxP2pRows); }
+int Model::lookup_seg_rows_max() const { return m_->opt.copy_lookup ? kMaxP2pRows : 0; }
 int Model::prefill_chunk() const { return m_->opt.batch; }
 
 void Model::begin(int slot) {

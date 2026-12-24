@@ -20,6 +20,7 @@
 #include <thread>
 #include <vector>
 
+
 namespace xenithium::arch::hy41 {
 
 // Exact per-expert descriptor for a cold expert stored in Host RAM (compressed-tensors INT4-g128 offset-8).
@@ -36,6 +37,11 @@ struct Hy41CpuExpertJob {
   const int32_t *tok_pos = nullptr;  // [n_tok] indices into [0..total_rows-1]
   const float *tok_w = nullptr;      // [n_tok] routing weights
   int n_tok = 0;                     // 1..8 (chunks > 8 split automatically)
+  // Optional Wave 2 raw GGML IQ pointers (active when gu_fmt/dn_fmt != 0/int4; matches Hy41MatrixFmt uint8_t values!)
+  const uint8_t *gu_iq_raw = nullptr;
+  const uint8_t *dn_iq_raw = nullptr;
+  uint8_t gu_fmt = 0;  // 0=int4, 1=iq2xxs, 3=iq2s, 4=iq3s
+  uint8_t dn_fmt = 0;
 };
 
 // Exact FP32 scalar reference (golden oracle for parity tests; handles any moe_hidden % 128 == 0).

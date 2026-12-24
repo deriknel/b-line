@@ -52,6 +52,7 @@ struct ModelOptions {
   int drafter_depth = 5;                      // 1..7 drafted tokens per verify pass
   double drafter_cut = 0.02;                  // confidence probability cutoff (0 = disabled)
   bool graphs = true;                         // persistent multi-card SYCL command_graph capture/replay (L0 v2)
+  bool copy_lookup = false;                   // lossless context copy-lookup (--copy-lookup 1, 0.00 GiB VRAM)
 };
 
 class Model final : public core::StepModel {
@@ -73,6 +74,7 @@ class Model final : public core::StepModel {
   int64_t vocab() const override;
   int slots() const override;
   int max_rows() const override;
+  int lookup_seg_rows_max() const override;
   int prefill_chunk() const override;
 
   void begin(int slot) override;

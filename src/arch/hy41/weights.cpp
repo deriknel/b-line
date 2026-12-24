@@ -535,11 +535,11 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
       const bool layer_has_iq = hy41_fmt_is_iq(lw.gu_fmt) || hy41_fmt_is_iq(lw.dn_fmt);
 
       if (layer_has_iq) {
-        if (cold_e > 0) {
-          throw std::runtime_error(
-              "hy41: Wave 2 IQ pack layer " + std::to_string(lid) +
-              " requires pure-VRAM residency (cold_experts=0); use INT4-Main for Host-RAM hybrid offload "
-              "or add GPUs / lower --context.");
+        if (hy41_fmt_is_iq(lw.gu_fmt)) {
+          lw.gu_iq_expert_bytes = hy41_matrix_expert_bytes(2 * cfg.moe_intermediate, cfg.moe_hidden, lw.gu_fmt);
+        }
+        if (hy41_fmt_is_iq(lw.dn_fmt)) {
+          lw.dn_iq_expert_bytes = hy41_matrix_expert_bytes(cfg.moe_hidden, cfg.moe_intermediate, lw.dn_fmt);
         }
         if (hot_e > 0) {
           std::vector<int32_t> hot_ids(place.slot_to_global.begin(), place.slot_to_global.begin() + hot_e);
@@ -584,6 +584,29 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
               out.upload_pinned(lw.dn_packed_dev, host_exp.dn_int4_packed.data(), host_exp.dn_int4_packed.size() * 4);
               out.upload_pinned(lw.dn_scale_dev, host_exp.dn_int4_scale.data(), host_exp.dn_int4_scale.size() * 2);
             }
+          }
+        }
+        if (cold_e > 0) {
+          std::vector<int32_t> cold_ids(place.slot_to_global.begin() + hot_e, place.slot_to_global.end());
+          const auto cold_exp = load_hy41_layer_experts_host(
+              ck, lid, cold_ids, cfg.moe_hidden, cfg.moe_intermediate, /*keep_raw_iq=*/true);
+          if (hy41_fmt_is_iq(lw.gu_fmt)) {
+            lw.gu_iq_raw_host = out.alloc_host<uint8_t>(cold_exp.gu_iq_raw.size());
+            std::memcpy(lw.gu_iq_raw_host, cold_exp.gu_iq_raw.data(), cold_exp.gu_iq_raw.size());
+          } else {
+            lw.gu_packed_host = out.alloc_host<uint32_t>(cold_exp.gu_int4_packed.size());
+            lw.gu_scale_host = out.alloc_host<bf16>(cold_exp.gu_int4_scale.size());
+            std::memcpy(lw.gu_packed_host, cold_exp.gu_int4_packed.data(), cold_exp.gu_int4_packed.size() * 4);
+            std::memcpy(lw.gu_scale_host, cold_exp.gu_int4_scale.data(), cold_exp.gu_int4_scale.size() * 2);
+          }
+          if (hy41_fmt_is_iq(lw.dn_fmt)) {
+            lw.dn_iq_raw_host = out.alloc_host<uint8_t>(cold_exp.dn_iq_raw.size());
+            std::memcpy(lw.dn_iq_raw_host, cold_exp.dn_iq_raw.data(), cold_exp.dn_iq_raw.size());
+          } else {
+            lw.dn_packed_host = out.alloc_host<uint32_t>(cold_exp.dn_int4_packed.size());
+            lw.dn_scale_host = out.alloc_host<bf16>(cold_exp.dn_int4_scale.size());
+            std::memcpy(lw.dn_packed_host, cold_exp.dn_int4_packed.data(), cold_exp.dn_int4_packed.size() * 4);
+            std::memcpy(lw.dn_scale_host, cold_exp.dn_int4_scale.data(), cold_exp.dn_int4_scale.size() * 2);
           }
         }
         continue;

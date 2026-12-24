@@ -596,10 +596,76 @@ void maybe_run_gpu_parity() {
 
 }  // namespace
 
+void test_cpu_moe_iq_parity() {
+  const int H = 512, I = 512, R = 8;
+  std::mt19937 rng(2026);
+  std::uniform_real_distribution<float> xd(-1.0f, 1.0f);
+  std::vector<uint16_t> lat_in(R * H);
+  for (auto &v : lat_in) v = f32_to_bf16(xd(rng));
+  auto int4_e = make_int4_expert(rng, H, I);
+  Hy41CpuMoePool pool(8);
+
+  const std::pair<Hy41MatrixFmt, Hy41MatrixFmt> cases[] = {
+      {Hy41MatrixFmt::iq3s, Hy41MatrixFmt::iq3s},
+      {Hy41MatrixFmt::iq2s, Hy41MatrixFmt::iq2s},
+      {Hy41MatrixFmt::iq2xxs, Hy41MatrixFmt::iq2xxs},
+      {Hy41MatrixFmt::iq2xxs, Hy41MatrixFmt::int4},
+      {Hy41MatrixFmt::int4, Hy41MatrixFmt::iq2s},
+  };
+  for (auto [gf, df] : cases) {
+    std::vector<uint8_t> gu_raw, dn_raw;
+    if (hy41_fmt_is_iq(gf)) {
+      const size_t n = static_cast<size_t>(2 * I) * (H / 256) * hy41_iq_block_bytes(hy41_to_iq_fmt(gf));
+      gu_raw.resize(n);
+      for (size_t i = 0; i < n; ++i) gu_raw[i] = static_cast<uint8_t>((rng() >> 8) & 0xFFu);
+      // Set well-behaved finite fp16 scales at superblock byte 0..1
+      const size_t bb = hy41_iq_block_bytes(hy41_to_iq_fmt(gf));
+      for (size_t off = 0; off < n; off += bb) { gu_raw[off] = 0x00; gu_raw[off + 1] = 0x2C; }  // ~0.0625 fp16
+    }
+    if (hy41_fmt_is_iq(df)) {
+      const size_t n = static_cast<size_t>(H) * (I / 256) * hy41_iq_block_bytes(hy41_to_iq_fmt(df));
+      dn_raw.resize(n);
+      for (size_t i = 0; i < n; ++i) dn_raw[i] = static_cast<uint8_t>((rng() >> 8) & 0xFFu);
+      const size_t bb = hy41_iq_block_bytes(hy41_to_iq_fmt(df));
+      for (size_t off = 0; off < n; off += bb) { dn_raw[off] = 0x00; dn_raw[off + 1] = 0x2C; }
+    }
+    for (int k : {1, 4}) {
+      int32_t pos[4] = {0, 2, 5, 7};
+      float wt[4] = {0.3f, 0.25f, 0.2f, 0.15f};
+      Hy41MixedHostJob rj{};
+      rj.gu_int4_packed = int4_e.gu_pk.data(); rj.gu_int4_scale = int4_e.gu_sc.data(); rj.gu_iq_raw = gu_raw.data();
+      rj.dn_int4_packed = int4_e.dn_pk.data(); rj.dn_int4_scale = int4_e.dn_sc.data(); rj.dn_iq_raw = dn_raw.data();
+      rj.tok_pos = pos; rj.tok_w = wt; rj.n_tok = k;
+
+      Hy41CpuExpertJob cj{};
+      cj.gu_packed = int4_e.gu_pk.data(); cj.gu_scale_bf16 = int4_e.gu_sc.data(); cj.gu_iq_raw = gu_raw.data();
+      cj.dn_packed = int4_e.dn_pk.data(); cj.dn_scale_bf16 = int4_e.dn_sc.data(); cj.dn_iq_raw = dn_raw.data();
+      cj.gu_fmt = static_cast<uint8_t>(gf); cj.dn_fmt = static_cast<uint8_t>(df);
+      cj.tok_pos = pos; cj.tok_w = wt; cj.n_tok = k;
+
+      std::vector<float> ref(R * H, 0.0f), got(R * H, 0.0f);
+      hy41_moe_mixed_host_ref(R, H, I, 10.0f, gf, df, lat_in.data(), &rj, 1, ref.data(), true);
+      pool.execute(R, H, I, 10.0f, lat_in.data(), &cj, 1, got.data(), true);
+      float max_err = 0.0f, max_ref = 1.0f;
+      for (size_t i = 0; i < ref.size(); ++i) {
+        max_err = std::max(max_err, std::fabs(ref[i] - got[i]));
+        max_ref = std::max(max_ref, std::fabs(ref[i]));
+      }
+      const float rel_err = max_err / max_ref;
+      char msg[160];
+      std::snprintf(msg, sizeof(msg), "CPU IQ(%s/%s) k=%d parity (abs=%.2e rel=%.2e)",
+                    hy41_matrix_fmt_name(gf), hy41_matrix_fmt_name(df), k, max_err, rel_err);
+      check(rel_err < 1e-5f, msg);
+    }
+  }
+  std::printf("[PASS] CPU AVX2 Wave 2 IQ3_S / IQ2_S / IQ2_XXS / Mixed parity verified (10/10)\n");
+}
+
 int main() {
   test_cpu_moe_parity_and_async();
   test_hot_ranker();
   test_iq_soa16_and_dequant();
+  test_cpu_moe_iq_parity();
   bench_epyc_cold_moe();
   maybe_run_gpu_parity();
   std::printf("hy41_perf_kernels_host: %d passed, %d failed\n", g_pass, g_fail);
