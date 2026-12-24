@@ -115,6 +115,11 @@ void k_mla_absorb_q(sycl::queue &q, int rows, int n_heads, int qk_nope, int qk_r
                     bf16 *scratch_a = nullptr, bf16 *scratch_b = nullptr,
                     const int32_t *positions = nullptr, float rope_theta = 0.0f);
 
+// Q8_G32 VNNI-2 Battlemage XMX DPAS multi-row MLA Q-absorption (+ fused GLM RoPE, rows=1..512, 0 oneDNN!)
+void k_mla_absorb_q_q8(sycl::queue &q, int rows, int n_heads,
+                       const bf16 *q_full, const int8_t *kv_b_uk_i8, const bf16 *kv_b_uk_sc,
+                       bf16 *q_abs_576, const int32_t *positions = nullptr, float rope_theta = 0.0f);
+
 void k_mla_attend_latent_sinks(sycl::queue &q, int rows, int n_heads, int kv_rank, int qk_rope,
                                const bf16 *q_abs_576, const float *sinks_local,
                                const int32_t *slot_ids, const int32_t *positions,
@@ -123,11 +128,17 @@ void k_mla_attend_latent_sinks(sycl::queue &q, int rows, int n_heads, int kv_ran
                                const int8_t *dsa_kv_i8, const float *dsa_kv_s_f32,
                                const uint8_t *dsa_kv_i4, const uint16_t *dsa_kv_i4_s,
                                const int32_t *sparse_indices, int sparse_k,
-                               bf16 *o_latent_512);
+                               bf16 *o_latent_512,
+                               float *split_acc = nullptr, float *split_ml = nullptr);
 
 void k_mla_project_v_and_gate(sycl::queue &q, int rows, int n_heads, int qk_nope, int kv_rank, int v_dim,
                               const bf16 *o_latent_512, const bf16 *kv_b_local, const bf16 *gate_raw,
                               bf16 *o_gated, bf16 *scratch_a = nullptr, bf16 *scratch_b = nullptr);
+
+// Q8_G32 VNNI-2 Battlemage XMX DPAS multi-row MLA V-projection + fused sigmoid gate (rows=1..512, 0 oneDNN!)
+void k_mla_project_v_and_gate_q8(sycl::queue &q, int rows, int n_heads,
+                                 const bf16 *o_latent_512, const int8_t *kv_b_uv_i8, const bf16 *kv_b_uv_sc,
+                                 const bf16 *gate_raw, bf16 *o_gated);
 
 // 11) Compressed Indexer (DSA layers when pos >= index_topk = 2048):
 //     Updates token_key tail & pooled FP32 group keys (every 4 tokens) and selects top-512 groups -> 2048 token indices!

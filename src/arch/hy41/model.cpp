@@ -147,6 +147,8 @@ struct CardScratch {
   bf16 *kv_a = nullptr;             // [max_rows, 576]
   bf16 *gate_raw = nullptr;         // [max_rows, max_local_heads * 256]
   bf16 *o_lat = nullptr;            // [max_rows, max_local_heads * 512]
+  float *mla_split_acc = nullptr;   // [8, max_local_heads, 16, 512] FlashDecoding Split-KV scratch
+  float *mla_split_ml = nullptr;    // [8, max_local_heads, 16, 2]
   bf16 *o_gated = nullptr;          // [max_rows, max_local_heads * 256]
   bf16 *attn_out = nullptr;         // [max_rows, H]
   bf16 *mlp_gate = nullptr;         // [max_rows, 13824]
@@ -529,6 +531,8 @@ struct Model::Impl {
       s.kv_a = s.alloc_dev<bf16>(static_cast<size_t>(mr) * 576u);
       s.gate_raw = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(max_h) * static_cast<size_t>(cfg.v_head_dim));
       s.o_lat = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(max_h) * static_cast<size_t>(cfg.kv_lora_rank));
+      s.mla_split_acc = s.alloc_dev<float>(8u * static_cast<size_t>(max_h) * 16u * 512u);
+      s.mla_split_ml = s.alloc_dev<float>(8u * static_cast<size_t>(max_h) * 16u * 2u);
       s.o_gated = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(max_h) * static_cast<size_t>(cfg.v_head_dim));
       s.attn_out = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.hidden));
       s.mlp_gate = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.dense_intermediate));
@@ -1036,9 +1040,13 @@ struct Model::Impl {
 
       k_rmsnorm_bf16(q, rows, cfg.q_lora_rank, qa_ptr, lw.q_a_ln, cfg.rms_eps, qa_ptr);
       lin(q, s, rows, nh * cfg.qk_head_dim(), cfg.q_lora_rank, qa_ptr, lw.q_b_proj, nullptr, s.q_full);
-      // Fused GLM RoPE + MLA Q-absorption (-42 launches/tok!)
-      k_mla_absorb_q(q, rows, nh, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.kv_lora_rank, cfg.v_head_dim,
-                     s.q_full, lw.kv_b_proj, s.q_abs, s.mlp_gate, s.mlp_up, s.d_pos, rope_theta);
+      // Fused GLM RoPE + Q8_G32 VNNI-2 XMX MLA Q-absorption (multi-row reuse, 0 oneDNN!)
+      if (lw.kv_b_uk_i8) {
+        k_mla_absorb_q_q8(q, rows, nh, s.q_full, lw.kv_b_uk_i8, lw.kv_b_uk_sc, s.q_abs, s.d_pos, rope_theta);
+      } else {
+        k_mla_absorb_q(q, rows, nh, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.kv_lora_rank, cfg.v_head_dim,
+                       s.q_full, lw.kv_b_proj, s.q_abs, s.mlp_gate, s.mlp_up, s.d_pos, rope_theta);
+      }
 
       float *dfly_tap = (rank == 0 && dslot >= 0) ? s.dfly_lat_dev[dslot] : nullptr;
       k_mla_kv_prepare_and_store(
@@ -1059,9 +1067,15 @@ struct Model::Impl {
           (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_s_f32[static_cast<size_t>(cache_slot)] : nullptr,
           (!is_swa && opt.kv_mode == 1) ? s.dsa_kv_i4[static_cast<size_t>(cache_slot)] : nullptr,
           (!is_swa && opt.kv_mode == 1) ? s.dsa_kv_i4_s[static_cast<size_t>(cache_slot)] : nullptr,
-          nullptr, 0, s.o_lat);
-      k_mla_project_v_and_gate(q, rows, nh, cfg.qk_nope_head_dim, cfg.kv_lora_rank, cfg.v_head_dim,
-                               s.o_lat, lw.kv_b_proj, gate_ptr, s.o_gated, s.mlp_gate, s.mlp_up);
+          nullptr, 0, s.o_lat,
+          (rows <= 8) ? s.mla_split_acc : nullptr,
+          (rows <= 8) ? s.mla_split_ml : nullptr);
+      if (lw.kv_b_uv_i8) {
+        k_mla_project_v_and_gate_q8(q, rows, nh, s.o_lat, lw.kv_b_uv_i8, lw.kv_b_uv_sc, gate_ptr, s.o_gated);
+      } else {
+        k_mla_project_v_and_gate(q, rows, nh, cfg.qk_nope_head_dim, cfg.kv_lora_rank, cfg.v_head_dim,
+                                 s.o_lat, lw.kv_b_proj, gate_ptr, s.o_gated, s.mlp_gate, s.mlp_up);
+      }
       lin(q, s, rows, H, nh * cfg.v_head_dim, s.o_gated, lw.o_proj, nullptr, s.attn_out);
     }
   }
@@ -1083,12 +1097,19 @@ struct Model::Impl {
       auto &q = *qs[static_cast<size_t>(rank)];
       auto &s = cs[static_cast<size_t>(rank)];
       const auto &lw = cw[static_cast<size_t>(rank)].layers[0];
+      const int di = lw.dense_inter_local;
       k_ihc_pre_rmsnorm(q, rows, H, s.streams, lw.hc_mlp_fn, lw.hc_mlp_base, lw.hc_mlp_scale,
                         cfg.hc_magnitude, cfg.hc_eps, cfg.rms_eps, lw.post_attn_ln, s.hc_post, s.h_norm);
-      lin(q, s, rows, cfg.dense_intermediate, H, s.h_norm, lw.dense_gate, nullptr, s.mlp_gate);
-      lin(q, s, rows, cfg.dense_intermediate, H, s.h_norm, lw.dense_up, nullptr, s.mlp_up);
-      k_silu_mul_bf16(q, rows * cfg.dense_intermediate, s.mlp_gate, s.mlp_up, s.mlp_gate);
-      lin(q, s, rows, H, cfg.dense_intermediate, s.mlp_gate, lw.dense_down, nullptr, s.mlp_out);
+      lin(q, s, rows, di, H, s.h_norm, lw.dense_gate, nullptr, s.mlp_gate);
+      lin(q, s, rows, di, H, s.h_norm, lw.dense_up, nullptr, s.mlp_up);
+      k_silu_mul_bf16(q, rows * di, s.mlp_gate, s.mlp_up, s.mlp_gate);
+      lin(q, s, rows, H, di, s.mlp_gate, lw.dense_down, nullptr, s.mlp_out);
+    }
+    allreduce_bf16(rows, H, &CardScratch::mlp_out, 1);
+    for (int rank = 0; rank < tp; ++rank) {
+      auto &q = *qs[static_cast<size_t>(rank)];
+      auto &s = cs[static_cast<size_t>(rank)];
+      const auto &lw = cw[static_cast<size_t>(rank)].layers[0];
       k_rmsnorm_ihc_residual_add(q, rows, H, s.mlp_out, lw.post_fc2_norm, cfg.rms_eps, s.streams, s.hc_post);
     }
   }
@@ -1104,7 +1125,7 @@ struct Model::Impl {
       k_ihc_pre_rmsnorm(q, rows, H, s.streams, lw.hc_mlp_fn, lw.hc_mlp_base, lw.hc_mlp_scale,
                         cfg.hc_magnitude, cfg.hc_eps, cfg.rms_eps, lw.post_attn_ln, s.hc_post, s.h_norm);
       if (route_all_ranks || rank == 0) {
-        k_bf16_linear(q, rows, cfg.n_routed_experts, H, s.h_norm, lw.router_w, nullptr, nullptr, s.router_lg);
+        lin(q, s, rows, cfg.n_routed_experts, H, s.h_norm, lw.router_w, nullptr, nullptr, s.router_lg);
         k_moe_route_sigmoid(q, rows, cfg.n_routed_experts, cfg.topk, s.router_lg, lw.router_bias,
                             cfg.norm_topk_prob, cfg.routed_scaling_factor, s.topk_idx, s.topk_w);
       }

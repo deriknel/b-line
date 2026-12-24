@@ -45,19 +45,24 @@ struct LayerWeights {
   bf16 *q_a_ln = nullptr;              // [q_lora_rank]
   LinearW q_b_proj;                    // [local_heads * 256, q_lora_rank] (sharded rows)
   bf16 *kv_a_ln = nullptr;             // [512]
-  bf16 *kv_b_proj = nullptr;           // [local_heads * 448, 512] (sharded heads, kept BF16 for MLA absorb)
+  bf16 *kv_b_proj = nullptr;           // [local_heads * 448, 512] (BF16 fallback when XEN_HY41_KVB_Q8=0)
+  int8_t *kv_b_uk_i8 = nullptr;        // [local_heads, 6, 32, 512] Q8_G32 VNNI-2 pre-transposed W_uk^T [512, 192]
+  bf16 *kv_b_uk_sc = nullptr;          // [local_heads, 6, 32, 16] BF16 per-32 scales
+  int8_t *kv_b_uv_i8 = nullptr;        // [local_heads, 16, 16, 512] Q8_G32 VNNI-2 W_uv [256, 512]
+  bf16 *kv_b_uv_sc = nullptr;          // [local_heads, 16, 16, 16] BF16 per-32 scales
   LinearW o_proj;                      // [H, local_heads * 256] (sharded cols -> AllReduce!)
   bf16 *post_proj_norm = nullptr;      // [H] (replicated, applied AFTER AllReduce)
   float *sinks = nullptr;              // [local_heads] F32
 
-  // Dense MLP (L0 only, replicated)
-  LinearW dense_gate;                  // [13824, H]
-  LinearW dense_up;                    // [13824, H]
-  LinearW dense_down;                  // [H, 13824]
+  // Dense MLP (L0 only, TP-sharded across ranks: dense_inter_local = 13824 / tp!)
+  int dense_inter_local = 0;
+  LinearW dense_gate;                  // [dense_inter_local, H]
+  LinearW dense_up;                    // [dense_inter_local, H]
+  LinearW dense_down;                  // [H, dense_inter_local]
   bf16 *post_fc2_norm = nullptr;       // [H]
 
   // LatentMoE (L1..L41)
-  bf16 *router_w = nullptr;            // [512, H] (BF16 for exact routing)
+  LinearW router_w;                    // [512, H] (Q8_G32 VNNI-2 XMX with FP32 logits)
   float *router_bias = nullptr;        // [512] F32
   // Fused [routed_down_proj (1536) ; shared_gate (si) ; shared_up (si)] -> 1 launch instead of 3!
   int shared_inter_local = 0;          // 1536 / tp (exact multiple of 128 for TP=1,2,3,4!)

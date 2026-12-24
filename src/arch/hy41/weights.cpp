@@ -262,6 +262,55 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
     if (!e || !*e) return true;
     return std::string_view(e) != "0" && std::string_view(e) != "off" && std::string_view(e) != "false";
   }();
+  const bool kvb_q8 = use_dense_i8 && []() {
+    const char *e = std::getenv("XEN_HY41_KVB_Q8");
+    if (!e || !*e) return true;
+    return std::string_view(e) != "0" && std::string_view(e) != "off" && std::string_view(e) != "false";
+  }();
+  auto pack_q8_vnni_host = [](const uint16_t *src, int N, int K,
+                              std::vector<int8_t> &q8_out, std::vector<uint16_t> &sc_out) {
+    const int ntiles = N / 16;
+    const int ng = K / 32;
+    q8_out.resize(static_cast<size_t>(ng) * static_cast<size_t>(ntiles) * 512u);
+    sc_out.resize(static_cast<size_t>(ng) * static_cast<size_t>(ntiles) * 16u);
+    for (int g = 0; g < ng; ++g) {
+      for (int t = 0; t < ntiles; ++t) {
+        const size_t blk = static_cast<size_t>(g) * static_cast<size_t>(ntiles) + static_cast<size_t>(t);
+        uint16_t *sdst = sc_out.data() + blk * 16u;
+        int8_t *bdst0 = q8_out.data() + blk * 512u;
+        int8_t *bdst1 = bdst0 + 256u;
+        for (int lane = 0; lane < 16; ++lane) {
+          const int r = t * 16 + lane;
+          const uint16_t *sg = src + static_cast<size_t>(r) * static_cast<size_t>(K) + static_cast<size_t>(g) * 32u;
+          float vals[32];
+          float am = 0.0f;
+          for (int i = 0; i < 32; ++i) {
+            const float fv = bf16_to_f32(sg[i]);
+            vals[i] = fv;
+            const float af = std::fabs(fv);
+            if (af > am) am = af;
+          }
+          const float sv = (am > 1e-12f) ? (am / 127.0f) : 1.0f;
+          const uint16_t sb = f32_to_bf16_rne(sv);
+          sdst[lane] = sb;
+          const float inv = (am > 1e-12f) ? (1.0f / bf16_to_f32(sb)) : 0.0f;
+          int8_t q[32];
+          for (int i = 0; i < 32; ++i) {
+            int iv = static_cast<int>(std::lrintf(vals[i] * inv));
+            if (iv > 127) iv = 127;
+            if (iv < -127) iv = -127;
+            q[i] = static_cast<int8_t>(iv);
+          }
+          for (int kp = 0; kp < 8; ++kp) {
+            bdst0[kp * 32 + lane * 2 + 0] = q[kp * 2 + 0];
+            bdst0[kp * 32 + lane * 2 + 1] = q[kp * 2 + 1];
+            bdst1[kp * 32 + lane * 2 + 0] = q[16 + kp * 2 + 0];
+            bdst1[kp * 32 + lane * 2 + 1] = q[16 + kp * 2 + 1];
+          }
+        }
+      }
+    }
+  };
   const ShardRange er = cfg.expert_range(rank, tp);
   const int e_local = er.count;
   const int hot_e = std::clamp(hot_experts_per_layer, 0, e_local);
@@ -325,7 +374,47 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
     {
       const auto full_kvb = read_bf16_linear(ck, ap + ".kv_b_proj");
       const int per_h = cfg.qk_nope_head_dim + cfg.v_head_dim;  // 448
-      lw.kv_b_proj = up_bf16(slice_rows_bf16(full_kvb, cfg.kv_lora_rank, hr.begin * per_h, hr.count * per_h));
+      const auto loc_kvb = slice_rows_bf16(full_kvb, cfg.kv_lora_rank, hr.begin * per_h, hr.count * per_h);
+      if (kvb_q8 && cfg.kv_lora_rank == 512 && cfg.qk_nope_head_dim == 192 && cfg.v_head_dim == 256) {
+        const size_t uk_w_h = 6u * 32u * 512u;
+        const size_t uk_s_h = 6u * 32u * 16u;
+        const size_t uv_w_h = 16u * 16u * 512u;
+        const size_t uv_s_h = 16u * 16u * 16u;
+        std::vector<int8_t> all_uk_w(static_cast<size_t>(hr.count) * uk_w_h);
+        std::vector<uint16_t> all_uk_s(static_cast<size_t>(hr.count) * uk_s_h);
+        std::vector<int8_t> all_uv_w(static_cast<size_t>(hr.count) * uv_w_h);
+        std::vector<uint16_t> all_uv_s(static_cast<size_t>(hr.count) * uv_s_h);
+        std::vector<uint16_t> uk_t(512u * 192u);
+        std::vector<int8_t> tmp_w;
+        std::vector<uint16_t> tmp_s;
+        for (int hi = 0; hi < hr.count; ++hi) {
+          const uint16_t *h_base = loc_kvb.data() + static_cast<size_t>(hi) * static_cast<size_t>(per_h) * 512u;
+          for (int d = 0; d < 192; ++d) {
+            const uint16_t *row_d = h_base + static_cast<size_t>(d) * 512u;
+            for (int j = 0; j < 512; ++j) {
+              uk_t[static_cast<size_t>(j) * 192u + static_cast<size_t>(d)] = row_d[j];
+            }
+          }
+          pack_q8_vnni_host(uk_t.data(), 512, 192, tmp_w, tmp_s);
+          std::memcpy(all_uk_w.data() + static_cast<size_t>(hi) * uk_w_h, tmp_w.data(), uk_w_h);
+          std::memcpy(all_uk_s.data() + static_cast<size_t>(hi) * uk_s_h, tmp_s.data(), uk_s_h * 2);
+
+          const uint16_t *uv_src = h_base + 192u * 512u;
+          pack_q8_vnni_host(uv_src, 256, 512, tmp_w, tmp_s);
+          std::memcpy(all_uv_w.data() + static_cast<size_t>(hi) * uv_w_h, tmp_w.data(), uv_w_h);
+          std::memcpy(all_uv_s.data() + static_cast<size_t>(hi) * uv_s_h, tmp_s.data(), uv_s_h * 2);
+        }
+        lw.kv_b_uk_i8 = out.alloc_dev<int8_t>(all_uk_w.size());
+        lw.kv_b_uk_sc = out.alloc_dev<bf16>(all_uk_s.size());
+        lw.kv_b_uv_i8 = out.alloc_dev<int8_t>(all_uv_w.size());
+        lw.kv_b_uv_sc = out.alloc_dev<bf16>(all_uv_s.size());
+        out.upload_pinned(lw.kv_b_uk_i8, all_uk_w.data(), all_uk_w.size());
+        out.upload_pinned(lw.kv_b_uk_sc, all_uk_s.data(), all_uk_s.size() * 2);
+        out.upload_pinned(lw.kv_b_uv_i8, all_uv_w.data(), all_uv_w.size());
+        out.upload_pinned(lw.kv_b_uv_sc, all_uv_s.data(), all_uv_s.size() * 2);
+      } else {
+        lw.kv_b_proj = up_bf16(loc_kvb);
+      }
     }
     {
       const auto full_o = read_bf16_linear(ck, ap + ".o_proj");
@@ -383,12 +472,16 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
     // MLP / LatentMoE
     const std::string mp = p + ".mlp";
     if (!cfg.is_moe_layer(lid)) {
-      lw.dense_gate = up_linear(read_bf16_linear(ck, mp + ".gate_proj"), cfg.dense_intermediate, cfg.hidden);
-      lw.dense_up = up_linear(read_bf16_linear(ck, mp + ".up_proj"), cfg.dense_intermediate, cfg.hidden);
-      lw.dense_down = up_linear(read_bf16_linear(ck, mp + ".down_proj"), cfg.hidden, cfg.dense_intermediate);
+      const int di = cfg.dense_intermediate / tp;
+      const int d0 = rank * di;
+      lw.dense_inter_local = di;
+      lw.dense_gate = up_linear(slice_rows_bf16(read_bf16_linear(ck, mp + ".gate_proj"), cfg.hidden, d0, di), di, cfg.hidden);
+      lw.dense_up = up_linear(slice_rows_bf16(read_bf16_linear(ck, mp + ".up_proj"), cfg.hidden, d0, di), di, cfg.hidden);
+      lw.dense_down = up_linear(slice_cols_bf16(read_bf16_linear(ck, mp + ".down_proj"), cfg.hidden, cfg.dense_intermediate, d0, di),
+                                cfg.hidden, di);
       lw.post_fc2_norm = up_bf16(read_bf16_vec(ck, mp + ".post_fc2_norm.weight"));
     } else {
-      lw.router_w = up_bf16(read_bf16_vec(ck, mp + ".gate.weight"));
+      lw.router_w = up_linear(read_bf16_vec(ck, mp + ".gate.weight"), cfg.n_routed_experts, cfg.hidden);
       lw.router_bias = up_f32(read_f32_tensor(ck, mp + ".gate.e_score_correction_bias"));
       lw.routed_up_proj = up_linear(read_bf16_linear(ck, mp + ".routed_expert_up_proj"), cfg.hidden, cfg.moe_hidden);
       // Fused [routed_down_proj (1536) ; TP-sharded shared_gate (si) ; TP-sharded shared_up (si)] -> 1 launch instead of 3!
