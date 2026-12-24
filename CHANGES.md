@@ -18,6 +18,24 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+### B-Line `v1.5.5` — Tencent `Hy4.1-flash` Roofline Overhaul (`2.2×` Decode, `2.3×` Prefill, Real `96`-Tensor XMX Sparse Indexer, `1× B70/B65` 64 GB RAM Hybrid) (24 Dec 2026)
+- **Real `96`-Tensor Compressed Sparse Indexer (`HYV4FlashIndexer`) + Xe2 XMX DPAS Scoring (`src/arch/hy41/`):**
+  - Loads all 96 shipped `compressed_indexer.*` tensors across the 12 DSA layers (`[0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41]`) with a rollback-safe 16-slot tail ring (`idx_tail_keys`) and full prefix-cache snapshot/fork support.
+  - Added Xe2 ESIMD XMX DPAS multi-query Stage 1 (`Hy41IdxScoreXmxK`: 16 queries share 16 compressed key groups in `8 KiB` SLM via cooperative VNNI-2 transpose + `16× xmx::dpas<8, 8>`) and exact deterministic O(G) 2-pass radix top-511 group selection (`2,048` attended tokens). Speeds up `32K` prefill **`1.90×`** over dense DSA (`527.3 → 1,000.1 tok/s`) with `4/4` `no_think` verbatim NIAH PASS at `4K / 16K / 32K / 64K` and flat `847.3 tok/s` prefill at `128K`.
+- **Battlemage Xe2 XMX Roofline MoE, Prefill & Decode Kernels (`ZERO_WARNINGS_AND_SPILLS`, `2,288` ESIMD max `496 B`):**
+  - Wave 1 `INT4-g128` SOA-16 on-load repack + uniform `kSplit=2` Xe2 XMX DPAS (`0.030 ms/L` = `490 GB/s` at `k=1`, `0.033 ms/L` at `k=4`, `0.047 ms/L` at `k=8`; `46/46` live B70 parity `max_err = 5.96e-08`), zero `oneDNN` on MoE prefill (`XEN_HY41_MOE_PF_ONEDNN=0` default).
+  - 1-WG-per-row SLM job-filtered MoE reduce (`submit_moe_reduce_stage_slm`) for both `INT4` and `IQ` batched paths (~`1,536×` less job metadata reads on 512-token prefill, deterministic ascending FP32 reduction order).
+  - 16× head-shared tiled MLA prefill FlashAttention (`18 KiB` SLM), `Q8_G32` VNNI-2 XMX MLA decode (`k_mla_absorb_q_q8`, `k_mla_project_v_and_gate_q8`, C14-clean 4-part Cody-Waite RoPE), 2-stage FlashDecoding Split-KV (`kFaSplitHi=64`, **`5.18×`** faster `31.5K` decode), zero-barrier SG16 register top-16 router, TP-sharded L0 dense MLP, and AVX2+FMA Wave 2 `IQ3_S/IQ2_S/IQ2_XXS` CPU cold-expert pool.
+- **Async Background Engram Prefetch + GPU-Resident `DFly2.1` + `WIRE_I8` Alignment:**
+  - True async background Engram prefetch (`0.71 ms/step`) + `MADV_NOHUGEPAGE`, 128B-aligned `WIRE_I8` P2P AllReduce, GPU-resident Card-0 `DFly2.1` KV ring + SYCL graph, and `7.9×` KV prefix cache reuse.
+- **Verified Live Hardware Speeds (`FAULT_DELTA = 0`):**
+  - `4× Arc Pro B70` (`INT4-Main`, `KL 0.00000`, `20.36 GiB/card`): **`53.8 tok/s`** plain (`T=1.0`, `54.7` pure) / **`71.7` (`T=1.0`) & `77.3` E2E (`81.9` pure, Greedy, `exact_match=True`) tok/s** `DFly2.1`; **`1,069.5 / 1,033.7 / 1,000.1 / 937.9 / 847.3 tok/s`** prefill (`4K–128K`); `1M` ctx + GPU `DFly2.1` in `26.18 GiB/card` (`599.2 tok/s` `41K` PF, `40.73 tok/s` decode).
+  - `3× Arc Pro B70` (`IQ3_S-Flagship`, `23.72 GiB/card`, `0` cold RAM): **`54.0 tok/s`** plain / **`68.0` (`T=1.0`) & `75.1 tok/s` (Greedy, `exact_match=True`)** `DFly2.1`, **`870.3 tok/s`** `4K` prefill.
+  - `2× Arc Pro B70` (`IQ2_S-Mix`, `28.07 GiB/card`, `0` cold RAM): **`48.3 tok/s`** plain, **`622.9 tok/s`** `4K` prefill.
+  - `2× Arc Pro B70 / B60` (`IQ2_XXS-Mix`, `22.28 GiB/card`, `0` cold RAM): **`48.6 tok/s`** plain / **`63.7` (`T=1.0`) & `70.1 tok/s` (Greedy)** `DFly2.1`, **`629.5 tok/s`** `4K` prefill.
+  - `1× Arc Pro B70 / B65` (`IQ2_XXS-Mix` Hybrid, `28.84 GiB` VRAM + `14.52 GiB` cold RAM — fits `64 GB` RAM desktops!): **`17.9 / 18.3 tok/s`** plain (`20.4–21.4` pure) / **`19.8 / 22.7 tok/s`** `DFly2.1` (`exact_match=True`), flat `116.1 → 114.6 tok/s` (`4K–30K`).
+- **Full Cookbook Hygiene (`0 MISSING` across all 7 architectures):** Added `decode_image_aux()` (HEIC/AVIF/WebP), Issue `#76` pre-load `DFly2.1` validation in `check_options()`, runtime Sysman VRAM sizing, iGPU L2 guard, and lossless `--copy-lookup 1` on `hy41`.
+
 ### B-Line `v1.5.4` — Tencent `Hy4.1-flash` (Wave 1E + Wave 2 Pure-VRAM `IQ` Roofline), Post-Image KV Prefix Caching, & Community Muse Speedups (`#116–#119`) (24 Dec 2026)
 - **New Native Architecture — Tencent `Hy4.1-flash` (`src/arch/hy41/`, `8/8` B-Line Cookbook PASS, `FAULT_DELTA = 0`):**
   - Full native C++20/SYCL/ESIMD implementation (`42` layers, `512` routed experts, `12× DSA MLA + 30× SWA`, `4`-stream IHC, native 4-layer `HY41ENG1` `FP8-E4M3` Engram at `0.000 GiB` VRAM via Host RAM `mmap` `<5 µs/tok` or NVMe `pread` `<0.15 ms/tok`, `DFly2.1` 5-layer speculative drafter, and 27-layer `SigLIP2` `Q8-g128` vision up to `2048×2048`).
