@@ -190,6 +190,63 @@ void test_engram_fp8_and_store() {
       CHECK(std::fabs(bf16_to_f32(out[static_cast<size_t>(h * 96 + 1)]) + 0.25f) == 0.0f, "FP8 decoded -0.25 exact");
     }
   }
+  // Synthetic 4-layer EngramStore test for persistent pool + lookup_slots_bf16 + start_async_slots/wait_async
+  {
+    const int lids[4] = {1, 11, 21, 31};
+    std::ostringstream mj;
+    mj << "{\n  \"engram_pad_id\": 0,\n  \"layers\": {\n";
+    for (int s = 0; s < 4; ++s) {
+      const int lid = lids[s];
+      put_u32(16, static_cast<uint32_t>(lid));
+      const std::string bname = "engram_L" + std::to_string(lid) + ".bin";
+      const std::string lname = "lookup_table_L" + std::to_string(lid) + ".bin";
+      {
+        std::ofstream lf(tmp / lname, std::ios::binary);
+        lf.write(reinterpret_cast<const char *>(lut.data()), static_cast<std::streamsize>(lut.size() * 4));
+      }
+      {
+        std::ofstream bf(tmp / bname, std::ios::binary);
+        bf.write(reinterpret_cast<const char *>(hdr), 64);
+        bf.write(reinterpret_cast<const char *>(rows.data()), static_cast<std::streamsize>(rows.size()));
+      }
+      mj << "    \"" << lid << "\": {\"file\": \"" << bname << "\", \"lookup_table_file\": \"" << lname
+         << "\", \"head_vocab_sizes\": [2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2], "
+            "\"head_offsets\": [0,2,4,6,8,10,12,14,16,18,20,22,24,26,28,30], "
+            "\"hash_multipliers\": [101, 211, 307]}" << (s < 3 ? ",\n" : "\n");
+    }
+    mj << "  }\n}\n";
+    std::ofstream mf(tmp / "engram_meta.json");
+    mf << mj.str();
+  }
+  {
+    EngramStore smm, spr;
+    smm.open(tmp.string(), EngramBackend::mmap);
+    spr.open(tmp.string(), EngramBackend::pread);
+    const int32_t t0[3] = {10, 20, 30}, tm1[3] = {5, 10, 20}, tm2[3] = {0, 5, 10};
+    std::vector<uint16_t> bm[4], bp[4], ba[4];
+    uint16_t *pm[4], *pp[4], *pa[4];
+    for (int i = 0; i < 4; ++i) {
+      bm[i].assign(3 * 16 * 96, 0);
+      bp[i].assign(3 * 16 * 96, 0);
+      ba[i].assign(3 * 16 * 96, 0);
+      pm[i] = bm[i].data();
+      pp[i] = bp[i].data();
+      pa[i] = ba[i].data();
+    }
+    smm.lookup_slots_bf16(0, 4, 3, t0, tm1, tm2, pm);
+    spr.lookup_slots_bf16(0, 4, 3, t0, tm1, tm2, pp);
+    spr.start_async_slots(0, 1, 3, t0, tm1, tm2, pa);
+    spr.wait_async();
+    spr.start_async_slots(1, 4, 3, t0, tm1, tm2, pa);
+    spr.wait_async();
+    for (int i = 0; i < 4; ++i) {
+      std::vector<uint16_t> ref(3 * 16 * 96, 0);
+      smm.lookup_batch_bf16(i, 3, t0, tm1, tm2, ref.data());
+      CHECK(bm[i] == ref, "lookup_slots_bf16 mmap matches lookup_batch_bf16");
+      CHECK(bp[i] == ref, "lookup_slots_bf16 pread matches lookup_batch_bf16");
+      CHECK(ba[i] == ref, "start_async_slots/wait_async matches lookup_batch_bf16");
+    }
+  }
   fs::remove_all(tmp);
 
   // If live repacked Engram store exists on this machine, open & verify real lookup on BOTH mmap & pread!

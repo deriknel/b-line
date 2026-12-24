@@ -288,10 +288,13 @@ struct Model::Impl {
   using ExecGraph =
       sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
 
-  // Full 42-layer zero-sync persistent graph (pure-VRAM TP=3/4 with GPU routing!)
+  // 3-stage persistent pure-VRAM SYCL graphs (L0 | L1..L10 | L11..L41+head) so async Engram
+  // L1 prefetch hides behind L0 and L11/L21/L31 prefetch hides behind L1..L10 with 0 GPU waits!
   struct FullStepGraphs {
-    std::vector<ExecGraph> last_only;  // [tp] compute_logits_all == false
-    std::vector<ExecGraph> all_rows;   // [tp] compute_logits_all == true
+    std::vector<ExecGraph> stage0;       // [tp] L0 (dense)
+    std::vector<ExecGraph> stage1;       // [tp] L1..L10 (uses L1 Engram)
+    std::vector<ExecGraph> stage2_last;  // [tp] L11..L41 + final head (last row)
+    std::vector<ExecGraph> stage2_all;   // [tp] L11..L41 + final head (all rows)
   };
 
   // Per-layer persistent graphs for hybrid TP=1/2 tiers (graphs 95% of every layer around CPU cold MoE!)
@@ -1167,32 +1170,35 @@ struct Model::Impl {
     }
   }
 
-  void enqueue_full_42l_gpu_body(int rows, bool compute_logits_all) {
-    // Tight static max_jobs cap + *n_jobs_dev early exit -> skips empty slots cleanly on rows=1..8!
-    const int max_jobs = (rows == 1) ? cfg.topk : std::min(kMaxBatchedJobs, rows * cfg.topk);
-    // Layer 0 (dense)
-    enqueue_attn_compute(0, rows);
-    enqueue_attn_ar_res(0, rows);
-    enqueue_l0_dense(rows);
-    // Layers 1..41 (LatentMoE with zero-sync GPU worklist + zero-memset direct-BF16 output!)
-    for (int lid = 1; lid < cfg.layers; ++lid) {
-      const int eslot = cfg.engram_slot(lid);
-      if (eslot >= 0) enqueue_engram_gpu(lid, eslot, rows);
-      enqueue_attn_compute(lid, rows);
-      enqueue_attn_ar_res(lid, rows);
-      enqueue_moe_pre(lid, rows, /*route_all_ranks=*/true);
-      enqueue_moe_gpu_fast(lid, rows, max_jobs);
-      enqueue_moe_post(lid, rows, /*lat_already_bf16=*/true);
+  void enqueue_full_layer_range(int l_begin, int l_end, int rows, int max_jobs) {
+    for (int lid = l_begin; lid < l_end; ++lid) {
+      if (!cfg.is_moe_layer(lid)) {
+        enqueue_attn_compute(lid, rows);
+        enqueue_attn_ar_res(lid, rows);
+        enqueue_l0_dense(rows);
+      } else {
+        const int eslot = cfg.engram_slot(lid);
+        if (eslot >= 0) enqueue_engram_gpu(lid, eslot, rows);
+        enqueue_attn_compute(lid, rows);
+        enqueue_attn_ar_res(lid, rows);
+        enqueue_moe_pre(lid, rows, /*route_all_ranks=*/true);
+        enqueue_moe_gpu_fast(lid, rows, max_jobs);
+        enqueue_moe_post(lid, rows, /*lat_already_bf16=*/true);
+      }
     }
-    enqueue_final_head(rows, compute_logits_all);
   }
 
-  // Try executing ALL 42 layers + lm_head as ONE single persistent Level-Zero SYCL command_graph!
-  bool try_run_full_42l_graphed(int rows, bool compute_logits_all) {
+  FullStepGraphs *ensure_full_stage_graphs(int rows, bool compute_logits_all) {
     auto &entry = full_graphs[rows];
-    auto &vec = compute_logits_all ? entry.all_rows : entry.last_only;
-    if (vec.empty()) {
-      namespace sx = sycl::ext::oneapi::experimental;
+    auto &s2 = compute_logits_all ? entry.stage2_all : entry.stage2_last;
+    if (!entry.stage0.empty() && !entry.stage1.empty() && !s2.empty()) return &entry;
+
+    namespace sx = sycl::ext::oneapi::experimental;
+    const int max_jobs = (rows == 1) ? cfg.topk : std::min(kMaxBatchedJobs, rows * cfg.topk);
+    const int split1 = std::min(1, cfg.layers);
+    const int split2 = std::min(11, cfg.layers);
+
+    auto rec_stage = [&](auto &&fn) -> std::vector<ExecGraph> {
       std::vector<sx::command_graph<sx::graph_state::modifiable>> gs;
       gs.reserve(static_cast<size_t>(tp));
       for (int r = 0; r < tp; ++r) {
@@ -1200,25 +1206,48 @@ struct Model::Impl {
       }
       try {
         for (int r = 0; r < tp; ++r) gs[static_cast<size_t>(r)].begin_recording(*qs[static_cast<size_t>(r)]);
-        enqueue_full_42l_gpu_body(rows, compute_logits_all);
+        fn();
         for (int r = 0; r < tp; ++r) gs[static_cast<size_t>(r)].end_recording();
-        vec.reserve(static_cast<size_t>(tp));
-        for (int r = 0; r < tp; ++r) vec.push_back(gs[static_cast<size_t>(r)].finalize());
-        if (!graphs_logged) {
-          graphs_logged = true;
-          std::fprintf(stderr, "hy41: recorded persistent L0 42-layer single SYCL graph (TP=%d, rows=%d, wire=%s)\n",
-                       tp, rows, use_wire_i8 ? "WIRE_I8" : "BF16");
-        }
-      } catch (const std::exception &ex) {
+        std::vector<ExecGraph> out;
+        out.reserve(static_cast<size_t>(tp));
+        for (int r = 0; r < tp; ++r) out.push_back(gs[static_cast<size_t>(r)].finalize());
+        return out;
+      } catch (...) {
         for (auto &g : gs) { try { g.end_recording(); } catch (...) {} }
-        vec.clear();
-        use_graphs = false;
-        std::fprintf(stderr, "hy41: warn: SYCL 42L graph recording failed (%s); falling back to direct execution\n", ex.what());
-        return false;
+        throw;
       }
+    };
+
+    try {
+      if (entry.stage0.empty()) {
+        entry.stage0 = rec_stage([&]() { enqueue_full_layer_range(0, split1, rows, max_jobs); });
+      }
+      if (entry.stage1.empty()) {
+        entry.stage1 = rec_stage([&]() { enqueue_full_layer_range(split1, split2, rows, max_jobs); });
+      }
+      if (s2.empty()) {
+        s2 = rec_stage([&]() {
+          enqueue_full_layer_range(split2, cfg.layers, rows, max_jobs);
+          enqueue_final_head(rows, compute_logits_all);
+        });
+      }
+      if (!graphs_logged) {
+        graphs_logged = true;
+        std::fprintf(stderr,
+                     "hy41: recorded persistent L0 3-stage 42-layer SYCL graphs (TP=%d, rows=%d, wire=%s, async_engram=1)\n",
+                     tp, rows, use_wire_i8 ? "WIRE_I8" : "BF16");
+      }
+      return &entry;
+    } catch (const std::exception &ex) {
+      entry.stage0.clear();
+      entry.stage1.clear();
+      entry.stage2_last.clear();
+      entry.stage2_all.clear();
+      use_graphs = false;
+      std::fprintf(stderr, "hy41: warn: SYCL 3-stage graph recording failed (%s); falling back to direct execution\n",
+                   ex.what());
+      return nullptr;
     }
-    for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(vec[static_cast<size_t>(r)]);
-    return true;
   }
 
   // Ensure per-layer persistent graphs exist for hybrid tiers (1x/2x B70 with CPU cold experts)
@@ -1386,47 +1415,89 @@ struct Model::Impl {
       eng_tok_t[static_cast<size_t>(r)] = (tokens_h[r] >= cfg.vocab) ? cfg.engram_pad_id : tokens_h[r];
     }
 
-    // Pre-lookup ALL 4 Engram slots (L1, L11, L21, L31) & enqueue ALL pinned H2D DMAs with ZERO pre-graph wait()!
-    {
-      const double te0 = do_prof ? now_ms() : 0.0;
-      const size_t streams_bytes = static_cast<size_t>(rows) * 4u * static_cast<size_t>(H) * 2u;
-      const size_t eng_bytes = static_cast<size_t>(rows) * 16u * 96u * 2u;
-      for (int es = 0; es < 4; ++es) {
-        engram.lookup_batch_bf16(es, rows, eng_tok_t.data(), tok_tm1.data(), tok_tm2.data(), cs[0].eng_host_pinned[sb][es]);
+    // Async Background Engram Prefetch Pipeline:
+    //   1) Immediately H2D input streams/slots/pos/mask + launch L0 on GPU (t = 0.0 ms!)
+    //   2) In parallel on persistent 16-thread EngramWorkerPool, prefetch L1 (slot 0) behind GPU L0
+    //   3) Flush L1 H2D + start async prefetch of L11/L21/L31 (slots 1..3) behind GPU L1..L10 (~6-8 ms!)
+    //   4) Flush L11/L21/L31 H2D (0.00 ms stall!) before L11..L41 + head
+    struct EngramAsyncGuard {
+      EngramStore &store;
+      ~EngramAsyncGuard() {
+        try { store.wait_async(); } catch (...) {}
       }
+    } engram_guard{engram};
+
+    const size_t streams_bytes = static_cast<size_t>(rows) * 4u * static_cast<size_t>(H) * 2u;
+    const size_t eng_bytes = static_cast<size_t>(rows) * 16u * 96u * 2u;
+    for (int rank = 0; rank < tp; ++rank) {
+      auto &q = *qs[static_cast<size_t>(rank)];
+      auto &s = cs[static_cast<size_t>(rank)];
+      q.memcpy(s.streams, streams_p, streams_bytes);
+      q.memcpy(s.d_slots, slots_p, static_cast<size_t>(rows) * 4);
+      q.memcpy(s.d_pos, pos_p, static_cast<size_t>(rows) * 4);
+      h2d_ev[sb][rank] = q.memcpy(s.eng_mask, mask_p, static_cast<size_t>(rows));
+      h2d_ev_valid[sb][rank] = true;
+    }
+    engram.start_async_slots(0, 1, rows, eng_tok_t.data(), tok_tm1.data(), tok_tm2.data(), cs[0].eng_host_pinned[sb]);
+
+    bool eng_l1_flushed = false;
+    bool eng_rest_flushed = false;
+    auto flush_l1_and_prefetch_rest = [&]() {
+      if (eng_l1_flushed) return;
+      const double te0 = do_prof ? now_ms() : 0.0;
+      engram.wait_async();
       for (int rank = 0; rank < tp; ++rank) {
         auto &q = *qs[static_cast<size_t>(rank)];
         auto &s = cs[static_cast<size_t>(rank)];
-        q.memcpy(s.streams, streams_p, streams_bytes);
-        q.memcpy(s.d_slots, slots_p, static_cast<size_t>(rows) * 4);
-        q.memcpy(s.d_pos, pos_p, static_cast<size_t>(rows) * 4);
-        q.memcpy(s.eng_mask, mask_p, static_cast<size_t>(rows));
-        for (int es = 0; es < 4; ++es) {
+        h2d_ev[sb][rank] = q.memcpy(s.eng_embs_all[0], cs[0].eng_host_pinned[sb][0], eng_bytes);
+        h2d_ev_valid[sb][rank] = true;
+      }
+      eng_l1_flushed = true;
+      if (do_prof) prof.engram_ms += now_ms() - te0;
+      engram.start_async_slots(1, 4, rows, eng_tok_t.data(), tok_tm1.data(), tok_tm2.data(), cs[0].eng_host_pinned[sb]);
+    };
+    auto flush_rest = [&]() {
+      if (eng_rest_flushed) return;
+      if (!eng_l1_flushed) flush_l1_and_prefetch_rest();
+      const double te0 = do_prof ? now_ms() : 0.0;
+      engram.wait_async();
+      for (int rank = 0; rank < tp; ++rank) {
+        auto &q = *qs[static_cast<size_t>(rank)];
+        auto &s = cs[static_cast<size_t>(rank)];
+        for (int es = 1; es < 4; ++es) {
           h2d_ev[sb][rank] = q.memcpy(s.eng_embs_all[es], cs[0].eng_host_pinned[sb][es], eng_bytes);
         }
         h2d_ev_valid[sb][rank] = true;
       }
-      if (do_prof) {
-        sync_if_prof();
-        prof.engram_ms += now_ms() - te0;
-      }
-    }
+      eng_rest_flushed = true;
+      if (do_prof) prof.engram_ms += now_ms() - te0;
+    };
 
     const int log_rows = compute_logits_all ? rows : 1;
     auto &q0 = *qs[0];
     auto &s0 = cs[0];
 
-    // Fast Path A: Pure-VRAM (TP=3/4) FULL 42-LAYER SINGLE PERSISTENT SYCL GRAPH (0 host syncs!)
+    // Fast Path A: Pure-VRAM (TP=3/4) 3-STAGE PERSISTENT SYCL GRAPHS (0 GPU waits + fully overlapped Engram!)
     bool ran_full_graph = false;
     if (use_graphs && !do_prof && dump_taps_path.empty() && !any_cold && use_gpu_route && rows <= 8) {
-      ran_full_graph = try_run_full_42l_graphed(rows, compute_logits_all);
+      if (FullStepGraphs *fg = ensure_full_stage_graphs(rows, compute_logits_all)) {
+        for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(fg->stage0[static_cast<size_t>(r)]);
+        flush_l1_and_prefetch_rest();
+        for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(fg->stage1[static_cast<size_t>(r)]);
+        flush_rest();
+        auto &s2 = compute_logits_all ? fg->stage2_all : fg->stage2_last;
+        for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(s2[static_cast<size_t>(r)]);
+        ran_full_graph = true;
+      }
     }
 
     // Fast Path B: Hybrid (TP=1/2 with CPU cold experts) PER-LAYER PERSISTENT SYCL GRAPHS
     if (!ran_full_graph && use_graphs && !do_prof && dump_taps_path.empty() && rows <= 8) {
       if (HybridRowGraphs *hg = ensure_hybrid_graphs(rows)) {
         for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(hg->l0[static_cast<size_t>(r)]);
+        flush_l1_and_prefetch_rest();
         for (int lid = 1; lid < cfg.layers; ++lid) {
+          if (lid == 11) flush_rest();
           for (int r = 0; r < tp; ++r) {
             qs[static_cast<size_t>(r)]->ext_oneapi_graph(hg->pre[static_cast<size_t>(lid)][static_cast<size_t>(r)]);
           }
@@ -1450,6 +1521,7 @@ struct Model::Impl {
             qs[static_cast<size_t>(r)]->ext_oneapi_graph(hg->post[static_cast<size_t>(lid)][static_cast<size_t>(r)]);
           }
         }
+        flush_rest();
         q0.ext_oneapi_graph(compute_logits_all ? hg->head_all[0] : hg->head_last[0]);
         ran_full_graph = true;
       }
@@ -1458,6 +1530,8 @@ struct Model::Impl {
     // Direct Execution Path (prefill rows > 8, profiling, tap dumps, or --graphs 0)
     if (!ran_full_graph) {
       for (int lid = 0; lid < cfg.layers; ++lid) {
+        if (lid == 1) flush_l1_and_prefetch_rest();
+        if (lid == 11) flush_rest();
         const int eslot = cfg.engram_slot(lid);
         if (eslot >= 0) {
           const double ts0 = do_prof ? now_ms() : 0.0;

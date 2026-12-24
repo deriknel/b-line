@@ -46,13 +46,16 @@ class EngramLayerReader {
   void hash_token(int32_t tok_t, int32_t tok_tm1, int32_t tok_tm2, int64_t out_flat_idx[16]) const;
 
   // Read & decode `n_indices` rows (each 96 bf16) into `out_bf16` ([n_indices * 96]).
-  // For backend == pread and n_indices >= 32, dispatches across a small thread pool for NVMe queue depth.
+  // Dispatches across a persistent worker pool (pread: n_indices >= 4, mmap: n_indices >= 32).
   void lookup_rows_bf16(const int64_t *flat_indices, int n_indices, uint16_t *out_bf16) const;
+  void lookup_row_range_bf16(const int64_t *flat_indices, int i0, int i1, uint16_t *out_bf16) const;
+  bool is_mlocked() const { return mlocked_; }
 
  private:
   int fd_ = -1;
   void *mm_ = nullptr;
   size_t mm_len_ = 0;
+  bool mlocked_ = false;
   int layer_idx_ = -1;
   uint32_t mode_ = 1;
   uint64_t n_rows_ = 0;
@@ -69,7 +72,13 @@ class EngramLayerReader {
 
 class EngramStore {
  public:
-  EngramStore() = default;
+  EngramStore();
+  ~EngramStore();
+  EngramStore(const EngramStore &) = delete;
+  EngramStore &operator=(const EngramStore &) = delete;
+  EngramStore(EngramStore &&) noexcept;
+  EngramStore &operator=(EngramStore &&) noexcept;
+
   void open(const std::string &engram_dir, EngramBackend backend = EngramBackend::mmap);
   bool is_open() const { return !layers_.empty(); }
   EngramBackend backend() const { return backend_; }
@@ -83,13 +92,26 @@ class EngramStore {
   void lookup_batch_bf16(int slot, int rows, const int32_t *tok_t, const int32_t *tok_tm1, const int32_t *tok_tm2,
                          uint16_t *out_bf16) const;
 
+  // Parallel multi-slot lookup across slots [slot_begin, slot_end) in ONE persistent-pool wave!
+  // out_ptrs[s] must point to [rows * 16 * 96] uint16_t for every s in [slot_begin, slot_end).
+  void lookup_slots_bf16(int slot_begin, int slot_end, int rows, const int32_t *tok_t, const int32_t *tok_tm1,
+                         const int32_t *tok_tm2, uint16_t *const out_ptrs[4]) const;
+
+  // Persistent background async prefetch (0 per-step thread spawns): overlaps Engram reads behind GPU layers!
+  // Safe to call repeatedly: always pair with wait_async() before reading out_ptrs or reusing buffers.
+  void start_async_slots(int slot_begin, int slot_end, int rows, const int32_t *tok_t, const int32_t *tok_tm1,
+                         const int32_t *tok_tm2, uint16_t *const out_ptrs[4]);
+  void wait_async();
+
   // Resolve Engram directory cleanly (explicit --engram-tables or sibling ../Engram-FP8 / ../engram-fp8).
   static std::string resolve_dir(const std::string &model_dir, const std::string &explicit_dir);
 
  private:
+  struct AsyncState;
   std::string dir_;
   EngramBackend backend_ = EngramBackend::mmap;
   std::vector<EngramLayerReader> layers_;
+  std::unique_ptr<AsyncState> async_;
 };
 
 }  // namespace xenithium::arch::hy41
