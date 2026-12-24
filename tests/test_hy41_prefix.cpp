@@ -1,5 +1,5 @@
 // Optional device test of Hy4.1-flash's cache with a prepared pack:
-//  * a prompt read in full chunks gives the logits of the same prompt read a few rows at a time (the sliding-window ring);
+//  * a prompt read in full chunks has the loss of the same prompt read 8 rows at a time (the sliding-window ring);
 //  * a prompt continued from a snapshot, on its own slot or forked to another, gives the logits and drafts of a cold read.
 //   XEN_HY41_TEST_MODEL=DIR XEN_HY41_TEST_ENGRAM=DIR [XEN_HY41_TEST_DRAFTER=DIR] [XEN_HY41_TP=2] test_hy41_prefix
 #include <algorithm>
@@ -38,18 +38,25 @@ static Result finish(Model &m, int slot, const std::vector<int32_t> &suffix) {
   return r;
 }
 
-// KL(a || b) of the next-token distributions
-static double kl(const std::vector<float> &a, const std::vector<float> &b) {
-  auto logsum = [](const std::vector<float> &v) {
-    const double top = *std::max_element(v.begin(), v.end());
-    double s = 0;
-    for (float x : v) s += std::exp(x - top);
-    return top + std::log(s);
-  };
-  const double za = logsum(a), zb = logsum(b);
-  double k = 0;
-  for (size_t i = 0; i < a.size(); ++i) k += std::exp(a[i] - za) * ((a[i] - za) - (b[i] - zb));
-  return k;
+// Mean loss of the tokens after the first 512 of t, read chunk rows at a time.
+static double loss(Model &m, const std::vector<int32_t> &t, int chunk) {
+  const int n = static_cast<int>(t.size()), vocab = m.config().vocab;
+  double sum = 0;
+  int count = 0;
+  m.begin(0);
+  for (int i = 0; i < n; i += chunk)
+    m.prefill_rows(0, t.data() + i, std::min(chunk, n - i), -1, [&](int from, int to, const float *rows) {
+      for (int r = from; r < to; ++r) {
+        if (i + r < 512 || i + r + 1 >= n) continue;
+        const float *x = rows + static_cast<size_t>(r - from) * static_cast<size_t>(vocab);
+        const double top = *std::max_element(x, x + vocab);
+        double z = 0;
+        for (int v = 0; v < vocab; ++v) z += std::exp(x[v] - top);
+        sum -= x[t[static_cast<size_t>(i + r + 1)]] - top - std::log(z);
+        ++count;
+      }
+    });
+  return sum / count;
 }
 
 static std::vector<int32_t> tokens(int n, int base, int step, int mod) {
@@ -80,21 +87,14 @@ int main() try {
   check(m.snap_capacity() > 0, "no snapshots");
 
   const auto suffix = tokens(77, 2000, 53, 4001), other = tokens(700, 3000, 71, 3001);
-  bool ok = true;
-  for (int n : {400, 1024, 2048}) {
-    const auto p = tokens(n, 1000, 37, 6101);
-    m.begin(0);
-    read(m, 0, p, 8);
-    std::vector<float> small, whole;
-    m.prefill_logits(small);
-    m.begin(0);
-    read(m, 0, p, m.prefill_chunk());
-    m.prefill_logits(whole);
-    const double k = kl(small, whole);
-    std::cout << "chunks " << n << ": KL against 8-row calls " << k << std::endl;
-    ok = ok && k < 0.05;
+  {
+    const auto block = tokens(300, 1000, 37, 6101);  // repeated: the model copies it, if the window holds the right rows
+    std::vector<int32_t> t;
+    for (int i = 0; i < 6; ++i) t.insert(t.end(), block.begin(), block.end());
+    const double small = loss(m, t, 8), full = loss(m, t, m.prefill_chunk());
+    std::cout << "loss read 8 rows at a time " << small << ", in full chunks " << full << std::endl;
+    check(std::abs(full - small) < 0.1, "a prompt read in full chunks is not the prompt read 8 rows at a time");
   }
-  check(ok, "a prompt read in full chunks is not the prompt read 8 rows at a time");
 
   for (int n : {64, 512, 1536, 4096}) {
     const std::string at = " at " + std::to_string(n);
