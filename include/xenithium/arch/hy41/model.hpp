@@ -54,6 +54,7 @@ struct ModelOptions {
   double drafter_cut = 0.02;                  // confidence probability cutoff (0 = disabled)
   bool graphs = true;                         // persistent multi-card SYCL command_graph capture/replay (L0 v2)
   bool copy_lookup = false;                   // lossless context copy-lookup (--copy-lookup 1, 0.00 GiB VRAM)
+  bool ze_tree = true;                        // exact T=1.0 16-node adaptive ZE tree (--spec-mode ze|exact)
 };
 
 class Model final : public core::StepModel {
@@ -89,6 +90,7 @@ class Model final : public core::StepModel {
   // Speculative decoding (DFly2.1 5-layer KV/Index-shared drafter)
   int draft_depth(int sequences) const override;
   bool verifies_trees(std::span<const int> slots, std::span<const int> rows) const override;
+  std::vector<int> draft_parents(int slot) const override;
   void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) override;
   std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override;
   void verify(const std::vector<SpecSeg> &segs) override;

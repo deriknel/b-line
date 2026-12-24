@@ -384,7 +384,8 @@ class Backend final : public serve::Backend {
     mo.drafter_cut = resolve_dfly_cut(tp, o.drafter_cut, o.drafter_cut_explicit);
     mo.drafter_int4 = (o.drafter_int4 != 0);
     mo.graphs = o.graphs;
-    mo.copy_lookup = (o.copy_lookup != 0);
+    mo.copy_lookup = (o.copy_lookup != 0 || o.burst_edit != 0);
+    mo.ze_tree = (o.spec_mode != "exact");
     return mo;
   }
 

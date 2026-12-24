@@ -50,7 +50,8 @@ void k_ihc_pre_post(sycl::queue &q, int rows, int H,
 void k_ihc_pre_rmsnorm(sycl::queue &q, int rows, int H,
                        const bf16 *streams, const float *fn, const float *base, const float *scale,
                        float hc_magnitude, float hc_eps, float rms_eps,
-                       const bf16 *norm_w, float *out_post, bf16 *out_norm);
+                       const bf16 *norm_w, float *out_post, bf16 *out_norm,
+                       float *part_scratch = nullptr);
 
 // 4) iHC residual add: streams[r, s, h] = bf16(post[r, s] * float(y[r, h]) + float(streams[r, s, h]))
 void k_ihc_residual_add(sycl::queue &q, int rows, int H, bf16 *streams, const bf16 *y, const float *post);
@@ -94,7 +95,8 @@ void k_mla_kv_prepare_and_store(sycl::queue &q, int rows, int kv_rank, int qk_ro
                                 bf16 *swa_kv_bf16,
                                 int8_t *dsa_kv_i8, float *dsa_kv_s_f32,
                                 uint8_t *dsa_kv_i4, uint16_t *dsa_kv_i4_s,
-                                float *dfly_latent_out = nullptr);
+                                float *dfly_latent_out = nullptr,
+                                const int32_t *rope_positions = nullptr);
 
 // 10) Exact MLA Attention with FP32 learnable per-head sinks (`s_aux`) and sigmoid `linear_gate`!
 //     Computes for each row r (slot_ids[r], pos = positions[r]):
@@ -129,7 +131,18 @@ void k_mla_attend_latent_sinks(sycl::queue &q, int rows, int n_heads, int kv_ran
                                const uint8_t *dsa_kv_i4, const uint16_t *dsa_kv_i4_s,
                                const int32_t *sparse_indices, int sparse_k,
                                bf16 *o_latent_512,
-                               float *split_acc = nullptr, float *split_ml = nullptr);
+                               float *split_acc = nullptr, float *split_ml = nullptr,
+                               const int32_t *rope_positions = nullptr,
+                               const uint16_t *tree_mask = nullptr);
+
+// In-place ascending tree KV compaction for accepted path[0..n-1] (path[i] >= i guaranteed!)
+void k_hy41_compact_tree_kv(sycl::queue &q, int slot, int base_pos, int n_accept,
+                            const int32_t *path_dev,
+                            bool is_swa, int swa_ring_cap, int max_ctx, int kv_mode,
+                            bf16 *swa_kv_bf16,
+                            int8_t *dsa_kv_i8, float *dsa_kv_s_f32,
+                            uint8_t *dsa_kv_i4, uint16_t *dsa_kv_i4_s,
+                            bf16 *dfly_ring_bf16 = nullptr, int dfly_ring_cap = 0);
 
 void k_mla_project_v_and_gate(sycl::queue &q, int rows, int n_heads, int qk_nope, int kv_rank, int v_dim,
                               const bf16 *o_latent_512, const bf16 *kv_b_local, const bf16 *gate_raw,

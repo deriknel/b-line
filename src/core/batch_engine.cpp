@@ -414,6 +414,7 @@ Finish BatchEngine::emit(Req &r, int32_t tok, TokenLogprob *lp, Event &ev, bool 
   ev.tokens[ev.n++] = tok;
   r.think_forced_tail = forced;
   if (cfg_.lookup > 0 || cfg_.copy_lookup) r.lk_hist.push_back(tok);
+  if (cfg_.burst_edit && r.burst_drafter) r.burst_drafter->append(tok);
   if (kv_shared_ || pc_on_ || tiers_ > 1) r.out.push_back(tok);  // a preempted request re-prefills them; the parked history
   if (r.generated == 0) r.t_first = clock::now();
   if (ev.n == 1) {  // this step's first token for the request (ev.n was bumped above): the gap since its previous step's is one inter-token sample
@@ -546,7 +547,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   if (!uneq) {
     // rows per segment: the fed token + the drafts the step's shape allows, as many as every request
     // has (segments are the same size) and as fit in each one's capacity
-    const bool copy_long = cfg_.copy_lookup && N == 1 && active_[dec[0]]->lk_used && m_.lookup_seg_rows_max() > 1;
+    const bool copy_long = (cfg_.copy_lookup || cfg_.burst_edit) && N == 1 && active_[dec[0]]->lk_used && m_.lookup_seg_rows_max() > 1;
     int max_d = N == 1 ? std::max(m_.draft_depth(1), m_.wide_depth()) : m_.draft_depth(N);  // a held wide block
     if (copy_long) max_d = std::max(max_d, m_.lookup_seg_rows_max() - 1);
     sr = 1 + max_d;
@@ -676,7 +677,7 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     int32_t *t = toks.data() + off[static_cast<size_t>(k)];
     t[0] = r.next;
     for (int j = 1; j < rr[static_cast<size_t>(k)]; ++j) t[j] = j < rv[static_cast<size_t>(k)] ? r.drafts[static_cast<size_t>(j - 1)] : t[0];
-    const bool tree = step_trees && rr[static_cast<size_t>(k)] > 1 && !r.constraint && !r.lk_used &&
+    const bool tree = step_trees && rr[static_cast<size_t>(k)] > 1 && !r.constraint && (!r.lk_used || r.burst_tree) &&
                       r.tree.size() >= static_cast<size_t>(rr[static_cast<size_t>(k)]);  // (a prefix of the tree's rows)
     is_tree[static_cast<size_t>(k)] = tree;
     segs.push_back({r.slot, t, rr[static_cast<size_t>(k)], tree ? r.tree.data() : nullptr});
@@ -1009,7 +1010,54 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   bool lk_step = false;
   std::vector<std::vector<int32_t>> lk_props(static_cast<size_t>(N));
   std::vector<int32_t> cp_srcs(static_cast<size_t>(N), -1);
-  if (cfg_.copy_lookup) {
+  std::vector<uint8_t> lk_slot_hit(static_cast<size_t>(N), 0);
+  std::vector<std::vector<int>> lk_trees(static_cast<size_t>(N));
+  if (cfg_.burst_edit) {
+    // Per-slot heterogeneous BurstEdit M=32 + Edit-Bridge + 16-node suffix tree dispatch:
+    // each slot independently fires suffix drafting if it hits, while non-hitting slots keep neural drafting!
+    for (int k = 0; k < N; ++k) {
+      Req &r = *active_[dec[static_cast<size_t>(k)]];
+      if (!r.burst_drafter) continue;
+      if (fin[static_cast<size_t>(k)] != Finish::none || cut[static_cast<size_t>(k)]) continue;
+      const int rk = rv[static_cast<size_t>(k)];
+      if (r.lk_used && rk >= 2) {
+        const int acc_got = std::min(confirmed(k), rk - 1);
+        r.burst_drafter->on_step_result(/*was_burst=*/true, acc_got, acc[static_cast<size_t>(k)].n, r.burst_src);
+      } else {
+        r.burst_drafter->on_step_result(/*was_burst=*/false, 0, acc[static_cast<size_t>(k)].n, -1);
+      }
+    }
+    for (int k = 0; k < N; ++k) {
+      Req &r = *active_[dec[static_cast<size_t>(k)]];
+      if (!r.burst_drafter || fin[static_cast<size_t>(k)] != Finish::none) continue;
+      if (think_pending(r) || r.think_forced_tail) continue;
+      int target_k = 0;
+      if (going == 1) {
+        const int lmax = m_.lookup_seg_rows_max();
+        const int model_cap = lmax > 1 ? lmax - 1 : std::max({lk_depth, m_.seg_rows_max() - 1});
+        target_k = std::min(model_cap, 31);  // M=32 exact Xe2 XMX tile alignment!
+      } else {
+        target_k = std::max(0, std::min({m_.step_rows_at(going) / going - 1, m_.seg_rows_max() - 1, 15}));
+      }
+      const int64_t rem_cap = std::max<int64_t>(0, m_.capacity() - r.pos - 1);
+      const int64_t rem_tok = r.params.max_tokens > 0
+                                  ? std::max<int64_t>(0, static_cast<int64_t>(r.params.max_tokens) - r.generated - 1)
+                                  : rem_cap;
+      target_k = static_cast<int>(std::min<int64_t>(target_k, std::min(rem_cap, rem_tok)));
+      if (target_k < 1) continue;
+      const int tree_rows = std::min(target_k + 1, 16);
+      const bool allow_tree = (going == 1) && !r.constraint && m_.verifies_trees(std::span<const int>(&r.slot, 1), std::span<const int>(&tree_rows, 1));
+      auto prop = r.burst_drafter->propose(target_k, allow_tree);
+      if (prop.kind != SuffixDrafterV5::Kind::none && !prop.drafts.empty()) {
+        lk_slot_hit[static_cast<size_t>(k)] = 1;
+        lk_props[static_cast<size_t>(k)] = std::move(prop.drafts);
+        cp_srcs[static_cast<size_t>(k)] = prop.src_pos;
+        if (prop.kind == SuffixDrafterV5::Kind::suffix_tree && !prop.parents.empty()) {
+          lk_trees[static_cast<size_t>(k)].assign(prop.parents.begin(), prop.parents.end());
+        }
+      }
+    }
+  } else if (cfg_.copy_lookup) {
     static const int cp_min_cold = [] {
       const char *e = std::getenv("XEN_MUSE_COPY_MIN_MATCH");
       if (!e || !*e) return 8;
@@ -1100,7 +1148,8 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
     const bool goes = fin[static_cast<size_t>(k)] == Finish::none;
     // a request with a thinking close queued drafts nothing: its next rows carry the engine's tokens
     // (also none when the step's last token was the close's own: the drafts were made from the model's pick, which the close replaced)
-    a.depth = goes && !lk_step && !think_pending(*active_[dec[static_cast<size_t>(k)]]) && !active_[dec[static_cast<size_t>(k)]]->think_forced_tail
+    const bool slot_lk = cfg_.burst_edit ? (lk_slot_hit[static_cast<size_t>(k)] != 0) : lk_step;
+    a.depth = goes && !slot_lk && !think_pending(*active_[dec[static_cast<size_t>(k)]]) && !active_[dec[static_cast<size_t>(k)]]->think_forced_tail
                   ? (uneq ? req_depth[gi] : depth)
                   : 0;
     gi += goes;
@@ -1142,15 +1191,23 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
       stats_.lookup_steps++;
       stats_.lookup_accepted_tokens += static_cast<uint64_t>(std::min(accepted, rk - 1));
     }
-    r.lk_used = lk_step && fin[static_cast<size_t>(k)] == Finish::none;
+    const bool slot_lk_hit = cfg_.burst_edit ? (lk_slot_hit[static_cast<size_t>(k)] != 0) : lk_step;
+    r.lk_used = slot_lk_hit && fin[static_cast<size_t>(k)] == Finish::none;
+    r.burst_tree = false;
     if (r.lk_used) {
       r.drafts = std::move(lk_props[static_cast<size_t>(k)]);
-      if (cfg_.copy_lookup) r.cp_src = cp_srcs[static_cast<size_t>(k)];
+      if (cfg_.burst_edit) {
+        r.burst_src = cp_srcs[static_cast<size_t>(k)];
+        r.burst_tree = !lk_trees[static_cast<size_t>(k)].empty();
+      } else if (cfg_.copy_lookup) {
+        r.cp_src = cp_srcs[static_cast<size_t>(k)];
+      }
     } else {
       r.drafts = k < static_cast<int>(drafts.size()) ? std::move(drafts[static_cast<size_t>(k)]) : std::vector<int32_t>{};
+      if (cfg_.burst_edit) r.burst_src = -1;
       if (cfg_.copy_lookup) r.cp_src = -1;
     }
-    r.tree = r.lk_used ? std::vector<int>{} : m_.draft_parents(r.slot);
+    r.tree = r.lk_used ? (r.burst_tree ? std::move(lk_trees[static_cast<size_t>(k)]) : std::vector<int>{}) : m_.draft_parents(r.slot);
     if (think_pending(r)) {  // the close is queued: nothing drafts until it is out (think_cut already dropped them)
       r.drafts.clear();
       r.tree.clear();
@@ -2890,6 +2947,12 @@ void BatchEngine::loop() {
       r->cached = static_cast<size_t>(start);
       r->pos = start;
       r->prompt_len = r->prompt.size();
+      if (cfg_.burst_edit) {
+        r->burst_drafter = std::make_unique<SuffixDrafterV5>();
+        r->burst_drafter->reset(r->prompt.data(), r->prompt.size());
+        r->burst_tree = false;
+        r->burst_src = -1;
+      }
       if (cfg_.lookup > 0 || cfg_.copy_lookup) {  // the lookup's history starts from the prompt (a resumed request's holds its output too)
         r->lk_hist = r->prompt;
         r->lk_idx.clear();
@@ -3429,7 +3492,7 @@ void BatchEngine::loop() {
       }
       if (burst_skip) dec.clear();  // burst admission: the next prefill call goes first (BatchConfig::pf_burst_min)
       if (!dec.empty()) dec = kv_ensure(dec, done);  // the step's pages (a shared pool may preempt)
-      const bool copy_spec = cfg_.copy_lookup && dec.size() == 1 && m_.lookup_seg_rows_max() > 1;
+      const bool copy_spec = (cfg_.copy_lookup || cfg_.burst_edit) && dec.size() == 1 && m_.lookup_seg_rows_max() > 1;
       if (!dec.empty() && (m_.draft_depth(1) > 0 || copy_spec)) {
         const auto t0 = clock::now();
         const uint64_t gen0 = gen_add;
@@ -3442,7 +3505,7 @@ void BatchEngine::loop() {
           std::fprintf(stderr, "spec-step at %.1f seqs %zu tokens %llu took %.1f ms\n", std::chrono::duration<double, std::milli>(t0.time_since_epoch()).count(),
                        dec.size(), static_cast<unsigned long long>(gen_add - gen0), step_ms_.back());
       } else if (!dec.empty()) {
-        if (cfg_.copy_lookup && m_.draft_depth(1) == 0) {
+        if ((cfg_.copy_lookup || cfg_.burst_edit) && m_.draft_depth(1) == 0) {
           for (size_t i : dec) {
             active_[i]->drafts.clear();
             active_[i]->lk_used = false;

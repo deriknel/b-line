@@ -199,6 +199,7 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.unequal_segments = o.unequal_segments != 0;
   bc.lookup = o.lookup;
   bc.copy_lookup = o.copy_lookup != 0;
+  bc.burst_edit = o.burst_edit != 0;
   bc.conf_rows = o.conf_rows != 0;
   bc.conf_logit_bins = bc.conf_rows && xenithium::util::env_flag("XEN_CONF_LOGIT_BINS");  // env only, off by default
   if (bc.conf_logit_bins) std::fprintf(stderr, "server: rows by the drafts' confidence: draft probabilities in 16 logit bins (XEN_CONF_LOGIT_BINS)\n");

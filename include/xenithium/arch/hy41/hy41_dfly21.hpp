@@ -14,8 +14,10 @@
 // Supports BOTH Intel Arc Battlemage GPU (SYCL) AND pure-C++ 0-VRAM CPU execution.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <functional>
 #include <memory>
 #include <string>
@@ -90,6 +92,7 @@ struct Dfly21DraftOutput {
   std::vector<int32_t> draft_tokens;              // [lc_num_slots = 7]
   std::vector<float> conf_logits;                 // [7]
   std::vector<float> conf_probs;                  // [7] sigmoid(conf_logits)
+  std::vector<std::array<std::pair<int32_t, float>, 4>> top4_cands;  // [steps] top-4 Gumbel-perturbed {tok, score} for ZE tree
   std::vector<float> lc_latents;                  // [7 * 128]
   std::vector<float> h_final;                     // [8 * 3072]
   // Optional outputs populated when requested:

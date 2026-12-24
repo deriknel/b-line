@@ -197,7 +197,7 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
     std::vector<uint16_t> sc_vnni(static_cast<size_t>(N) * static_cast<size_t>(ng));
     for (int g = 0; g < ng; ++g) {
       for (int t = 0; t < ntiles; ++t) {
-        const size_t blk = static_cast<size_t>(g) * static_cast<size_t>(ntiles) + static_cast<size_t>(t);
+        const size_t blk = static_cast<size_t>(t) * static_cast<size_t>(ng) + static_cast<size_t>(g);
         uint16_t *sdst = sc_vnni.data() + blk * 16u;
         int8_t *bdst0 = q8_vnni.data() + blk * 512u;
         int8_t *bdst1 = bdst0 + 256u;
@@ -275,7 +275,7 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
     sc_out.resize(static_cast<size_t>(ng) * static_cast<size_t>(ntiles) * 16u);
     for (int g = 0; g < ng; ++g) {
       for (int t = 0; t < ntiles; ++t) {
-        const size_t blk = static_cast<size_t>(g) * static_cast<size_t>(ntiles) + static_cast<size_t>(t);
+        const size_t blk = static_cast<size_t>(t) * static_cast<size_t>(ng) + static_cast<size_t>(g);
         uint16_t *sdst = sc_out.data() + blk * 16u;
         int8_t *bdst0 = q8_out.data() + blk * 512u;
         int8_t *bdst1 = bdst0 + 256u;

@@ -451,7 +451,7 @@ void launch_dfly_q8_vnni_small(sycl::queue &q, const DflyQ8Args &args) {
 
           esimd::simd<float, kAcc> acc(0.0f);
           for (int g = g_begin; g < g_end; ++g) {
-            const size_t blk = static_cast<size_t>(g) * static_cast<size_t>(args.ntiles) + static_cast<size_t>(tile);
+            const size_t blk = static_cast<size_t>(tile) * static_cast<size_t>(args.ng) + static_cast<size_t>(g);
             esimd::simd<bf16, 256> b0, b1;
             dfly_load_q8_vnni_blk<STREAM>(args.wdata, blk, b0, b1);
 
@@ -1371,7 +1371,7 @@ inline float gpu_gumbel(uint64_t key, uint64_t pos, int32_t token) {
   return xenithium::util::gumbel(key, pos, token);
 }
 
-struct DflyGemmInt4Soa16XmxK {};
+template <int KS> struct DflyGemmInt4Soa16XmxK;
 struct DflyGemmInt4Args {
   const float *x;
   const uint32_t *w_pk;
@@ -1384,33 +1384,30 @@ struct DflyGemmInt4Args {
 };
 static_assert(sizeof(DflyGemmInt4Args) <= 64, "compact ESIMD payload");
 
-// BMG Xe2 XMX DPAS INT4-g128 SOA-16 GEMM (M <= 8, N%16==0, K%128==0) for --drafter-int4 1!
-// Halves DFly2.1 MLP + lm_head weight reads (~800 MB -> ~400 MB) and saves ~400 MiB Card-0 VRAM!
-void gpu_gemm_int4_soa16_xmx(sycl::queue &q, int m, int n, int k,
-                             const float *x, const uint32_t *w_pk, const bf16 *w_sc,
-                             float *y, bool stream_l2) {
-  if (m <= 0 || m > 8 || n <= 0 || k <= 0) return;
-  const int n_tiles = n / 16;
-  const int n_grp = k / 128;
-  const DflyGemmInt4Args args{x, w_pk, w_sc, y, m, n, k, stream_l2 ? 1 : 0};
+template <int KS>
+void launch_dfly_int4_soa16_ks(sycl::queue &q, const DflyGemmInt4Args &args, int n_tiles, int n_grp) {
   q.submit([&](sycl::handler &h) {
-    h.parallel_for<DflyGemmInt4Soa16XmxK>(
-        sycl::range<1>(static_cast<size_t>(n_tiles)),
-        [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
-          const int tile = static_cast<int>(id[0]);
+    h.parallel_for<DflyGemmInt4Soa16XmxK<KS>>(
+        sycl::nd_range<1>(static_cast<size_t>(n_tiles) * KS, KS),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          if constexpr (KS > 1) esimd::slm_init<KS * 128u * sizeof(float)>();
+          const int tile = static_cast<int>(it.get_group(0));
+          const int part = static_cast<int>(it.get_local_id(0));
+          const int g_begin = (part * n_grp) / KS;
+          const int g_end = ((part + 1) * n_grp) / KS;
+
           const size_t tile_pk_u32 = static_cast<size_t>(n_grp) * 256u;
           const size_t tile_sc_b16 = static_cast<size_t>(n_grp) * 16u;
           const uint32_t *pk_tile = args.w_pk + static_cast<size_t>(tile) * tile_pk_u32;
           const bf16 *sc_tile = args.w_sc + static_cast<size_t>(tile) * tile_sc_b16;
 
-
           esimd::simd<float, 128> acc(0.0f);
           const esimd::simd<float, 16> f8(8.0f);
-          for (int g = 0; g < n_grp; ++g) {
+          for (int g = g_begin; g < g_end; ++g) {
             const uint32_t *gp = pk_tile + static_cast<size_t>(g) * 256u;
             const esimd::simd<float, 16> sc = esimd::block_load<bf16, 16>(sc_tile + static_cast<size_t>(g) * 16u);
-            const esimd::simd<float, 128> sc_rep = sc.template replicate_w<8, 16>(0);
             esimd::simd<float, 128> gacc(0.0f);
+#pragma unroll
             for (int k_blk = 0; k_blk < 8; ++k_blk) {
               esimd::simd<uint32_t, 32> w32 = args.stream_l2
                                                   ? esimd::block_load<uint32_t, 32>(gp + k_blk * 32, kDflyPastL2)
@@ -1439,14 +1436,41 @@ void gpu_gemm_int4_soa16_xmx(sycl::queue &q, int m, int n, int k,
               }
               gacc = xmx::dpas<8, 8, float, float, bf16, bf16>(gacc, B, A);
             }
-            acc += gacc * sc_rep;
+#pragma unroll
+            for (int r = 0; r < 8; ++r) acc.select<16, 1>(r * 16) += gacc.select<16, 1>(r * 16) * sc;
           }
-          for (int r = 0; r < args.m; ++r) {
-            esimd::block_store<float, 16>(args.y + static_cast<size_t>(r) * static_cast<size_t>(args.n) + tile * 16,
-                                          acc.select<16, 1>(r * 16));
+          if constexpr (KS == 1) {
+            for (int r = 0; r < args.m; ++r) {
+              esimd::block_store<float, 16>(args.y + static_cast<size_t>(r) * static_cast<size_t>(args.n) + tile * 16,
+                                            acc.select<16, 1>(r * 16));
+            }
+          } else {
+            esimd::slm_block_store<float, 128>(static_cast<uint32_t>(part * 128u * sizeof(float)), acc);
+            esimd::barrier();
+            for (int r = part; r < args.m; r += KS) {
+              esimd::simd<float, 16> sum(0.0f);
+#pragma unroll
+              for (int p = 0; p < KS; ++p) {
+                sum += esimd::slm_block_load<float, 16>(static_cast<uint32_t>((p * 128 + r * 16) * sizeof(float)));
+              }
+              esimd::block_store<float, 16>(args.y + static_cast<size_t>(r) * static_cast<size_t>(args.n) + tile * 16, sum);
+            }
           }
         });
   });
+}
+
+// BMG Xe2 XMX DPAS INT4-g128 SOA-16 GEMM with Split-K (KS=1/4/8, M <= 8) for --drafter-int4 1!
+void gpu_gemm_int4_soa16_xmx(sycl::queue &q, int m, int n, int k,
+                             const float *x, const uint32_t *w_pk, const bf16 *w_sc,
+                             float *y, bool stream_l2) {
+  if (m <= 0 || m > 8 || n <= 0 || k <= 0) return;
+  const int n_tiles = n / 16;
+  const int n_grp = k / 128;
+  const DflyGemmInt4Args args{x, w_pk, w_sc, y, m, n, k, stream_l2 ? 1 : 0};
+  if (n_tiles <= 256 && n_grp >= 16) launch_dfly_int4_soa16_ks<8>(q, args, n_tiles, n_grp);
+  else if (n_tiles <= 640 && n_grp >= 8) launch_dfly_int4_soa16_ks<4>(q, args, n_tiles, n_grp);
+  else launch_dfly_int4_soa16_ks<1>(q, args, n_tiles, n_grp);
 }
 
 struct DflyLcOutGumbelArgmaxStage1K {};
@@ -1457,15 +1481,15 @@ struct DflyLcOutGumbelArgmaxStage2K {};
 void gpu_lc_out_add_gumbel_argmax(sycl::queue &q, int vocab, const float *z_128, const int32_t *packed,
                                   const bf16 *sc, const float *base_row, float slot_scale,
                                   uint64_t key, uint64_t pos, float inv_t,
-                                  float *d_pv, int32_t *d_pi, int32_t *d_out) {
+                                  float *d_pv, int32_t *d_pi, int32_t *d_out, float *d_out_v) {
   constexpr int kBlocks = 64;
   constexpr int kSg = 16;
   constexpr int kSgsPerWg = 16;
   constexpr int kWg = kSgsPerWg * kSg;  // 256 threads = 16 SG16s/WG
   const bool coupled = (inv_t > 0.0f);
   q.submit([&](sycl::handler &h) {
-    sycl::local_accessor<float, 1> sv(kSgsPerWg, h);
-    sycl::local_accessor<int32_t, 1> si(kSgsPerWg, h);
+    sycl::local_accessor<float, 1> sv(kSgsPerWg * 4, h);
+    sycl::local_accessor<int32_t, 1> si(kSgsPerWg * 4, h);
     h.parallel_for<DflyLcOutGumbelArgmaxStage1K>(
         sycl::nd_range<1>(static_cast<size_t>(kBlocks) * kWg, kWg),
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
@@ -1479,8 +1503,20 @@ void gpu_lc_out_add_gumbel_argmax(sycl::queue &q, int vocab, const float *z_128,
 #pragma unroll
           for (int bi = 0; bi < 8; ++bi) zv[bi] = z_128[lane * 8 + bi];
 
-          float bv = -1e30f;
-          int32_t bi_tok = 0;
+          float bv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+          int32_t bi_tok[4] = {0, 0, 0, 0};
+          auto insert4 = [](float (&v)[4], int32_t (&id)[4], float cand_v, int32_t cand_i) {
+            if (cand_v < v[3] || (cand_v == v[3] && cand_i >= id[3])) return;
+            int pos_ins = 3;
+            while (pos_ins > 0 && (cand_v > v[pos_ins - 1] || (cand_v == v[pos_ins - 1] && cand_i < id[pos_ins - 1]))) {
+              v[pos_ins] = v[pos_ins - 1];
+              id[pos_ins] = id[pos_ins - 1];
+              --pos_ins;
+            }
+            v[pos_ins] = cand_v;
+            id[pos_ins] = cand_i;
+          };
+
           const int total_sgs = kBlocks * kSgsPerWg;
           for (int r = bid * kSgsPerWg + sg_id; r < vocab; r += total_sgs) {
             const uint32_t word = static_cast<uint32_t>(packed[static_cast<size_t>(r) * 16 + lane]);
@@ -1494,59 +1530,54 @@ void gpu_lc_out_add_gumbel_argmax(sycl::queue &q, int vocab, const float *z_128,
             if (lane == 0) {
               const float logit = base_row[r] + (slot_scale * static_cast<float>(sc[r])) * sum;
               const float val = coupled ? (logit * inv_t + gpu_gumbel(key, pos, r)) : logit;
-              if (val > bv || (val == bv && r < bi_tok)) {
-                bv = val;
-                bi_tok = r;
+              if (val > bv[3] || (val == bv[3] && r < bi_tok[3])) {
+                insert4(bv, bi_tok, val, r);
               }
             }
           }
           if (lane == 0) {
-            sv[sg_id] = bv;
-            si[sg_id] = bi_tok;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+              sv[sg_id * 4 + c] = bv[c];
+              si[sg_id * 4 + c] = bi_tok[c];
+            }
           }
           sycl::group_barrier(it.get_group());
-          if (tid < kSgsPerWg) {
-            for (int s = kSgsPerWg / 2; s > 0; s >>= 1) {
-              if (tid < s) {
-                if (sv[tid + s] > sv[tid] || (sv[tid + s] == sv[tid] && si[tid + s] < si[tid])) {
-                  sv[tid] = sv[tid + s];
-                  si[tid] = si[tid + s];
-                }
-              }
-              sycl::group_barrier(it.get_group());
-            }
-          } else {
-            for (int s = kSgsPerWg / 2; s > 0; s >>= 1) {
-              sycl::group_barrier(it.get_group());
-            }
-          }
           if (tid == 0) {
-            d_pv[bid] = sv[0];
-            d_pi[bid] = si[0];
+            float gv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+            int32_t gi[4] = {0, 0, 0, 0};
+            for (int m = 0; m < kSgsPerWg * 4; ++m) {
+              insert4(gv, gi, sv[m], si[m]);
+            }
+            for (int c = 0; c < 4; ++c) {
+              d_pv[bid * 4 + c] = gv[c];
+              d_pi[bid * 4 + c] = gi[c];
+            }
           }
         });
   });
   q.submit([&](sycl::handler &h) {
-    sycl::local_accessor<float, 1> sv(kBlocks, h);
-    sycl::local_accessor<int32_t, 1> si(kBlocks, h);
-    h.parallel_for<DflyLcOutGumbelArgmaxStage2K>(
-        sycl::nd_range<1>(kBlocks, kBlocks),
-        [=](sycl::nd_item<1> it) {
-          const int tid = static_cast<int>(it.get_local_id(0));
-          sv[tid] = d_pv[tid];
-          si[tid] = d_pi[tid];
-          sycl::group_barrier(it.get_group());
-          for (int s = kBlocks / 2; s > 0; s >>= 1) {
-            if (tid < s) {
-              if (sv[tid + s] > sv[tid] || (sv[tid + s] == sv[tid] && si[tid + s] < si[tid])) {
-                sv[tid] = sv[tid + s];
-                si[tid] = si[tid + s];
-              }
-            }
-            sycl::group_barrier(it.get_group());
-          }
-          if (tid == 0) d_out[0] = si[0];
-        });
+    h.single_task<DflyLcOutGumbelArgmaxStage2K>([=]() {
+      float gv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+      int32_t gi[4] = {0, 0, 0, 0};
+      for (int m = 0; m < kBlocks * 4; ++m) {
+        const float cand_v = d_pv[m];
+        const int32_t cand_i = d_pi[m];
+        if (cand_v < gv[3] || (cand_v == gv[3] && cand_i >= gi[3])) continue;
+        int p = 3;
+        while (p > 0 && (cand_v > gv[p - 1] || (cand_v == gv[p - 1] && cand_i < gi[p - 1]))) {
+          gv[p] = gv[p - 1];
+          gi[p] = gi[p - 1];
+          --p;
+        }
+        gv[p] = cand_v;
+        gi[p] = cand_i;
+      }
+      for (int c = 0; c < 4; ++c) {
+        d_out[c] = gi[c];
+        d_out_v[c] = gv[c];
+      }
+    });
   });
 }
 
@@ -1762,6 +1793,7 @@ struct Hy41Dfly21Drafter::Impl {
   float *d_am_v = nullptr;
   int32_t *d_am_i = nullptr;
   int32_t *d_am_out = nullptr;
+  float *d_am_out_v = nullptr;
 
   // Dynamic context staging on GPU
   size_t sc_ctx_cap = 0;
@@ -1832,7 +1864,7 @@ struct Hy41Dfly21Drafter::Impl {
     cpu_parallel_for(ng, threads, [&](int g0, int g1) {
       for (int g = g0; g < g1; ++g) {
         for (int t = 0; t < ntiles; ++t) {
-          const size_t blk = static_cast<size_t>(g) * static_cast<size_t>(ntiles) + static_cast<size_t>(t);
+          const size_t blk = static_cast<size_t>(t) * static_cast<size_t>(ng) + static_cast<size_t>(g);
           uint16_t *sdst = sc_vnni.data() + blk * 16u;
           int8_t *bdst0 = q8_vnni.data() + blk * 512u;
           int8_t *bdst1 = bdst0 + 256u;
@@ -1887,7 +1919,7 @@ struct Hy41Dfly21Drafter::Impl {
       for (int g = g0; g < g1; ++g) {
         const int bg = (g * 32) / 128;
         for (int t = 0; t < ntiles; ++t) {
-          const size_t blk = static_cast<size_t>(g) * static_cast<size_t>(ntiles) + static_cast<size_t>(t);
+          const size_t blk = static_cast<size_t>(t) * static_cast<size_t>(ng) + static_cast<size_t>(g);
           uint16_t *sdst = sc_vnni.data() + blk * 16u;
           int8_t *bdst0 = q8_vnni.data() + blk * 512u;
           int8_t *bdst1 = bdst0 + 256u;
@@ -2577,9 +2609,11 @@ struct Hy41Dfly21Drafter::Impl {
     out.draft_tokens.clear();
     out.conf_logits.clear();
     out.conf_probs.clear();
+    out.top4_cands.clear();
     out.draft_tokens.reserve(static_cast<size_t>(n_steps));
     out.conf_logits.reserve(static_cast<size_t>(n_steps));
     out.conf_probs.reserve(static_cast<size_t>(n_steps));
+    out.top4_cands.reserve(static_cast<size_t>(n_steps));
 
     int32_t prev = anchor_tok;
     for (int k = 0; k < n_steps; ++k) {
@@ -2600,19 +2634,25 @@ struct Hy41Dfly21Drafter::Impl {
       const float g_inv_t = nz.coupled ? nz.inv_t : 0.0f;
       gpu_lc_out_add_gumbel_argmax(*gpu_q, V, d_lc_z, lc_out.d_pk, lc_out.d_sc,
                                    d_base_logits + static_cast<size_t>(k) * V, lc_slot_scale[static_cast<size_t>(k)],
-                                   nz.key, g_pos, g_inv_t, d_am_v, d_am_i, d_am_out);
+                                   nz.key, g_pos, g_inv_t, d_am_v, d_am_i, d_am_out, d_am_out_v);
       gpu_conf_logit(*gpu_q, H, cfg.lc_rank, conf_b, d_conf_w, hf_k, d_lc_z, d_conf_out);
 
-      int32_t tok_k = 0;
+      int32_t tok4[4] = {0, 0, 0, 0};
+      float val4[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
       float clog = 0.0f;
-      gpu_q->memcpy(&tok_k, d_am_out, sizeof(int32_t));
+      gpu_q->memcpy(tok4, d_am_out, 4u * sizeof(int32_t));
+      gpu_q->memcpy(val4, d_am_out_v, 4u * sizeof(float));
       gpu_q->memcpy(&clog, d_conf_out, sizeof(float));
       gpu_q->wait();
 
+      const int32_t tok_k = tok4[0];
       const float cprob = 1.0f / (1.0f + std::exp(-clog));
       out.draft_tokens.push_back(tok_k);
       out.conf_logits.push_back(clog);
       out.conf_probs.push_back(cprob);
+      std::array<std::pair<int32_t, float>, 4> c4{};
+      for (int ci = 0; ci < 4; ++ci) c4[static_cast<size_t>(ci)] = {tok4[ci], val4[ci]};
+      out.top4_cands.push_back(c4);
       if (k > 0 && conf_cut > 0.0f && cprob < conf_cut) break;
       prev = tok_k;
     }
@@ -2756,9 +2796,10 @@ Hy41Dfly21Drafter::Hy41Dfly21Drafter(sycl::queue *gpu_q, const std::string &pack
     impl_->d_lc_g = impl_->alloc_gpu<float>(static_cast<size_t>(c.lc_intermediate_size));
     impl_->d_lc_u = impl_->alloc_gpu<float>(static_cast<size_t>(c.lc_intermediate_size));
     impl_->d_lc_z = impl_->alloc_gpu<float>(static_cast<size_t>(c.lc_rank));
-    impl_->d_am_v = impl_->alloc_gpu<float>(64);
-    impl_->d_am_i = impl_->alloc_gpu<int32_t>(64);
-    impl_->d_am_out = impl_->alloc_gpu<int32_t>(1);
+    impl_->d_am_v = impl_->alloc_gpu<float>(256);
+    impl_->d_am_i = impl_->alloc_gpu<int32_t>(256);
+    impl_->d_am_out = impl_->alloc_gpu<int32_t>(4);
+    impl_->d_am_out_v = impl_->alloc_gpu<float>(4);
     impl_->d_meta = impl_->alloc_gpu<int32_t>(4);
     impl_->d_anchor_emb = impl_->alloc_gpu<bf16>(static_cast<size_t>(H));
     impl_->d_mask_emb = impl_->alloc_gpu<bf16>(static_cast<size_t>(H));

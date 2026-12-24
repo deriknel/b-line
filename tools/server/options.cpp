@@ -434,6 +434,8 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--unequal-segments", "0|1", i32(o.unequal_segments)},
       {"--lookup", "0|2..8", i32(o.lookup)},
       {"--copy-lookup", "0|1", i32(o.copy_lookup)},
+      {"--burst-edit", "0|1", i32(o.burst_edit)},
+      {"--spec-mode", "exact|ze", str(o.spec_mode)},
       {"--qsa-model", "PATH", str(o.qsa_model)},
       {"--qsa-topk", "64..8192", i32(o.qsa_topk)},
       {"--selfspec-lora", "PATH", str(o.selfspec_lora)},
@@ -665,6 +667,8 @@ int validate(const serve::Options &o) {
   if (o.unequal_segments != 0 && o.unequal_segments != 1) return bad("--unequal-segments takes 0 or 1");
   if (o.lookup != 0 && (o.lookup < 2 || o.lookup > 8)) return bad("--lookup takes 0 (off) or a match length 2..8");
   if (o.copy_lookup != 0 && o.copy_lookup != 1) return bad("--copy-lookup takes 0 or 1");
+  if (o.burst_edit != 0 && o.burst_edit != 1) return bad("--burst-edit takes 0 or 1");
+  if (o.spec_mode != "exact" && o.spec_mode != "ze") return bad("--spec-mode takes exact or ze");
   if (o.qsa_topk < 64 || o.qsa_topk > 8192) return bad("--qsa-topk takes 64..8192");
   if (o.conf_rows != 0 && o.conf_rows != 1) return bad("--conf-rows takes 0 or 1");
   if (o.prefill_short < 0 || o.prefill_short > 32) return bad("--prefill-short takes 0 (off) .. 32 rows");
@@ -857,6 +861,10 @@ int parse(int argc, char **argv, serve::Options &o) {
       if (const char *v = std::getenv("XEN_Q38_DRAFTER_INT4"); v && v[0] != '\0') o.q38_drafter_int4 = bit(v);
     if (!given("--copy-lookup"))
       if (const char *v = std::getenv("XEN_MUSE_COPY_LOOKUP"); v && v[0] != '\0') o.copy_lookup = bit(v);
+    if (!given("--burst-edit"))
+      if (const char *v = std::getenv("XEN_BURST_EDIT"); v && v[0] != '\0') o.burst_edit = bit(v);
+    if (!given("--spec-mode"))
+      if (const char *v = std::getenv("XEN_SPEC_MODE"); v && v[0] != '\0') o.spec_mode = v;
     if (!given("--qsa-model")) {
       if (const char *v = std::getenv("XEN_QSA_MODEL"); v && v[0] != '\0') o.qsa_model = v;
       else if (const char *v = std::getenv("XEN_MUSE_QSA_MODEL"); v && v[0] != '\0') o.qsa_model = v;

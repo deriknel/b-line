@@ -178,6 +178,8 @@ struct Options {
   int unequal_segments = 1;  // a draft depth per request (qwen38 with DFlash)
   int lookup = 4;  // lookup drafting: the match length (0 = off)
   int copy_lookup = 0;  // lossless suffix/n-gram context copy lookup (0 = off, 1 = on; --copy-lookup / XEN_MUSE_COPY_LOOKUP)
+  int burst_edit = 0;   // lossless BurstEdit M=32 + Edit-Bridge + suffix tree (0 = off default, 1 = opt-in; --burst-edit / XEN_BURST_EDIT)
+  std::string spec_mode = "ze";  // speculative mode: exact (linear chain) or ze (16-node exact T=1.0 adaptive ZE tree; --spec-mode / XEN_SPEC_MODE)
   std::string qsa_model;  // opt-in distilled KVQSA global indexer safetensors (--qsa-model / XEN_MUSE_QSA_MODEL / XEN_QSA_MODEL)
   std::string selfspec_lora;  // opt-in 1-Loop Self-Speculative LoRA adapter dir/file (--selfspec-lora / XEN_SELFSPEC_LORA; inkling2)
   int qsa_topk = 512;     // selected 4-token blocks per global layer (--qsa-topk / XEN_MUSE_QSA_TOPK, 64..2048)

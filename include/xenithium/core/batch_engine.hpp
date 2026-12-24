@@ -61,6 +61,7 @@
 #include "xenithium/core/conf_rows.hpp"
 #include "xenithium/core/engine.hpp"
 #include "xenithium/core/sampler.hpp"
+#include "xenithium/core/suffix_drafter.hpp"
 #include "xenithium/model/kv_spill.hpp"
 
 namespace xenithium::core {
@@ -556,6 +557,9 @@ struct BatchConfig {
   // index with backward suffix extension, cursor continuation, instant cold-hit gate, and adaptive long-span verify
   // (up to StepModel::lookup_seg_rows_max() rows when N == 1). Lossless: every proposed token is verified identically.
   bool copy_lookup = false;
+  // Lossless BurstEdit M=32 (--burst-edit 1 / XEN_BURST_EDIT, default OFF): SuffixDrafterV5 with Edit-Bridge
+  // local cursor re-sync, M=32 Xe2-aligned burst chains, 16-node multi-branch suffix trees, and per-slot dispatch.
+  bool burst_edit = false;
   // Rows by the drafts' confidence: with a model that offers it (StepModel::conf_layouts), a step's rows go to the
   // drafts most likely accepted - k requests verify b rows, the rest b2 - among a fixed set of layouts whose step
   // graphs were recorded ahead, the one of the most expected tokens per ms (StepModel::conf_update_ms). A draft's
@@ -699,6 +703,9 @@ class BatchEngine final : public Engine {
     std::deque<std::pair<size_t, std::vector<int32_t>>> lk_pend;
     float lk_yield = 1.f, df_yield = 4.f;
     bool lk_used = false;
+    bool burst_tree = false;
+    int32_t burst_src = -1;
+    std::unique_ptr<SuffixDrafterV5> burst_drafter;
     // Lossless context copy lookup (BatchConfig::copy_lookup): flat direct-mapped 4-gram table storing up to 4
     // recent positions per bucket (zero per-insert heap allocs), plus cursor continuation and streak/cooldown state.
     struct CopySlot {

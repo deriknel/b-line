@@ -1,4 +1,5 @@
 #include "xenithium/arch/hy41/model.hpp"
+#include "xenithium/core/ze_tree_builder.hpp"
 #include "xenithium/model/kv_spill.hpp"
 #include <deque>
 #include <unordered_map>
@@ -42,7 +43,7 @@ namespace {
 
 constexpr int kMaxP2pRows = 512;         // P2P ESIMD mailbox covers decode, verify AND full 512-row prefill chunks (~24 MiB/card)!
 constexpr int kMaxBatchedJobs = 512;     // wave size for batched ESIMD XMX MoE (~36 MiB scratch/card, single-wave 512-tok prefill!)
-constexpr int kSwaSafetySlots = 16;      // extra SWA ring slots so DFly2.1 verify+rollback never clobbers live window
+constexpr int kSwaSafetySlots = 32;      // extra SWA ring slots so ZE-16 & BurstEdit M=32 rollback never clobbers live window
 constexpr int kDflyLayers[5] = {25, 29, 33, 37, 41};
 
 int dfly_layer_slot(int lid) {
@@ -175,6 +176,11 @@ struct CardScratch {
   bf16 *shared_out = nullptr;       // [max_rows, H]
   int32_t *d_slots = nullptr;       // [max_rows]
   int32_t *d_pos = nullptr;         // [max_rows]
+  int32_t *d_rope_pos = nullptr;    // [16] true sequence RoPE positions for ZE-16 tree verify
+  uint16_t *d_tree_mask = nullptr;  // [16] 16-bit ancestor bitmask for ZE-16 tree verify
+  int32_t *d_idx_hist_pos = nullptr;// [16] base_pos - 1 for sparse indexer historical selection
+  int32_t *d_tree_path = nullptr;   // [16] accepted path[0..n-1] for KV compaction
+  float *ihc_part = nullptr;        // [4 * 9 * 32] 32-WG ESIMD iHC pre_rmsnorm partials (4.5 KiB)
 
   // Batched ESIMD LatentMoE scratch (Team 0 k_hy41_moe_int4_batched_esimd)
   Hy41Int4BatchedJob *jobs_dev = nullptr;   // [kMaxBatchedJobs]
@@ -243,6 +249,7 @@ struct CardScratch {
   std::vector<bf16 *> idx_group_keys;    // [12] each [slots, max_groups, 128] BF16
   bf16 *idx_q = nullptr;                 // [max_rows, 2048]
   bf16 *idx_k_tok = nullptr;             // [max_rows, 128]
+  std::vector<bf16 *> idx_k_tok_tree;    // [12] each [16, 128] saved idx_k_tok for ZE-16 accept()
   bf16 *idx_k_norm = nullptr;            // [max_rows, 128]
   float *idx_hw = nullptr;               // [max_rows, 16]
   int idx_q_tile = 8;
@@ -286,6 +293,7 @@ struct VerifySegState {
   int32_t base_prev2 = 120002;
   int row_offset = 0;
   int rows = 1;
+  bool is_tree = false;
   std::vector<int32_t> tokens;
 };
 
@@ -404,6 +412,7 @@ struct Model::Impl {
   std::vector<int32_t> slot_pos;
   std::vector<int32_t> slot_prev1;
   std::vector<int32_t> slot_prev2;
+  std::vector<std::vector<int>> slot_tree_parents;
 
   struct SlotSnap {
     bool used = false;
@@ -547,10 +556,10 @@ struct Model::Impl {
     if (any_cold && use_cpu_moe) {
       cpu_moe = std::make_unique<Hy41CpuMoePool>(0);
     }
-    // Default to depth=3 (rows=4 -> kM=4 XMX DPAS + 40% faster draft!) unless user explicitly set --drafter-depth!
-    if (!opt.drafter_depth_explicit && opt.drafter_depth > 3) {
+    // Pure-VRAM TP>=2 uses TP-aware resolve_dfly_depth (default 5 -> higher tok/step); hybrid any_cold caps at 3.
+    if (!opt.drafter_depth_explicit && any_cold && opt.drafter_depth > 3) {
       opt.drafter_depth = 3;
-      if (any_cold && opt.drafter_cut < 0.04) opt.drafter_cut = 0.04;
+      if (opt.drafter_cut < 0.04) opt.drafter_cut = 0.04;
     }
 
     // Allocate P2P peer-resident 3-parity mailboxes for TP=2/3/4 (parity 2=L0, 0=attn, 1=mlp -> graph-safe!)
@@ -570,7 +579,7 @@ struct Model::Impl {
     }
     cs.resize(static_cast<size_t>(tp));
     // Level-Zero BCS hardware copy-engine immediate command lists for prefill AllReduce (rows > 16, C09)
-    bulk_bcs_on_ = use_p2p_ar && (tp >= 2) && (tp <= 4) && env_flag_on("XEN_HY41_BULK_BCS", true);
+    bulk_bcs_on_ = use_p2p_ar && (tp >= 2) && (tp <= 4) && env_flag_on("XEN_HY41_BULK_BCS", false);
     if (bulk_bcs_on_) {
       for (int r = 0; r < tp && bulk_bcs_on_; ++r) {
         auto &s = cs[static_cast<size_t>(r)];
@@ -666,6 +675,11 @@ struct Model::Impl {
       s.shared_out = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.hidden));
       s.d_slots = s.alloc_dev<int32_t>(static_cast<size_t>(mr));
       s.d_pos = s.alloc_dev<int32_t>(static_cast<size_t>(mr));
+      s.d_rope_pos = s.alloc_dev<int32_t>(16u);
+      s.d_tree_mask = s.alloc_dev<uint16_t>(16u);
+      s.d_idx_hist_pos = s.alloc_dev<int32_t>(16u);
+      s.d_tree_path = s.alloc_dev<int32_t>(16u);
+      s.ihc_part = s.alloc_dev<float>(4u * 9u * 32u);
 
       // Batched ESIMD LatentMoE scratch
       s.jobs_dev = s.alloc_dev<Hy41Int4BatchedJob>(kMaxBatchedJobs);
@@ -775,6 +789,8 @@ struct Model::Impl {
         }
         s.idx_q = s.alloc_dev<bf16>(static_cast<size_t>(mr) * 2048u);
         s.idx_k_tok = s.alloc_dev<bf16>(static_cast<size_t>(mr) * 128u);
+        s.idx_k_tok_tree.resize(static_cast<size_t>(n_dsa), nullptr);
+        for (int i = 0; i < n_dsa; ++i) s.idx_k_tok_tree[static_cast<size_t>(i)] = s.alloc_dev<bf16>(16u * 128u);
         s.idx_k_norm = s.alloc_dev<bf16>(static_cast<size_t>(mr) * 128u);
         s.idx_hw = s.alloc_dev<float>(static_cast<size_t>(mr) * 16u);
         s.idx_q_tile = (max_groups <= 32768) ? 64 : 8;
@@ -806,6 +822,7 @@ struct Model::Impl {
     slot_pos.assign(static_cast<size_t>(opt.slots), 0);
     slot_prev1.assign(static_cast<size_t>(opt.slots), cfg.engram_pad_id);
     slot_prev2.assign(static_cast<size_t>(opt.slots), cfg.engram_pad_id);
+    slot_tree_parents.resize(static_cast<size_t>(opt.slots));
     {
       uint64_t h = 0x517cc1b727220a95ull ^ static_cast<uint64_t>(model::KvSpill::kLayoutVersion);
       auto mix = [&](uint64_t v) {
@@ -960,7 +977,7 @@ struct Model::Impl {
     if (use_p2p_ar && rows <= kMaxP2pRows && (n % 64u) == 0u &&
         static_cast<uint32_t>(n / 2u) <= p2p_slot_words) {
       const int par = (fixed_parity >= 0) ? fixed_parity : static_cast<int>(p2p_seq++ % 3u);
-      const bool i8 = use_wire_i8 && (rows <= 16) && ((n % 128u) == 0u);
+      const bool i8 = use_wire_i8 && (rows <= kMaxP2pRows) && ((n % 128u) == 0u);
       for (int r = 0; r < tp; ++r) {
         auto &s = cs[static_cast<size_t>(r)];
         if (i8) {
@@ -1322,7 +1339,7 @@ struct Model::Impl {
     }
   }
 
-  void enqueue_attn_compute(int lid, int rows) {
+  void enqueue_attn_compute(int lid, int rows, bool skip_idx_select = false, bool is_tree = false) {
     const int H = cfg.hidden;
     const bool is_swa = cfg.is_swa_layer(lid);
     const float rope_theta = is_swa ? cfg.swa_rope_theta : cfg.dsa_rope_theta;
@@ -1334,10 +1351,12 @@ struct Model::Impl {
       const auto &lw = cw[static_cast<size_t>(rank)].layers[static_cast<size_t>(lid)];
       const int nh = lw.local_heads;
       const int lg_dim = nh * cfg.v_head_dim;
+      const int32_t *rope_pos_ptr = is_tree ? s.d_rope_pos : s.d_pos;
+      const uint16_t *tmask_ptr = is_tree ? s.d_tree_mask : nullptr;
 
-      // Fused iHC pre_post + input_ln (-42 launches/tok!)
+      // Fused 32-WG ESIMD iHC pre_post + input_ln (-42 launches/tok, ~600 GB/s!)
       k_ihc_pre_rmsnorm(q, rows, H, s.streams, lw.hc_attn_fn, lw.hc_attn_base, lw.hc_attn_scale,
-                        cfg.hc_magnitude, cfg.hc_eps, cfg.rms_eps, lw.input_ln, s.hc_post, s.h_norm);
+                        cfg.hc_magnitude, cfg.hc_eps, cfg.rms_eps, lw.input_ln, s.hc_post, s.h_norm, s.ihc_part);
 
       // Fused [linear_gate ; q_a_proj ; kv_a_proj] -> 1 launch instead of 3 (-84 launches/tok!)
       lin(q, s, rows, lg_dim + cfg.q_lora_rank + 576, H, s.h_norm, lw.qkvg_proj, nullptr, s.qkvg_out);
@@ -1354,12 +1373,12 @@ struct Model::Impl {
 
       k_rmsnorm_bf16(q, rows, cfg.q_lora_rank, qa_ptr, lw.q_a_ln, cfg.rms_eps, qa_ptr);
       lin(q, s, rows, nh * cfg.qk_head_dim(), cfg.q_lora_rank, qa_ptr, lw.q_b_proj, nullptr, s.q_full);
-      // Fused GLM RoPE + Q8_G32 VNNI-2 XMX MLA Q-absorption (multi-row reuse, 0 oneDNN!)
+      // Fused GLM RoPE + Q8_G32 VNNI-2 XMX MLA Q-absorption (uses true depth rope_pos for ZE-16 tree!)
       if (lw.kv_b_uk_i8) {
-        k_mla_absorb_q_q8(q, rows, nh, s.q_full, lw.kv_b_uk_i8, lw.kv_b_uk_sc, s.q_abs, s.d_pos, rope_theta);
+        k_mla_absorb_q_q8(q, rows, nh, s.q_full, lw.kv_b_uk_i8, lw.kv_b_uk_sc, s.q_abs, rope_pos_ptr, rope_theta);
       } else {
         k_mla_absorb_q(q, rows, nh, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.kv_lora_rank, cfg.v_head_dim,
-                       s.q_full, lw.kv_b_proj, s.q_abs, s.mlp_gate, s.mlp_up, s.d_pos, rope_theta);
+                       s.q_full, lw.kv_b_proj, s.q_abs, s.mlp_gate, s.mlp_up, rope_pos_ptr, rope_theta);
       }
 
       float *dfly_tap = (rank == 0 && dslot >= 0) ? s.dfly_lat_dev[dslot] : nullptr;
@@ -1371,27 +1390,32 @@ struct Model::Impl {
           (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_s_f32[static_cast<size_t>(cache_slot)] : nullptr,
           (!is_swa && opt.kv_mode == 1) ? s.dsa_kv_i4[static_cast<size_t>(cache_slot)] : nullptr,
           (!is_swa && opt.kv_mode == 1) ? s.dsa_kv_i4_s[static_cast<size_t>(cache_slot)] : nullptr,
-          dfly_tap);
+          dfly_tap, is_tree ? s.d_rope_pos : nullptr);
 
       const int32_t *sparse_ptr = nullptr;
       int sparse_k = 0;
       if (!is_swa && lw.has_indexer && use_sparse_indexer && !s.idx_group_keys.empty()) {
-        lin(q, s, rows, 128, H, s.h_norm, lw.idx_wk, nullptr, s.idx_k_tok);
-        k_idx_update_groups(
-            q, rows, max_groups, s.idx_k_tok, lw.idx_k_norm,
-            lw.idx_comp_val_w, lw.idx_comp_gate_w, lw.idx_comp_pos_bias, lw.idx_comp_norm_w,
-            cfg.rms_eps, rope_theta, s.d_slots, s.d_pos,
-            s.idx_k_norm, s.idx_tail_keys[static_cast<size_t>(cache_slot)],
-            s.idx_group_keys[static_cast<size_t>(cache_slot)]);
-        lin(q, s, rows, 2048, cfg.q_lora_rank, qa_ptr, lw.idx_wq_b, nullptr, s.idx_q);
-        k_idx_rope_q_tail64(q, rows, s.idx_q, s.d_pos, rope_theta);
-        lin(q, s, rows, 16, H, s.h_norm, lw.idx_head_w_proj, nullptr, nullptr, s.idx_hw);
-        k_idx_score_and_select(
-            q, rows, opt.max_ctx, max_groups, s.idx_q, s.idx_hw,
-            s.idx_group_keys[static_cast<size_t>(cache_slot)],
-            s.d_slots, s.d_pos, s.idx_scores, s.idx_topk_out, s.idx_q_tile);
-        sparse_ptr = s.idx_topk_out;
-        sparse_k = 2048;
+        bf16 *ktok_dst = is_tree ? s.idx_k_tok_tree[static_cast<size_t>(cache_slot)] : s.idx_k_tok;
+        lin(q, s, rows, 128, H, s.h_norm, lw.idx_wk, nullptr, ktok_dst);
+        if (!is_tree) {
+          k_idx_update_groups(
+              q, rows, max_groups, s.idx_k_tok, lw.idx_k_norm,
+              lw.idx_comp_val_w, lw.idx_comp_gate_w, lw.idx_comp_pos_bias, lw.idx_comp_norm_w,
+              cfg.rms_eps, rope_theta, s.d_slots, s.d_pos,
+              s.idx_k_norm, s.idx_tail_keys[static_cast<size_t>(cache_slot)],
+              s.idx_group_keys[static_cast<size_t>(cache_slot)]);
+        }
+        if (!skip_idx_select) {
+          lin(q, s, rows, 2048, cfg.q_lora_rank, qa_ptr, lw.idx_wq_b, nullptr, s.idx_q);
+          k_idx_rope_q_tail64(q, rows, s.idx_q, rope_pos_ptr, rope_theta);
+          lin(q, s, rows, 16, H, s.h_norm, lw.idx_head_w_proj, nullptr, nullptr, s.idx_hw);
+          k_idx_score_and_select(
+              q, rows, opt.max_ctx, max_groups, s.idx_q, s.idx_hw,
+              s.idx_group_keys[static_cast<size_t>(cache_slot)],
+              s.d_slots, is_tree ? s.d_idx_hist_pos : s.d_pos, s.idx_scores, s.idx_topk_out, s.idx_q_tile);
+          sparse_ptr = s.idx_topk_out;
+          sparse_k = 2048;
+        }
       }
 
       k_mla_attend_latent_sinks(
@@ -1404,7 +1428,9 @@ struct Model::Impl {
           (!is_swa && opt.kv_mode == 1) ? s.dsa_kv_i4_s[static_cast<size_t>(cache_slot)] : nullptr,
           sparse_ptr, sparse_k, s.o_lat,
           (rows <= 8) ? s.mla_split_acc : nullptr,
-          (rows <= 8) ? s.mla_split_ml : nullptr);
+          (rows <= 8) ? s.mla_split_ml : nullptr,
+          is_tree ? s.d_rope_pos : nullptr,
+          tmask_ptr);
       if (lw.kv_b_uv_i8) {
         k_mla_project_v_and_gate_q8(q, rows, nh, s.o_lat, lw.kv_b_uv_i8, lw.kv_b_uv_sc, gate_ptr, s.o_gated);
       } else {
@@ -1427,7 +1453,7 @@ struct Model::Impl {
       const auto &lw = cw[static_cast<size_t>(rank)].layers[0];
       const int di = lw.dense_inter_local;
       k_ihc_pre_rmsnorm(q, rows, H, s.streams, lw.hc_mlp_fn, lw.hc_mlp_base, lw.hc_mlp_scale,
-                        cfg.hc_magnitude, cfg.hc_eps, cfg.rms_eps, lw.post_attn_ln, s.hc_post, s.h_norm);
+                        cfg.hc_magnitude, cfg.hc_eps, cfg.rms_eps, lw.post_attn_ln, s.hc_post, s.h_norm, s.ihc_part);
       lin(q, s, rows, di, H, s.h_norm, lw.dense_gate, nullptr, s.mlp_gate);
       lin(q, s, rows, di, H, s.h_norm, lw.dense_up, nullptr, s.mlp_up);
       k_silu_mul_bf16(q, rows * di, s.mlp_gate, s.mlp_up, s.mlp_gate);
@@ -1445,7 +1471,7 @@ struct Model::Impl {
       const int si = lw.shared_inter_local;
       const int post_stride = cfg.moe_hidden + si;
       k_ihc_pre_rmsnorm(q, rows, H, s.streams, lw.hc_mlp_fn, lw.hc_mlp_base, lw.hc_mlp_scale,
-                        cfg.hc_magnitude, cfg.hc_eps, cfg.rms_eps, lw.post_attn_ln, s.hc_post, s.h_norm);
+                        cfg.hc_magnitude, cfg.hc_eps, cfg.rms_eps, lw.post_attn_ln, s.hc_post, s.h_norm, s.ihc_part);
       if (route_all_ranks || rank == 0) {
         lin(q, s, rows, cfg.n_routed_experts, H, s.h_norm, lw.router_w, nullptr, nullptr, s.router_lg);
         k_moe_route_sigmoid(q, rows, cfg.n_routed_experts, cfg.topk, s.router_lg, lw.router_bias,
@@ -1509,7 +1535,7 @@ struct Model::Impl {
       const bool need_int4 = (lw.gu_fmt == Hy41MatrixFmt::int4) || (lw.dn_fmt == Hy41MatrixFmt::int4);
 
       k_ihc_pre_rmsnorm(q, rows, H, s.streams, lw.hc_mlp_fn, lw.hc_mlp_base, lw.hc_mlp_scale,
-                        cfg.hc_magnitude, cfg.hc_eps, cfg.rms_eps, lw.post_attn_ln, s.hc_post, s.h_norm);
+                        cfg.hc_magnitude, cfg.hc_eps, cfg.rms_eps, lw.post_attn_ln, s.hc_post, s.h_norm, s.ihc_part);
       lin(q, s, rows, cfg.n_routed_experts, H, s.h_norm, lw.router_w, nullptr, nullptr, s.router_lg);
       lin(q, s, rows, cfg.moe_hidden + 2 * si, H, s.h_norm, lw.moe_in_proj, nullptr, s.moe_in_out);
       k_hy41_route_bin_silu_fused(
@@ -1540,7 +1566,7 @@ struct Model::Impl {
           k_hy41_moe_int4_soa16_xmx_batched_esimd_bf16(q, rows, max_jobs, s.n_jobs_dev, cfg.moe_hidden, cfg.moe_intermediate,
                                                        lat_ptr, s.jobs_dev, cfg.swiglu_limit,
                                                        s.moe_act_batch, s.moe_part_batch, s.moe_post_in,
-                                                       /*max_nt_hint=*/rows, /*out_row_stride=*/post_stride);
+                                                       /*max_nt_hint=*/std::min(rows, 8), /*out_row_stride=*/post_stride);
         } else {
           k_hy41_moe_int4_batched_esimd_bf16(q, rows, max_jobs, s.n_jobs_dev, cfg.moe_hidden, cfg.moe_intermediate,
                                              lat_ptr, s.jobs_dev, cfg.swiglu_limit,
@@ -1552,21 +1578,22 @@ struct Model::Impl {
                                             lw.gu_fmt, lw.dn_fmt, &wcard.iq_tables, lat_ptr,
                                             need_int4 ? s.jobs_dev : nullptr, s.iq_jobs_dev,
                                             cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.moe_post_in,
-                                            /*max_nt_hint=*/rows, lw.int4_is_soa16, /*out_row_stride=*/post_stride);
+                                            /*max_nt_hint=*/std::min(rows, 8), lw.int4_is_soa16, /*out_row_stride=*/post_stride);
       }
     }
   }
 
-  void enqueue_full_layer_range(int l_begin, int l_end, int rows, int max_jobs) {
+  void enqueue_full_layer_range(int l_begin, int l_end, int rows, int max_jobs,
+                                bool skip_idx_select = false, bool is_tree = false) {
     for (int lid = l_begin; lid < l_end; ++lid) {
       if (!cfg.is_moe_layer(lid)) {
-        enqueue_attn_compute(lid, rows);
+        enqueue_attn_compute(lid, rows, skip_idx_select, is_tree);
         enqueue_attn_ar_res(lid, rows);
         enqueue_l0_dense(rows);
       } else {
         const int eslot = cfg.engram_slot(lid);
         if (eslot >= 0) enqueue_engram_gpu(lid, eslot, rows);
-        enqueue_attn_compute(lid, rows);
+        enqueue_attn_compute(lid, rows, skip_idx_select, is_tree);
         enqueue_attn_ar_res(lid, rows);
         enqueue_moe_fused_route(lid, rows, max_jobs);
         enqueue_moe_gpu_fast(lid, rows, max_jobs);
@@ -1575,8 +1602,10 @@ struct Model::Impl {
     }
   }
 
-  FullStepGraphs *ensure_full_stage_graphs(int rows, bool compute_logits_all) {
-    auto &entry = full_graphs[rows];
+  FullStepGraphs *ensure_full_stage_graphs(int rows, bool compute_logits_all,
+                                           bool skip_idx_select = false, bool is_tree = false) {
+    const int gkey = rows + (is_tree ? 1000 : 0) + (skip_idx_select ? 2000 : 0);
+    auto &entry = full_graphs[gkey];
     auto &s2 = compute_logits_all ? entry.stage2_all : entry.stage2_last;
     if (!entry.stage0.empty() && !entry.stage1.empty() && !s2.empty()) return &entry;
 
@@ -1607,14 +1636,14 @@ struct Model::Impl {
 
     try {
       if (entry.stage0.empty()) {
-        entry.stage0 = rec_stage([&]() { enqueue_full_layer_range(0, split1, rows, max_jobs); });
+        entry.stage0 = rec_stage([&]() { enqueue_full_layer_range(0, split1, rows, max_jobs, skip_idx_select, is_tree); });
       }
       if (entry.stage1.empty()) {
-        entry.stage1 = rec_stage([&]() { enqueue_full_layer_range(split1, split2, rows, max_jobs); });
+        entry.stage1 = rec_stage([&]() { enqueue_full_layer_range(split1, split2, rows, max_jobs, skip_idx_select, is_tree); });
       }
       if (s2.empty()) {
         s2 = rec_stage([&]() {
-          enqueue_full_layer_range(split2, cfg.layers, rows, max_jobs);
+          enqueue_full_layer_range(split2, cfg.layers, rows, max_jobs, skip_idx_select, is_tree);
           enqueue_final_head(rows, compute_logits_all);
         });
       }
@@ -1713,7 +1742,7 @@ struct Model::Impl {
   }
 
   // Core forward pass over `rows` tokens (prefill chunk, batched decode, or DFly2.1 verify!)
-  void forward_batch(int rows, const int32_t *slots_h, const int32_t *tokens_h, bool compute_logits_all) {
+  void forward_batch(int rows, const int32_t *slots_h, const int32_t *tokens_h, bool compute_logits_all, const int *tree_parents = nullptr) {
     const int mr_limit = std::max({opt.batch, opt.slots, kMaxP2pRows});
     if (rows <= 0) return;
     if (rows > mr_limit) {
@@ -1736,22 +1765,65 @@ struct Model::Impl {
     std::vector<int32_t> tok_tm2(static_cast<size_t>(rows));
     std::vector<uint8_t> ple_mask_h(static_cast<size_t>(rows));
 
-    for (int r = 0; r < rows; ++r) {
-      const int sl = slots_h[r];
-      if (sl < 0 || sl >= opt.slots) {
-        throw std::out_of_range("hy41: slot index OOB");
-      }
-      if (slot_pos[static_cast<size_t>(sl)] >= opt.max_ctx) {
+    const bool is_tree = (tree_parents != nullptr && rows <= 16);
+    std::array<int32_t, 16> rope_pos_h{};
+    std::array<uint16_t, 16> tree_mask_h{};
+    std::array<int32_t, 16> idx_hist_h{};
+    if (is_tree) {
+      const int sl = slots_h[0];
+      if (sl < 0 || sl >= opt.slots) throw std::out_of_range("hy41: slot index OOB");
+      const int base_pos = slot_pos[static_cast<size_t>(sl)];
+      if (base_pos + rows > opt.max_ctx) {
         throw std::runtime_error("hy41: sequence exceeded --context capacity (" + std::to_string(opt.max_ctx) + ")");
       }
-      pos_h[static_cast<size_t>(r)] = slot_pos[static_cast<size_t>(sl)];
-      tok_tm1[static_cast<size_t>(r)] = slot_prev1[static_cast<size_t>(sl)];
-      tok_tm2[static_cast<size_t>(r)] = slot_prev2[static_cast<size_t>(sl)];
-      const bool is_vis = (tokens_h[r] >= cfg.vocab);
-      ple_mask_h[static_cast<size_t>(r)] = (!is_vis && tokens_h[r] != cfg.engram_pad_id) ? 1u : 0u;
-      slot_prev2[static_cast<size_t>(sl)] = slot_prev1[static_cast<size_t>(sl)];
-      slot_prev1[static_cast<size_t>(sl)] = is_vis ? cfg.engram_pad_id : tokens_h[r];
-      slot_pos[static_cast<size_t>(sl)] += 1;
+      const int32_t bp1 = slot_prev1[static_cast<size_t>(sl)];
+      const int32_t bp2 = slot_prev2[static_cast<size_t>(sl)];
+      auto norm_t = [&](int32_t t) -> int32_t { return (t >= cfg.vocab) ? cfg.engram_pad_id : t; };
+      std::array<int, 16> depth_h{};
+      for (int r = 0; r < rows; ++r) {
+        const int par = tree_parents[r];
+        if (r == 0) {
+          depth_h[0] = 0;
+          tree_mask_h[0] = 1u;
+          tok_tm1[0] = bp1;
+          tok_tm2[0] = bp2;
+        } else {
+          const int p = (par >= 0 && par < r) ? par : (r - 1);
+          depth_h[static_cast<size_t>(r)] = depth_h[static_cast<size_t>(p)] + 1;
+          tree_mask_h[static_cast<size_t>(r)] = static_cast<uint16_t>(tree_mask_h[static_cast<size_t>(p)] | (1u << r));
+          tok_tm1[static_cast<size_t>(r)] = norm_t(tokens_h[p]);
+          if (p == 0) {
+            tok_tm2[static_cast<size_t>(r)] = bp1;
+          } else {
+            const int gp = tree_parents[p];
+            tok_tm2[static_cast<size_t>(r)] = (gp >= 0 && gp < p) ? norm_t(tokens_h[gp]) : bp1;
+          }
+        }
+        pos_h[static_cast<size_t>(r)] = base_pos + r;
+        rope_pos_h[static_cast<size_t>(r)] = base_pos + depth_h[static_cast<size_t>(r)];
+        idx_hist_h[static_cast<size_t>(r)] = (base_pos > 0) ? (base_pos - 1) : 0;
+        const bool is_vis = (tokens_h[r] >= cfg.vocab);
+        ple_mask_h[static_cast<size_t>(r)] = (!is_vis && tokens_h[r] != cfg.engram_pad_id) ? 1u : 0u;
+      }
+      slot_pos[static_cast<size_t>(sl)] = base_pos + rows;
+    } else {
+      for (int r = 0; r < rows; ++r) {
+        const int sl = slots_h[r];
+        if (sl < 0 || sl >= opt.slots) {
+          throw std::out_of_range("hy41: slot index OOB");
+        }
+        if (slot_pos[static_cast<size_t>(sl)] >= opt.max_ctx) {
+          throw std::runtime_error("hy41: sequence exceeded --context capacity (" + std::to_string(opt.max_ctx) + ")");
+        }
+        pos_h[static_cast<size_t>(r)] = slot_pos[static_cast<size_t>(sl)];
+        tok_tm1[static_cast<size_t>(r)] = slot_prev1[static_cast<size_t>(sl)];
+        tok_tm2[static_cast<size_t>(r)] = slot_prev2[static_cast<size_t>(sl)];
+        const bool is_vis = (tokens_h[r] >= cfg.vocab);
+        ple_mask_h[static_cast<size_t>(r)] = (!is_vis && tokens_h[r] != cfg.engram_pad_id) ? 1u : 0u;
+        slot_prev2[static_cast<size_t>(sl)] = slot_prev1[static_cast<size_t>(sl)];
+        slot_prev1[static_cast<size_t>(sl)] = is_vis ? cfg.engram_pad_id : tokens_h[r];
+        slot_pos[static_cast<size_t>(sl)] += 1;
+      }
     }
 
     // Double-buffered pinned H2D staging (eliminates pageable bounce & 4x pre-graph wait()!)
@@ -1864,10 +1936,27 @@ struct Model::Impl {
     auto &q0 = *qs[0];
     auto &s0 = cs[0];
 
-    // Fast Path A: Pure-VRAM (TP=3/4) 3-STAGE PERSISTENT SYCL GRAPHS (0 GPU waits + fully overlapped Engram!)
+    if (is_tree) {
+      for (int rank = 0; rank < tp; ++rank) {
+        auto &q = *qs[static_cast<size_t>(rank)];
+        auto &s = cs[static_cast<size_t>(rank)];
+        q.memcpy(s.d_rope_pos, rope_pos_h.data(), static_cast<size_t>(rows) * sizeof(int32_t));
+        q.memcpy(s.d_tree_mask, tree_mask_h.data(), static_cast<size_t>(rows) * sizeof(uint16_t));
+        q.memcpy(s.d_idx_hist_pos, idx_hist_h.data(), static_cast<size_t>(rows) * sizeof(int32_t));
+      }
+    }
+
+    int max_pos_batch = 0;
+    for (int i = 0; i < rows; ++i) {
+      const int p_chk = is_tree ? rope_pos_h[static_cast<size_t>(i)] : pos_h[static_cast<size_t>(i)];
+      if (p_chk > max_pos_batch) max_pos_batch = p_chk;
+    }
+    const bool skip_idx_sel = (max_pos_batch < 2048);
+
+    // Fast Path A: Pure-VRAM (TP=3/4) 3-STAGE PERSISTENT SYCL GRAPHS (0 GPU waits + overlapped Engram + ZE-16!)
     bool ran_full_graph = false;
-    if (use_graphs && !do_prof && dump_taps_path.empty() && !any_cold && use_gpu_route && rows <= 8) {
-      if (FullStepGraphs *fg = ensure_full_stage_graphs(rows, compute_logits_all)) {
+    if (use_graphs && !do_prof && dump_taps_path.empty() && !any_cold && use_gpu_route && rows <= 16) {
+      if (FullStepGraphs *fg = ensure_full_stage_graphs(rows, compute_logits_all, skip_idx_sel, is_tree)) {
         for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(fg->stage0[static_cast<size_t>(r)]);
         flush_l1_and_prefetch_rest();
         for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(fg->stage1[static_cast<size_t>(r)]);
@@ -1879,7 +1968,7 @@ struct Model::Impl {
     }
 
     // Fast Path B: Hybrid (TP=1/2 with CPU cold experts) PER-LAYER PERSISTENT SYCL GRAPHS
-    if (!ran_full_graph && use_graphs && !do_prof && dump_taps_path.empty() && rows <= 8) {
+    if (!ran_full_graph && use_graphs && !do_prof && dump_taps_path.empty() && !is_tree && rows <= 8) {
       if (HybridRowGraphs *hg = ensure_hybrid_graphs(rows)) {
         for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(hg->l0[static_cast<size_t>(r)]);
         flush_l1_and_prefetch_rest();
@@ -1929,7 +2018,7 @@ struct Model::Impl {
         }
 
         const double ta0 = do_prof ? now_ms() : 0.0;
-        enqueue_attn_compute(lid, rows);
+        enqueue_attn_compute(lid, rows, /*skip_idx_select=*/skip_idx_sel, /*is_tree=*/is_tree);
         sync_if_prof();
         const double ta1 = do_prof ? now_ms() : 0.0;
         if (do_prof) prof.attn_ms += ta1 - ta0;
@@ -1943,7 +2032,7 @@ struct Model::Impl {
           enqueue_l0_dense(rows);
           sync_if_prof();
           if (do_prof) prof.moe_exec_ms += now_ms() - tm0;
-        } else if (!any_cold && use_gpu_route && rows <= 8) {
+        } else if (!any_cold && use_gpu_route && rows <= 16) {
           const int max_jobs = (rows == 1) ? cfg.topk : std::min(kMaxBatchedJobs, rows * cfg.topk);
           enqueue_moe_fused_route(lid, rows, max_jobs);
           sync_if_prof();
@@ -2011,7 +2100,7 @@ struct Model::Impl {
     std::array<std::vector<float>, 5> dfly_lat_tmp;
     if (dfly21) {
       if (!dfly21->stats().cpu_mode) {
-        dfly21->append_gpu_kv_ring(rows, s0.d_slots, s0.d_pos, s0.dfly_lat_dev);
+        if (!is_tree) dfly21->append_gpu_kv_ring(rows, s0.d_slots, s0.d_pos, s0.dfly_lat_dev);
         if (!compute_logits_all) {
           const int sl = slots_h[rows - 1];
           q0.memcpy(s0.slot_h_norm_bf16 + static_cast<size_t>(sl) * static_cast<size_t>(H),
@@ -2077,10 +2166,13 @@ struct Model::Impl {
 
   std::vector<int32_t> draft_for_slot(int slot, int32_t anchor_tok, int depth) {
     if (!dfly21 || depth <= 0 || slot < 0 || slot >= opt.slots) return {};
+    slot_tree_parents[static_cast<size_t>(slot)].clear();
     const int ctx_len = slot_pos[static_cast<size_t>(slot)];
     const int avail = opt.max_ctx - ctx_len - 1;
-    const int want = std::min({depth, 7, avail});
-    if (want <= 0 || ctx_len <= 0) return {};
+    const bool want_ze_tree = opt.ze_tree && !any_cold && !dfly21->stats().cpu_mode && depth > 7;
+    const int dfly_steps = want_ze_tree ? std::min({std::clamp(opt.drafter_depth, 1, 7), avail})
+                                        : std::min({depth, 7, avail});
+    if (dfly_steps <= 0 || ctx_len <= 0) return {};
 
     const int H = cfg.hidden;
     Dfly21DraftOutput dout;
@@ -2092,7 +2184,7 @@ struct Model::Impl {
           cs[0].slot_h_norm_bf16 + static_cast<size_t>(slot) * static_cast<size_t>(H));
       ok = dfly21->draft_block_resident_gpu(
           slot, anchor_tok, ctx_len, ctx_len, d_h_tgt,
-          cw[0].embed_host_bf16.data(), cfg.vocab, want, static_cast<float>(opt.drafter_cut),
+          cw[0].embed_host_bf16.data(), cfg.vocab, dfly_steps, static_cast<float>(opt.drafter_cut),
           use_graphs, dout, dms, err);
     } else {
       Dfly21ContextView ctx;
@@ -2116,16 +2208,41 @@ struct Model::Impl {
     if (prof.enabled) prof.dfly_ms += dms;
     if (!ok || dout.draft_tokens.empty()) return {};
 
-    std::vector<int32_t> res;
-    res.reserve(static_cast<size_t>(want));
-    const int n_out = std::min<int>(want, static_cast<int>(dout.draft_tokens.size()));
+    int n_conf = 0;
+    const int n_out = std::min<int>(dfly_steps, static_cast<int>(dout.draft_tokens.size()));
     for (int i = 0; i < n_out; ++i) {
       if (i > 0 && opt.drafter_cut > 0.0 && i < static_cast<int>(dout.conf_probs.size()) &&
           static_cast<double>(dout.conf_probs[static_cast<size_t>(i)]) < opt.drafter_cut) {
         break;
       }
-      res.push_back(dout.draft_tokens[static_cast<size_t>(i)]);
+      ++n_conf;
     }
+    if (n_conf <= 0) return {};
+
+    if (want_ze_tree && static_cast<int>(dout.top4_cands.size()) >= n_conf) {
+      std::vector<std::vector<core::ZeCand>> cands(static_cast<size_t>(n_conf));
+      for (int d = 0; d < n_conf; ++d) {
+        cands[static_cast<size_t>(d)].reserve(4);
+        for (const auto &kv : dout.top4_cands[static_cast<size_t>(d)]) {
+          cands[static_cast<size_t>(d)].push_back({kv.first, kv.second});
+        }
+      }
+      const int max_nodes = std::min({16, std::min(depth, avail) + 1});
+      const auto tree = core::build_ze_tree(cands, max_nodes, 0.65f);
+      if (tree.n_nodes > 1 && !tree.drafts.empty()) {
+        // Check if tree actually branches; if pure chain, leave parents empty for fast chain path!
+        bool is_chain = true;
+        for (int j = 1; j < tree.n_nodes; ++j) {
+          if (tree.parents[static_cast<size_t>(j)] != j - 1) { is_chain = false; break; }
+        }
+        if (!is_chain) {
+          slot_tree_parents[static_cast<size_t>(slot)].assign(tree.parents.begin(), tree.parents.end());
+        }
+        return tree.drafts;
+      }
+    }
+
+    std::vector<int32_t> res(dout.draft_tokens.begin(), dout.draft_tokens.begin() + n_conf);
     return res;
   }
 };
@@ -2143,7 +2260,7 @@ int64_t Model::capacity() const { return m_->opt.max_ctx; }
 int64_t Model::vocab() const { return m_->cfg.vocab; }
 int Model::slots() const { return m_->opt.slots; }
 int Model::max_rows() const { return std::max(m_->opt.slots, kMaxP2pRows); }
-int Model::lookup_seg_rows_max() const { return m_->opt.copy_lookup ? kMaxP2pRows : 0; }
+int Model::lookup_seg_rows_max() const { return m_->opt.copy_lookup ? kSwaSafetySlots : 0; }
 int Model::prefill_chunk() const { return m_->opt.batch; }
 
 void Model::begin(int slot) {
@@ -2151,6 +2268,7 @@ void Model::begin(int slot) {
   m_->slot_pos[static_cast<size_t>(slot)] = 0;
   m_->slot_prev1[static_cast<size_t>(slot)] = m_->cfg.engram_pad_id;
   m_->slot_prev2[static_cast<size_t>(slot)] = m_->cfg.engram_pad_id;
+  m_->slot_tree_parents[static_cast<size_t>(slot)].clear();
   if (m_->dfly21 && m_->dfly21->stats().cpu_mode) {
     for (int dl = 0; dl < 5; ++dl) m_->slot_dfly_kv[static_cast<size_t>(slot)][dl].clear();
   }
@@ -2207,12 +2325,22 @@ void Model::step(const std::vector<int> &slots, const int32_t *tokens) {
 int Model::draft_depth(int sequences) const {
   if (!m_->dfly21 || sequences <= 0) return 0;
   const int d = std::clamp(m_->opt.drafter_depth, 1, 7);
-  if (sequences == 1) return d;
+  if (sequences == 1) {
+    if (m_->opt.ze_tree && !m_->any_cold && !m_->dfly21->stats().cpu_mode) return 15;  // 16-node ZE tree!
+    return d;
+  }
   if (sequences == 2) return std::min(d, 3);
   return 0;
 }
 
-bool Model::verifies_trees(std::span<const int>, std::span<const int>) const { return false; }
+bool Model::verifies_trees(std::span<const int> slots, std::span<const int> rows) const {
+  return slots.size() == 1 && rows.size() == 1 && rows[0] >= 1 && rows[0] <= 16;
+}
+
+std::vector<int> Model::draft_parents(int slot) const {
+  if (slot < 0 || slot >= m_->opt.slots) return {};
+  return m_->slot_tree_parents[static_cast<size_t>(slot)];
+}
 
 void Model::draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) {
   if (m_->dfly21 && slot >= 0 && slot < m_->opt.slots) {
@@ -2228,11 +2356,13 @@ void Model::verify(const std::vector<SpecSeg> &segs) {
   m_->last_verify_segs.clear();
   std::vector<int32_t> sls;
   std::vector<int32_t> toks;
+  const bool single_tree = (segs.size() == 1 && segs[0].parent != nullptr && segs[0].rows <= 16);
   for (const auto &seg : segs) {
     if (seg.slot < 0 || seg.slot >= m_->opt.slots)
       throw std::invalid_argument("hy41::verify: invalid slot " + std::to_string(seg.slot));
-    if (seg.rows < 0 || seg.rows > kSwaSafetySlots)
-      throw std::invalid_argument("hy41::verify: segment rows exceed SWA rollback safety margin");
+    const int row_lim = m_->opt.copy_lookup ? kMaxP2pRows : kSwaSafetySlots;
+    if (seg.rows < 0 || seg.rows > row_lim)
+      throw std::invalid_argument("hy41::verify: segment rows exceed rollback safety margin");
     VerifySegState st;
     st.slot = seg.slot;
     st.base_pos = m_->slot_pos[static_cast<size_t>(seg.slot)];
@@ -2240,6 +2370,7 @@ void Model::verify(const std::vector<SpecSeg> &segs) {
     st.base_prev2 = m_->slot_prev2[static_cast<size_t>(seg.slot)];
     st.row_offset = static_cast<int>(toks.size());
     st.rows = seg.rows;
+    st.is_tree = single_tree;
     st.tokens.assign(seg.tokens, seg.tokens + seg.rows);
     m_->last_verify_segs.push_back(std::move(st));
     for (int i = 0; i < seg.rows; ++i) {
@@ -2248,7 +2379,8 @@ void Model::verify(const std::vector<SpecSeg> &segs) {
     }
   }
   if (!toks.empty()) {
-    m_->forward_batch(static_cast<int>(toks.size()), sls.data(), toks.data(), /*compute_logits_all=*/true);
+    m_->forward_batch(static_cast<int>(toks.size()), sls.data(), toks.data(), /*compute_logits_all=*/true,
+                      single_tree ? segs[0].parent : nullptr);
   }
 }
 
@@ -2262,18 +2394,99 @@ std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &a
     const int new_pos = seg.base_pos + n;
     m_->slot_pos[static_cast<size_t>(sl)] = new_pos;
 
+    std::array<int32_t, 16> path{};
+    bool any_shift = false;
+    for (int i = 0; i < n && i < 16; ++i) {
+      const int pi = (a[s].path != nullptr) ? std::clamp(a[s].path[i], 0, seg.rows - 1) : i;
+      path[static_cast<size_t>(i)] = pi;
+      if (pi != i) any_shift = true;
+    }
+    const int last_row_rel = (n <= 16) ? path[static_cast<size_t>(n - 1)] : (n - 1);
+
     // Rewind Engram prev1/prev2 cleanly to exact accepted token tail!
     auto norm_tok = [&](int32_t t) { return (t >= m_->cfg.vocab) ? m_->cfg.engram_pad_id : t; };
     if (n >= 2) {
-      m_->slot_prev1[static_cast<size_t>(sl)] = norm_tok(seg.tokens[static_cast<size_t>(n - 1)]);
-      m_->slot_prev2[static_cast<size_t>(sl)] = norm_tok(seg.tokens[static_cast<size_t>(n - 2)]);
+      const int prev_row_rel = (n <= 16) ? path[static_cast<size_t>(n - 2)] : (n - 2);
+      m_->slot_prev1[static_cast<size_t>(sl)] = norm_tok(seg.tokens[static_cast<size_t>(last_row_rel)]);
+      m_->slot_prev2[static_cast<size_t>(sl)] = norm_tok(seg.tokens[static_cast<size_t>(prev_row_rel)]);
     } else {
       m_->slot_prev1[static_cast<size_t>(sl)] = norm_tok(seg.tokens[0]);
       m_->slot_prev2[static_cast<size_t>(sl)] = seg.base_prev1;
     }
 
+    // Tree verify post-accept: compact shifted KV rows + replay exact accepted idx_group_keys + append DFly2.1 ring!
+    if (seg.is_tree && n <= 16) {
+      std::array<int32_t, 16> lin_slots{};
+      std::array<int32_t, 16> lin_pos{};
+      for (int i = 0; i < n; ++i) {
+        lin_slots[static_cast<size_t>(i)] = sl;
+        lin_pos[static_cast<size_t>(i)] = seg.base_pos + i;
+      }
+      for (int rank = 0; rank < m_->tp; ++rank) {
+        auto &q = *m_->qs[static_cast<size_t>(rank)];
+        auto &cs_r = m_->cs[static_cast<size_t>(rank)];
+        if (any_shift) {
+          q.memcpy(cs_r.d_tree_path, path.data(), static_cast<size_t>(n) * sizeof(int32_t));
+          for (int lid = 0; lid < m_->cfg.layers; ++lid) {
+            const bool is_swa = m_->cfg.is_swa_layer(lid);
+            const int cslot = is_swa ? m_->cfg.swa_slot(lid) : m_->cfg.dsa_slot(lid);
+            k_hy41_compact_tree_kv(
+                q, sl, seg.base_pos, n, cs_r.d_tree_path,
+                is_swa, m_->swa_ring_cap, m_->opt.max_ctx, m_->opt.kv_mode,
+                is_swa ? cs_r.swa_kv_bf16[static_cast<size_t>(cslot)] : nullptr,
+                (!is_swa && m_->opt.kv_mode == 0) ? cs_r.dsa_kv_i8[static_cast<size_t>(cslot)] : nullptr,
+                (!is_swa && m_->opt.kv_mode == 0) ? cs_r.dsa_kv_s_f32[static_cast<size_t>(cslot)] : nullptr,
+                (!is_swa && m_->opt.kv_mode == 1) ? cs_r.dsa_kv_i4[static_cast<size_t>(cslot)] : nullptr,
+                (!is_swa && m_->opt.kv_mode == 1) ? cs_r.dsa_kv_i4_s[static_cast<size_t>(cslot)] : nullptr);
+          }
+        }
+        if (m_->use_sparse_indexer && !cs_r.idx_group_keys.empty()) {
+          q.memcpy(cs_r.d_slots, lin_slots.data(), static_cast<size_t>(n) * sizeof(int32_t));
+          q.memcpy(cs_r.d_pos, lin_pos.data(), static_cast<size_t>(n) * sizeof(int32_t));
+          for (int lid = 0; lid < m_->cfg.layers; ++lid) {
+            if (m_->cfg.is_swa_layer(lid)) continue;
+            const auto &lw = m_->cw[static_cast<size_t>(rank)].layers[static_cast<size_t>(lid)];
+            if (!lw.has_indexer) continue;
+            const int cslot = m_->cfg.dsa_slot(lid);
+            const bf16 *saved = cs_r.idx_k_tok_tree[static_cast<size_t>(cslot)];
+            for (int i = 0; i < n; ++i) {
+              q.memcpy(cs_r.idx_k_tok + static_cast<size_t>(i) * 128u,
+                       saved + static_cast<size_t>(path[static_cast<size_t>(i)]) * 128u,
+                       128u * sizeof(bf16));
+            }
+            k_idx_update_groups(
+                q, n, m_->max_groups, cs_r.idx_k_tok, lw.idx_k_norm,
+                lw.idx_comp_val_w, lw.idx_comp_gate_w, lw.idx_comp_pos_bias, lw.idx_comp_norm_w,
+                m_->cfg.rms_eps, m_->cfg.dsa_rope_theta, cs_r.d_slots, cs_r.d_pos,
+                cs_r.idx_k_norm, cs_r.idx_tail_keys[static_cast<size_t>(cslot)],
+                cs_r.idx_group_keys[static_cast<size_t>(cslot)]);
+          }
+        }
+      }
+      if (m_->dfly21 && !m_->dfly21->stats().cpu_mode) {
+        auto &q0 = *m_->qs[0];
+        auto &s0 = m_->cs[0];
+        if (!m_->use_sparse_indexer || s0.idx_group_keys.empty()) {
+          q0.memcpy(s0.d_slots, lin_slots.data(), static_cast<size_t>(n) * sizeof(int32_t));
+          q0.memcpy(s0.d_pos, lin_pos.data(), static_cast<size_t>(n) * sizeof(int32_t));
+        }
+        if (any_shift) {
+          for (int dl = 0; dl < 5; ++dl) {
+            for (int i = 0; i < n; ++i) {
+              if (path[static_cast<size_t>(i)] != i) {
+                q0.memcpy(s0.dfly_lat_dev[dl] + static_cast<size_t>(i) * 576u,
+                          s0.dfly_lat_dev[dl] + static_cast<size_t>(path[static_cast<size_t>(i)]) * 576u,
+                          576u * sizeof(float));
+              }
+            }
+          }
+        }
+        m_->dfly21->append_gpu_kv_ring(n, s0.d_slots, s0.d_pos, s0.dfly_lat_dev);
+      }
+    }
+
     if (m_->dfly21) {
-      const size_t h_off = static_cast<size_t>(seg.row_offset + (n - 1)) * static_cast<size_t>(H);
+      const size_t h_off = static_cast<size_t>(seg.row_offset + last_row_rel) * static_cast<size_t>(H);
       if (!m_->dfly21->stats().cpu_mode) {
         // Device-to-device copy of last accepted row h_norm on Card 0 (ring handles rollback automatically!)
         m_->qs[0]->memcpy(m_->cs[0].slot_h_norm_bf16 + static_cast<size_t>(sl) * static_cast<size_t>(H),
