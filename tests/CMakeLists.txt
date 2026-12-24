@@ -352,4 +352,7 @@ xenithium_test(dory2-host SOURCE dory2_host.cpp LIBS xenithium_model xenithium_u
 target_include_directories(xenithium-test-dory2-host PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 
 xenithium_test(hy41-host SOURCE hy41_host.cpp LIBS xenithium_model xenithium_util)
+xenithium_test(hy41-prefix GPU TIMEOUT 900 LIBS xenithium_arch xenithium_serve)
+target_link_options(xenithium-test-hy41-prefix PRIVATE -fiopenmp)
+set_tests_properties(hy41-prefix PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
 target_include_directories(xenithium-test-hy41-host PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)

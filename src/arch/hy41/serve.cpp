@@ -236,6 +236,12 @@ class Backend final : public serve::Backend {
     }
   }
 
+  void log_cache(const serve::Options &o) const {
+    const auto b = static_cast<double>(model_.snapshot_card_bytes());
+    const int cards = o.tp > 0 ? o.tp : 4;
+    serve::log_prefix_cache(model_.snap_capacity(), b, cards > 1 ? b : 0.0, o, /*first_use=*/true, std::max(0, cards - 2));
+  }
+
   ~Backend() override {
     model_.set_vision_hook(nullptr);
     media_hook_.reset();
@@ -287,6 +293,7 @@ class Backend final : public serve::Backend {
     mo.drafter_depth = (o.drafter_depth > 0) ? std::clamp(o.drafter_depth, 1, 7) : 5;
     mo.drafter_cut = o.drafter_cut_explicit ? o.drafter_cut : 0.02;
     mo.graphs = o.graphs;
+    mo.prefix_cache_gib = o.prefix_cache ? o.prefix_cache_gib : 0.0;
     return mo;
   }
 
@@ -301,9 +308,10 @@ std::string plan_fn(const serve::Options &o, const model::ModelConfig &mc, std::
   const int tp = o.tp > 0 ? o.tp : 4;
   const int64_t ctx = o.context > 0 ? o.context : 32768;
   const int slots = o.slots > 0 ? o.slots : 8;
+  const int chunk = o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 1024) : 512;
   const bool i4 = (o.kv != "int8");
   const double kv_gib = (static_cast<double>(c.n_dsa_layers()) * slots * ctx * 576.0 * (i4 ? 0.5625 : 1.0625) +
-                         static_cast<double>(c.n_swa_layers()) * slots * (c.sliding_window + 16) * 576.0 * 2.0) /
+                         static_cast<double>(c.n_swa_layers()) * slots * (c.sliding_window + std::max(16, chunk)) * 576.0 * 2.0) /
                         1073741824.0;
   const double exp_gib = 71.35 / static_cast<double>(tp);
   std::ostringstream ss;
@@ -325,7 +333,9 @@ serve::BackendEntry serve_entry() {
       {"hy41"},
       [](const serve::Options &opt, const model::ModelConfig &, std::string_view) -> std::unique_ptr<serve::Backend> {
         check_options(opt);
-        return std::make_unique<Backend>(opt);
+        auto b = std::make_unique<Backend>(opt);
+        b->log_cache(opt);
+        return b;
       },
       plan_fn,
       {},

@@ -51,6 +51,7 @@ struct ModelOptions {
   bool drafter_depth_explicit = false;
   int drafter_depth = 5;                      // 1..7 drafted tokens per verify pass
   double drafter_cut = 0.02;                  // confidence probability cutoff (0 = disabled)
+  double prefix_cache_gib = 0.0;              // host RAM for prefix-cache snapshots (0 GPU VRAM), 0 = off
   bool graphs = true;                         // persistent multi-card SYCL command_graph capture/replay (L0 v2)
 };
 
@@ -94,6 +95,20 @@ class Model final : public core::StepModel {
   void logits(int n, std::vector<float> &out) override;
   bool device_sample() const override;
   bool sample_gpu(int rows, const GpuSampleReq *reqs, int32_t *out) override;
+
+  // Prefix cache. The 12 full-attention layers' KV (and the drafter's host copy of its 5 layers) stays in place below the
+  // position; a snapshot holds what is overwritten as the sequence grows: the 30 sliding-window layers' last 512 rows,
+  // the Engram n-gram tail and the last hidden state the drafter starts from.
+  int snap_capacity() const override;
+  int snap_save(int slot) override;
+  void snap_restore(int slot, int id) override;
+  void snap_fork(int dst, int src, int id) override;
+  void snap_free(int id) override;
+  bool snap_live(int slot) const override;
+  void resume(int slot) override;
+  int snap_align() const override { return 64; }
+  size_t snapshot_card_bytes() const;      // the same on every card
+  int64_t kv_fill_tokens() const override;  // the slots' positions: the context they hold
 
  private:
   struct Impl;
