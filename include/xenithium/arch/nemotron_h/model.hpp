@@ -34,6 +34,7 @@ struct ModelOptions {
   bool drafter_int4 = false;
   int drafter_depth = 0;     // 0 = auto (default 7, clamped 1..15)
   double drafter_cut = 0.05;
+  double prefix_cache_gib = 0;  // host RAM for prefix-cache snapshots (Mamba-2 states + drafter rings; 0 GPU VRAM), 0 = off
   // Wave-2 performance toggles (overridable via XEN_CASCADE3_* env vars)
   bool wire_i8 = true;
   bool bcs_prefill = true;
@@ -86,6 +87,20 @@ class Model final : public core::StepModel {
   bool device_sample() const override;
   bool sample_gpu(int rows, const GpuSampleReq *reqs, int32_t *out) override;
   bool prefill_sample_gpu(const GpuSampleReq &req, int32_t &out) override { return sample_gpu(1, &req, &out); }
+
+  // Prefix cache. The 6 attention layers' KV stays in place below pos; a snapshot holds what is overwritten as the
+  // sequence grows: the 23 Mamba-2 layers' conv + SSM states and the drafter's context rings. Off with vision (the
+  // post-decoder graft's per-slot image state is not in a snapshot).
+  int snap_capacity() const override;
+  int snap_save(int slot) override;
+  void snap_restore(int slot, int id) override;
+  void snap_fork(int dst, int src, int id) override;
+  void snap_free(int id) override;
+  bool snap_live(int slot) const override;
+  void resume(int slot) override;
+  int snap_align() const override { return 64; }
+  size_t snapshot_card_bytes(int c) const;
+  int64_t kv_fill_tokens() const override;  // the slots' positions: the context they hold
 
  private:
   struct Impl;

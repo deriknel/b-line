@@ -107,6 +107,7 @@ ModelOptions make_opts(const serve::Options &o) {
   mo.tp = o.tp;
   mo.graphs = (o.graphs != 0);
   mo.card = o.card;
+  mo.prefix_cache_gib = o.prefix_cache ? o.prefix_cache_gib : 0.0;
   mo.reserve_gib = std::max(0.5, o.reserve_gib) + engram_graft_gib(o) + vision_gib(o);
   if (o.drafter != 0 && !o.drafter_model.empty()) {
     mo.drafter_dir = o.drafter_model;
@@ -165,7 +166,7 @@ class Backend final : public serve::Backend {
           /*max_rows=*/64, /*hc_streams=*/1,
           static_cast<float>(o.engram_graft_alpha), /*tau_override=*/-1.0f,
           engram_graft::StreamLayout::Planar, std::move(donor_tok));
-      engram_layer_->init_slots(model_.slots(), /*snap_capacity=*/0);
+      engram_layer_->init_slots(model_.slots(), model_.snap_capacity());
       model_.set_engram_graft(engram_layer_.get());
       std::fprintf(stderr,
                    "server: nemotron_h Layer-%d Engram graft loaded (%s, sha256=%.12s, alpha=%.3f, tau=%.4f, tp=%d, GPU %.1f MiB, %s)\n",
@@ -173,6 +174,10 @@ class Backend final : public serve::Backend {
                    o.engram_graft_alpha, ad.meta.tau, static_cast<int>(model_.queues().size()),
                    static_cast<double>(engram_layer_->device_bytes()) / 1048576.0, store_desc.c_str());
     }
+  }
+  void log_cache(const serve::Options &o) const {
+    serve::log_prefix_cache(model_.snap_capacity(), static_cast<double>(model_.snapshot_card_bytes(0)),
+                            static_cast<double>(model_.snapshot_card_bytes(1)), o, /*first_use=*/true);
   }
   ~Backend() override {
     model_.set_vision_store(nullptr);
@@ -219,7 +224,9 @@ std::string plan_fn(const serve::Options &o, const model::ModelConfig &, std::st
 
 std::unique_ptr<serve::Backend> open_fn(const serve::Options &o, const model::ModelConfig &, std::string_view) {
   check_options(o);
-  return std::make_unique<Backend>(o);
+  auto b = std::make_unique<Backend>(o);
+  b->log_cache(o);
+  return b;
 }
 
 }  // namespace
