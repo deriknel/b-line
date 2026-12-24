@@ -180,7 +180,7 @@ class Marker {
   mutable bool used_ = false;
 };
 
-class Glm47Chat final : public text::ChatFormat {
+class Glm47Chat : public text::ChatFormat {
  public:
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out, std::string &err) const override {
     std::vector<Message> msgs;
@@ -214,6 +214,51 @@ class Glm47Chat final : public text::ChatFormat {
   void finish_content(std::string &content, bool tool_markup) const override {
     if (tool_markup) content.erase(0, skip_space(content, 0));
   }
+};
+
+// Hy4.1-flash: prompts come from the checkpoint's chat_template.jinja only; the output is Flint's grammar with its own tags.
+// The template knows two efforts, no_think and high, and refuses any other word; it has no enable_thinking.
+class Hy41Chat final : public Glm47Chat {
+ public:
+  bool render(const Value &, const Value *, const text::ChatOptions &, std::string &, std::string &err) const override {
+    err = "hy41 has no built-in chat template: the model folder needs its chat_template.jinja";
+    return false;
+  }
+  const Value *effort_alias(const Value *e, Value &store) const override {
+    if (!e || e->is_null()) return e;
+    const char *to = nullptr;
+    if ((e->is_bool() && !e->b) || (e->is_number() && e->num == 0)) to = "no_think";
+    if (e->is_string()) {
+      const std::string k = ascii_lower(std::string(py_strip(e->str)));
+      for (const char *w : {"no_think", "none", "off", "false", "0", "disabled"})
+        if (k == w) to = "no_think";
+      for (const char *w : {"minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
+        if (k == w) to = "high";
+    }
+    if (!to) return e;  // the template names the words it takes
+    store = Value::string(to);
+    return &store;
+  }
+  const Value *effort_for(const text::ChatOptions &opt, Value &store) const override {
+    const Value *e = effort_alias(opt.reasoning_effort, store);
+    if (opt.enable_thinking == text::Flag::no && (!e || e->is_null() || e == &store)) {
+      store = Value::string("no_think");
+      return &store;
+    }
+    return e;
+  }
+  std::unique_ptr<text::OutputParser> parser(bool thinking, bool tools) const override {
+    return make_glm47_parser(thinking, tools, nullptr, false, true);
+  }
+  std::unique_ptr<text::OutputParser> parser_no_tool_calls(bool thinking) const override {
+    return make_glm47_parser(thinking, false, nullptr, true, true);
+  }
+  std::unique_ptr<text::OutputParser> parser(bool thinking, const Value *tools) const override {
+    const bool have = tools && !tools->is_null();
+    return make_glm47_parser(thinking, have, have ? tools : nullptr, false, true);
+  }
+  std::vector<std::string_view> reasoning_efforts() const override { return {"no_think", "high"}; }
+  std::string_view default_reasoning_effort() const override { return "high"; }
 };
 
 // DeepSeek-V4.1-Flash (c360): the hand-written renderer of the checkpoint's template and the DSML parser. thinking is ON unless chat_template_kwargs says otherwise
@@ -532,6 +577,7 @@ std::unique_ptr<ChatFormat> make_jinja_chat_format(std::unique_ptr<ChatFormat> b
 
 std::unique_ptr<ChatFormat> make_chat_format(ChatTemplate t) {
   if (t == ChatTemplate::flint) return std::make_unique<Glm47Chat>();
+  if (t == ChatTemplate::hy41) return std::make_unique<Hy41Chat>();
   if (t == ChatTemplate::dsv41) return std::make_unique<Dsv41Chat>();
   return std::make_unique<Qwen3Chat>(t);
 }

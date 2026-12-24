@@ -131,6 +131,16 @@ inline constexpr Literal kFlintLiterals[] = {
     {"<arg_key>", kArgKeyStart},   {"</arg_key>", kArgKeyEnd},  {"<arg_value>", kArgValStart},   {"</arg_value>", kArgValEnd},
 };
 
+// Hy4.1-flash writes the same grammar with every tag suffixed ":opensource", and frames a turn's calls in one
+// <tool_calls> block, which carries nothing (dropped).
+inline constexpr Literal kHy41Literals[] = {
+    {"<think:opensource>", kThinkStart},    {"</think:opensource>", kThinkEnd},
+    {"<tool_calls:opensource>", kSpecial},  {"</tool_calls:opensource>", kSpecial},
+    {"<tool_call:opensource>", kToolStart}, {"</tool_call:opensource>", kToolEnd},
+    {"<arg_key:opensource>", kArgKeyStart}, {"</arg_key:opensource>", kArgKeyEnd},
+    {"<arg_value:opensource>", kArgValStart}, {"</arg_value:opensource>", kArgValEnd},
+};
+
 // Leftmost literal tokenizer with a held tail: text that could still become a literal waits for
 // the next chunk, so every split of the input yields the same token sequence. No literal is a
 // prefix of another, so the longest match is simply the match.
@@ -211,7 +221,7 @@ bool find_json_name(std::string_view s, std::string &name);
 // The qwen3 reasoning parser + the qwen3_xml tool parser (qwen38, qwen35, llama). raw_content: tool_choice "none".
 std::unique_ptr<text::OutputParser> make_qwen3_parser(bool thinking, bool tools, const Value *schemas, bool raw_content = false);
 // The GLM-4.7 reasoning + tool-call parsers (flint). suppress: tool_choice "none".
-std::unique_ptr<text::OutputParser> make_glm47_parser(bool thinking, bool tools, const Value *schemas, bool suppress = false);
+std::unique_ptr<text::OutputParser> make_glm47_parser(bool thinking, bool tools, const Value *schemas, bool suppress = false, bool hy41 = false);
 
 // DeepSeek-V4.1 reasoning + DSML tool calls (parser_dsv41.cpp). raw_content: tool_choice "none" (calls dropped, nothing returned).
 std::unique_ptr<text::OutputParser> make_dsv41_parser(bool thinking, bool tools, const Value *schemas, bool raw_content = false);
