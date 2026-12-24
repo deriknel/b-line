@@ -565,6 +565,98 @@ void launch_hy41_q8_vnni_prefill(sycl::queue &q, const Hy41Q8VnniArgs &args) {
   });
 }
 
+template <typename OutT, int KS, bool STREAM>
+class Hy41Q8VnniM1FmaK;
+
+// Direct int8 -> f32 SIMD-16 FMA for M=1 decode (exact same contiguous tile-major VNNI-2 Q8_G32 layout):
+// Eliminates 512 float->bf16 conversions/block & 1/8-utilized dpas<8,1> stall!
+template <typename OutT, int KS, bool STREAM>
+void launch_hy41_q8_vnni_m1_fma(sycl::queue &q, const Hy41Q8VnniArgs &args) {
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41Q8VnniM1FmaK<OutT, KS, STREAM>>(
+        sycl::nd_range<1>(static_cast<size_t>(args.ntiles) * KS, KS),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          if constexpr (KS > 1) esimd::slm_init<KS * 16 * sizeof(float)>();
+          const int tile = static_cast<int>(it.get_group(0));
+          const int part = static_cast<int>(it.get_local_id(0));
+          const int g_begin = part * args.ng / KS;
+          const int g_end = (part + 1) * args.ng / KS;
+
+          esimd::simd<float, 16> acc(0.0f);
+          const size_t tile_base = static_cast<size_t>(tile) * static_cast<size_t>(args.ng);
+          for (int g = g_begin; g < g_end; ++g) {
+            const size_t blk = tile_base + static_cast<size_t>(g);
+            const int8_t *wp = args.wdata + blk * 512u;
+            esimd::simd<int8_t, 256> q0, q1;
+            if constexpr (STREAM) {
+              q0 = esimd::block_load<int8_t, 256>(wp, kPastL2);
+              q1 = esimd::block_load<int8_t, 256>(wp + 256, kPastL2);
+            } else {
+              q0 = esimd::block_load<int8_t, 256>(wp);
+              q1 = esimd::block_load<int8_t, 256>(wp + 256);
+            }
+            const esimd::simd<float, 32> xf = esimd::block_load<bf16, 32>(args.x + g * 32);
+            const esimd::simd<float, 16> sc = esimd::block_load<bf16, 16>(args.wscale + blk * 16u);
+            esimd::simd<float, 16> gsum(0.0f);
+#pragma unroll
+            for (int kp = 0; kp < 8; ++kp) {
+              const float x0 = xf[kp * 2 + 0];
+              const float x1 = xf[kp * 2 + 1];
+              const esimd::simd<float, 16> w0 = q0.template select<16, 2>(kp * 32 + 0);
+              const esimd::simd<float, 16> w1 = q0.template select<16, 2>(kp * 32 + 1);
+              gsum += w0 * x0 + w1 * x1;
+            }
+#pragma unroll
+            for (int kp = 0; kp < 8; ++kp) {
+              const float x0 = xf[16 + kp * 2 + 0];
+              const float x1 = xf[16 + kp * 2 + 1];
+              const esimd::simd<float, 16> w0 = q1.template select<16, 2>(kp * 32 + 0);
+              const esimd::simd<float, 16> w1 = q1.template select<16, 2>(kp * 32 + 1);
+              gsum += w0 * x0 + w1 * x1;
+            }
+            acc += gsum * sc;
+          }
+
+          if constexpr (KS == 1) {
+            store_vnni_16<OutT>(args, 0, tile, acc);
+          } else {
+            esimd::slm_block_store<float, 16>(static_cast<uint32_t>(part * 16 * sizeof(float)), acc);
+            esimd::barrier();
+            if (part == 0) {
+              esimd::simd<float, 16> sum = esimd::slm_block_load<float, 16>(0u);
+#pragma unroll
+              for (int p = 1; p < KS; ++p) {
+                sum += esimd::slm_block_load<float, 16>(static_cast<uint32_t>(p * 16 * sizeof(float)));
+              }
+              store_vnni_16<OutT>(args, 0, tile, sum);
+            }
+          }
+        });
+  });
+}
+
+template <typename OutT, bool STREAM>
+void dispatch_hy41_m1_fma_ks(sycl::queue &q, const Hy41Q8VnniArgs &a) {
+  int ks = 1;
+  if (a.ntiles >= 1024) {
+    ks = 1;
+  } else if (a.ntiles >= 256) {
+    ks = (a.ng >= 32) ? 4 : ((a.ng >= 16) ? 2 : 1);
+  } else if (a.ntiles >= 128) {
+    ks = (a.ng >= 32) ? 8 : ((a.ng >= 8) ? 4 : 1);
+  } else {
+    if (a.ng >= 32) ks = 16;
+    else if (a.ng >= 16) ks = 8;
+    else if (a.ng >= 8) ks = 4;
+    else ks = 1;
+  }
+  if (ks >= 16) { launch_hy41_q8_vnni_m1_fma<OutT, 16, STREAM>(q, a); return; }
+  if (ks >= 8)  { launch_hy41_q8_vnni_m1_fma<OutT, 8, STREAM>(q, a); return; }
+  if (ks >= 4)  { launch_hy41_q8_vnni_m1_fma<OutT, 4, STREAM>(q, a); return; }
+  if (ks >= 2)  { launch_hy41_q8_vnni_m1_fma<OutT, 2, STREAM>(q, a); return; }
+  launch_hy41_q8_vnni_m1_fma<OutT, 1, STREAM>(q, a);
+}
+
 template <typename OutT, int kM, bool STREAM>
 void dispatch_hy41_small_ks(sycl::queue &q, const Hy41Q8VnniArgs &a) {
   int ks = 1;
@@ -596,8 +688,14 @@ void dispatch_hy41_q8_vnni_out(sycl::queue &q, const Hy41Q8VnniArgs &a, bool str
   if (stream_l2 && q.get_device().has(sycl::aspect::ext_oneapi_is_integrated_gpu)) stream_l2 = false;
   if (a.rows <= 8) {
     if (a.rows == 1) {
-      if (stream_l2) dispatch_hy41_small_ks<OutT, 1, true>(q, a);
-      else dispatch_hy41_small_ks<OutT, 1, false>(q, a);
+      static const bool use_m1_fma = env_flag_on("XEN_HY41_Q8_M1_FMA", true);
+      if (use_m1_fma) {
+        if (stream_l2) dispatch_hy41_m1_fma_ks<OutT, true>(q, a);
+        else dispatch_hy41_m1_fma_ks<OutT, false>(q, a);
+      } else {
+        if (stream_l2) dispatch_hy41_small_ks<OutT, 1, true>(q, a);
+        else dispatch_hy41_small_ks<OutT, 1, false>(q, a);
+      }
       return;
     }
     if (a.rows <= 2) {
@@ -779,7 +877,7 @@ void k_ihc_pre_rmsnorm(sycl::queue &q, int rows, int H,
   static const bool use_ihc_esimd = env_flag_on("XEN_HY41_IHC_ESIMD", true);
   // 32-WG Coalesced ESIMD Split-K iHC Pre+RMSNorm (rows <= 4, H == 3072, D == 12288):
   // Saturates ALL 32 Xe-cores reading 393 KB fn[8, 12288] at ~600 GB/s (cuts 84 calls from ~2.0 ms -> ~0.15 ms!)
-  if (use_ihc_esimd && part_scratch != nullptr && rows <= 4 && H == 3072) {
+  if (use_ihc_esimd && part_scratch != nullptr && rows <= 8 && H == 3072) {
     constexpr int kParts = 32;  // 12288 / 32 = 384 floats/part = 12 x 32-float 128B loads!
     const Hy41IhcPrePartArgs pa{streams, fn, part_scratch, rows};
     q.submit([&](sycl::handler &h) {
@@ -1295,6 +1393,78 @@ void k_rope_glm_vec(sycl::queue &q, int rows, int rope_dim, int stride, int offs
 // ---------------------------------------------------------------------------
 // 9) Compact 576-dim MLA KV Prepare (RMSNorm + GLM RoPE) & Cache Store
 // ---------------------------------------------------------------------------
+void k_ihc_head_collapse_rmsnorm(sycl::queue &q, int rows, int H,
+                                 const bf16 *streams, const float *fn, const float *base, const float *scale,
+                                 float hc_eps, float rms_eps, const bf16 *final_norm, bf16 *out_h_norm) {
+  if (rows <= 0 || H <= 0) return;
+  constexpr int kWg = 256;
+  constexpr int kSg = 16;
+  constexpr int kNSg = kWg / kSg;
+  const int D = 4 * H;
+  q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<float, 1> smem(sycl::range<1>(5 * kNSg), h);
+    sycl::local_accessor<float, 1> w_s(sycl::range<1>(4), h);
+    h.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows) * kWg), sycl::range<1>(kWg)),
+                   [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
+                     const int r = static_cast<int>(it.get_group(0));
+                     const int tid = static_cast<int>(it.get_local_id(0));
+                     auto sg = it.get_sub_group();
+                     const int sg_id = tid >> 4;
+                     const int lane = tid & 15;
+                     const bf16 *sr = streams + static_cast<size_t>(r) * static_cast<size_t>(D);
+                     float acc[5] = {0, 0, 0, 0, 0};
+                     for (int i = tid; i < D; i += kWg) {
+                       const float v = static_cast<float>(sr[i]);
+                       acc[0] += v * v;
+#pragma unroll
+                       for (int k = 0; k < 4; ++k) {
+                         acc[k + 1] += v * fn[static_cast<size_t>(k) * static_cast<size_t>(D) + static_cast<size_t>(i)];
+                       }
+                     }
+#pragma unroll
+                     for (int m = 0; m < 5; ++m) {
+                       const float s = sycl::reduce_over_group(sg, acc[m], sycl::plus<float>());
+                       if (lane == 0) smem[m * kNSg + sg_id] = s;
+                     }
+                     sycl::group_barrier(it.get_group());
+                     if (sg_id == 0) {
+                       const float ss = sycl::reduce_over_group(sg, smem[lane], sycl::plus<float>());
+                       const float inv = sycl::rsqrt(ss / static_cast<float>(D) + rms_eps);
+                       const float sc0 = scale[0];
+#pragma unroll
+                       for (int k = 0; k < 4; ++k) {
+                         const float dot = sycl::reduce_over_group(sg, smem[(k + 1) * kNSg + lane], sycl::plus<float>());
+                         if (lane == 0) w_s[k] = d_sigmoid(dot * inv * sc0 + base[k]) + hc_eps;
+                       }
+                     }
+                     sycl::group_barrier(it.get_group());
+                     const float p0 = w_s[0], p1 = w_s[1], p2 = w_s[2], p3 = w_s[3];
+                     bf16 *on = out_h_norm + static_cast<size_t>(r) * static_cast<size_t>(H);
+                     float ss_h = 0.0f;
+                     for (int j = tid; j < H; j += kWg) {
+                       const bf16 vb = bf16(p0 * static_cast<float>(sr[0 * H + j]) +
+                                            p1 * static_cast<float>(sr[1 * H + j]) +
+                                            p2 * static_cast<float>(sr[2 * H + j]) +
+                                            p3 * static_cast<float>(sr[3 * H + j]));
+                       on[j] = vb;
+                       const float vf = static_cast<float>(vb);
+                       ss_h += vf * vf;
+                     }
+                     ss_h = sycl::reduce_over_group(sg, ss_h, sycl::plus<float>());
+                     if (lane == 0) smem[sg_id] = ss_h;
+                     sycl::group_barrier(it.get_group());
+                     float tot = (lane < kNSg) ? smem[lane] : 0.0f;
+                     tot = sycl::reduce_over_group(sg, tot, sycl::plus<float>());
+                     const float inv_h = sycl::rsqrt(tot / static_cast<float>(H) + rms_eps);
+                     for (int j = tid; j < H; j += kWg) {
+                       float v = static_cast<float>(on[j]) * inv_h;
+                       if (final_norm) v *= static_cast<float>(final_norm[j]);
+                       on[j] = bf16(v);
+                     }
+                   });
+  });
+}
+
 void k_mla_kv_prepare_and_store(sycl::queue &q, int rows, int kv_rank, int qk_rope,
                                 const bf16 *kv_a_raw, const bf16 *kv_a_norm_w, float rms_eps, float rope_theta,
                                 const int32_t *slot_ids, const int32_t *positions,
@@ -1812,6 +1982,134 @@ static void launch_mla_proj_v_gate_q8_pf16(sycl::queue &q, const Hy41MlaProjVQ8A
   });
 }
 
+// Fused q_a RMSNorm + kv_a RMSNorm/GLM-RoPE/KV-store in ONE launch (2 WGs/row; -42 launches/step!)
+void k_mla_qa_norm_and_kv_store(sycl::queue &q, int rows, int q_lora_rank, int kv_rank, int qk_rope,
+                                bf16 *qa_inplace, const bf16 *q_a_norm_w,
+                                const bf16 *kv_a_raw, const bf16 *kv_a_norm_w, float rms_eps, float rope_theta,
+                                const int32_t *slot_ids, const int32_t *positions,
+                                bool is_swa, int swa_ring_cap, int max_ctx, int kv_mode,
+                                bf16 *swa_kv_bf16,
+                                int8_t *dsa_kv_i8, float *dsa_kv_s_f32,
+                                uint8_t *dsa_kv_i4, uint16_t *dsa_kv_i4_s,
+                                float *dfly_latent_out,
+                                const int32_t *rope_positions) {
+  if (rows <= 0) return;
+  constexpr int kWg = 256;
+  const int tot_dim = kv_rank + qk_rope;
+  q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<float, 1> smem(sycl::range<1>(kWg), h);
+    sycl::local_accessor<float, 1> kv_tmp(sycl::range<1>(576), h);
+    h.parallel_for(sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows) * 2u * kWg), sycl::range<1>(kWg)),
+                   [=](sycl::nd_item<1> it) {
+                     const int wg = static_cast<int>(it.get_group(0));
+                     const int r = wg >> 1;
+                     const int kind = wg & 1;
+                     const int tid = static_cast<int>(it.get_local_id(0));
+                     if (kind == 0) {
+                       bf16 *qr = qa_inplace + static_cast<size_t>(r) * static_cast<size_t>(q_lora_rank);
+                       float ss = 0.0f;
+                       for (int i = tid; i < q_lora_rank; i += kWg) {
+                         const float v = static_cast<float>(qr[i]);
+                         ss += v * v;
+                       }
+                       smem[tid] = ss;
+                       sycl::group_barrier(it.get_group());
+                       for (int off = kWg / 2; off > 0; off >>= 1) {
+                         if (tid < off) smem[tid] += smem[tid + off];
+                         sycl::group_barrier(it.get_group());
+                       }
+                       const float inv = sycl::rsqrt(smem[0] / static_cast<float>(q_lora_rank) + rms_eps);
+                       for (int i = tid; i < q_lora_rank; i += kWg) {
+                         float v = static_cast<float>(qr[i]) * inv;
+                         if (q_a_norm_w) v *= static_cast<float>(q_a_norm_w[i]);
+                         qr[i] = bf16(v);
+                       }
+                       return;
+                     }
+
+                     const int slot = slot_ids[r];
+                     const int pos = positions[r];
+                     const bf16 *in = kv_a_raw + static_cast<size_t>(r) * static_cast<size_t>(tot_dim);
+                     float ss = 0.0f;
+                     for (int i = tid; i < kv_rank; i += kWg) {
+                       const float v = static_cast<float>(in[i]);
+                       ss += v * v;
+                     }
+                     smem[tid] = ss;
+                     sycl::group_barrier(it.get_group());
+                     for (int off = kWg / 2; off > 0; off >>= 1) {
+                       if (tid < off) smem[tid] += smem[tid + off];
+                       sycl::group_barrier(it.get_group());
+                     }
+                     const float inv = sycl::rsqrt(smem[0] / static_cast<float>(kv_rank) + rms_eps);
+                     for (int i = tid; i < kv_rank; i += kWg) {
+                       kv_tmp[i] = static_cast<float>(bf16(static_cast<float>(in[i]) * inv * static_cast<float>(kv_a_norm_w[i])));
+                     }
+                     if (tid < qk_rope / 2) {
+                       const int rpos = rope_positions ? rope_positions[r] : pos;
+                       const float inv_freq = 1.0f / sycl::pow(rope_theta, static_cast<float>(2 * tid) / static_cast<float>(qk_rope));
+                       const float ang = static_cast<float>(rpos) * inv_freq;
+                       const float c = sycl::cos(ang);
+                       const float s = sycl::sin(ang);
+                       const float x0 = static_cast<float>(in[kv_rank + 2 * tid]);
+                       const float x1 = static_cast<float>(in[kv_rank + 2 * tid + 1]);
+                       kv_tmp[kv_rank + 2 * tid] = static_cast<float>(bf16(x0 * c - x1 * s));
+                       kv_tmp[kv_rank + 2 * tid + 1] = static_cast<float>(bf16(x1 * c + x0 * s));
+                     }
+                     sycl::group_barrier(it.get_group());
+
+                     if (dfly_latent_out) {
+                       float *dst = dfly_latent_out + static_cast<size_t>(r) * static_cast<size_t>(tot_dim);
+                       for (int i = tid; i < tot_dim; i += kWg) dst[i] = kv_tmp[i];
+                     }
+                     if (pos < 0 || pos >= max_ctx) return;
+
+                     if (is_swa) {
+                       const int ring = pos % swa_ring_cap;
+                       bf16 *dst = swa_kv_bf16 +
+                           (static_cast<size_t>(slot) * static_cast<size_t>(swa_ring_cap) + static_cast<size_t>(ring)) *
+                               static_cast<size_t>(tot_dim);
+                       for (int i = tid; i < tot_dim; i += kWg) dst[i] = bf16(kv_tmp[i]);
+                     } else if (kv_mode == 0) {
+                       float am = 0.0f;
+                       for (int i = tid; i < tot_dim; i += kWg) am = sycl::fmax(am, sycl::fabs(kv_tmp[i]));
+                       smem[tid] = am;
+                       sycl::group_barrier(it.get_group());
+                       for (int off = kWg / 2; off > 0; off >>= 1) {
+                         if (tid < off) smem[tid] = sycl::fmax(smem[tid], smem[tid + off]);
+                         sycl::group_barrier(it.get_group());
+                       }
+                       const float sc = (smem[0] > 1e-12f) ? (smem[0] / 127.0f) : 1.0f;
+                       const float inv_sc = 1.0f / sc;
+                       const size_t row_idx = static_cast<size_t>(slot) * static_cast<size_t>(max_ctx) + static_cast<size_t>(pos);
+                       if (tid == 0) dsa_kv_s_f32[row_idx] = sc;
+                       int8_t *dst = dsa_kv_i8 + row_idx * static_cast<size_t>(tot_dim);
+                       for (int i = tid; i < tot_dim; i += kWg) {
+                         const float qv = sycl::clamp(sycl::rint(kv_tmp[i] * inv_sc), -127.0f, 127.0f);
+                         dst[i] = static_cast<int8_t>(qv);
+                       }
+                     } else {
+                       const size_t row_idx = static_cast<size_t>(slot) * static_cast<size_t>(max_ctx) + static_cast<size_t>(pos);
+                       uint8_t *dst = dsa_kv_i4 + row_idx * 288u;
+                       uint16_t *dsc = dsa_kv_i4_s + row_idx * 18u;
+                       if (tid < 18) {
+                         const int g0 = tid * 32;
+                         float am = 0.0f;
+                         for (int j = 0; j < 32; ++j) am = sycl::fmax(am, sycl::fabs(kv_tmp[g0 + j]));
+                         const bf16 sc_b = bf16((am > 1e-12f) ? (am / 7.0f) : 1.0f);
+                         dsc[tid] = sycl::bit_cast<uint16_t>(sc_b);
+                         const float inv_sc = 1.0f / static_cast<float>(sc_b);
+                         for (int j = 0; j < 16; ++j) {
+                           const int q0 = static_cast<int>(sycl::clamp(sycl::rint(kv_tmp[g0 + 2 * j] * inv_sc), -7.0f, 7.0f)) + 8;
+                           const int q1 = static_cast<int>(sycl::clamp(sycl::rint(kv_tmp[g0 + 2 * j + 1] * inv_sc), -7.0f, 7.0f)) + 8;
+                           dst[tid * 16 + j] = static_cast<uint8_t>((q0 & 0xF) | ((q1 & 0xF) << 4));
+                         }
+                       }
+                     }
+                   });
+  });
+}
+
 void k_mla_absorb_q_q8(sycl::queue &q, int rows, int n_heads,
                        const bf16 *q_full, const int8_t *kv_b_uk_i8, const bf16 *kv_b_uk_sc,
                        bf16 *q_abs_576, const int32_t *positions, float rope_theta) {
@@ -1832,12 +2130,121 @@ void k_mla_absorb_q_q8(sycl::queue &q, int rows, int n_heads,
   }
 }
 
+struct Hy41MlaMergeProjVArgs {
+  const float *split_acc;
+  const float *split_ml;
+  const float *sinks;
+  const int8_t *wdata;
+  const bf16 *wscale;
+  const bf16 *gate_raw;
+  bf16 *o_gated;
+  int rows;
+  int n_heads;
+  int n_splits;
+  int split_stride;
+};
+static_assert(sizeof(Hy41MlaMergeProjVArgs) <= 96, "compact fused merge+projV payload");
+template <bool STREAM>
+class Hy41MlaMergeProjVGatedK;
+
+// Fused Stage-2 Split-K Softmax Merge + Q8_G32 V-Projection + Sigmoid Gate (-42 launches + 0 o_lat DRAM roundtrips!)
+// 1 WG = (1 row, 1 head), 16 ESIMD threads = 16 output tiles (tile 0..15):
+//   Prologue: each thread merges 32 latent dims into 1 KiB SLM o_lat[512] BF16!
+//   Main loop: each thread multiplies 1 KiB SLM o_lat[512] against its 16-col tile of kv_b_uv_i8 + sigmoid(gate)!
+template <bool STREAM>
+static void launch_mla_merge_proj_v_gated_q8(sycl::queue &q, const Hy41MlaMergeProjVArgs &a) {
+  const size_t total_heads = static_cast<size_t>(a.rows) * static_cast<size_t>(a.n_heads);
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41MlaMergeProjVGatedK<STREAM>>(
+        sycl::nd_range<1>(total_heads * 16u, 16u),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<512u * sizeof(bf16)>();  // 1,024 B SLM for o_lat[512] BF16!
+          const size_t rh = it.get_group(0);
+          const int tile = static_cast<int>(it.get_local_id(0));  // 0..15
+          const int hd = static_cast<int>(rh % static_cast<size_t>(a.n_heads));
+
+          // 1. Collaboratively merge n_splits for 32 latent dims (tile*32 .. tile*32+31) -> 1 KiB SLM!
+          float m_tot = a.sinks[hd];
+          float l_tot = 1.0f;
+          esimd::simd<float, 32> o_acc(0.0f);
+          for (int sp = 0; sp < a.n_splits; ++sp) {
+            const size_t ml_off = (rh * static_cast<size_t>(a.split_stride) + static_cast<size_t>(sp)) * 2u;
+            const float l_s = a.split_ml[ml_off + 1];
+            if (l_s <= 0.0f) continue;
+            const float m_s = a.split_ml[ml_off + 0];
+            const float m_new = (m_tot > m_s) ? m_tot : m_s;
+            const float a_tot = esimd::exp(esimd::simd<float, 1>(m_tot - m_new))[0];
+            const float a_s = esimd::exp(esimd::simd<float, 1>(m_s - m_new))[0];
+            l_tot = l_tot * a_tot + l_s * a_s;
+            const float *src = a.split_acc + (rh * static_cast<size_t>(a.split_stride) + static_cast<size_t>(sp)) * 512u + tile * 32;
+            o_acc = o_acc * a_tot + esimd::block_load<float, 32>(src) * a_s;
+            m_tot = m_new;
+          }
+          const float inv_l = 1.0f / l_tot;
+          esimd::slm_block_store<bf16, 32>(static_cast<uint32_t>(tile * 32 * sizeof(bf16)), esimd::simd<bf16, 32>(o_acc * inv_l));
+          esimd::barrier();
+
+          // 2. Direct int8->f32 FMA Q8_G32 V-projection reading o_lat from 1 KiB SLM!
+          const int8_t *wd_h = a.wdata + static_cast<size_t>(hd) * 16u * 16u * 512u;
+          const bf16 *ws_h = a.wscale + static_cast<size_t>(hd) * 16u * 16u * 16u;
+          esimd::simd<float, 16> acc(0.0f);
+          for (int g = 0; g < 16; ++g) {
+            const size_t blk = static_cast<size_t>(tile) * 16u + static_cast<size_t>(g);
+            const int8_t *wp = wd_h + blk * 512u;
+            esimd::simd<int8_t, 256> q0, q1;
+            if constexpr (STREAM) {
+              q0 = esimd::block_load<int8_t, 256>(wp, kPastL2);
+              q1 = esimd::block_load<int8_t, 256>(wp + 256, kPastL2);
+            } else {
+              q0 = esimd::block_load<int8_t, 256>(wp);
+              q1 = esimd::block_load<int8_t, 256>(wp + 256);
+            }
+            const esimd::simd<float, 32> xf = esimd::slm_block_load<bf16, 32>(static_cast<uint32_t>(g * 32 * sizeof(bf16)));
+            const esimd::simd<float, 16> sc = esimd::block_load<bf16, 16>(ws_h + blk * 16u);
+            esimd::simd<float, 16> gsum(0.0f);
+#pragma unroll
+            for (int kp = 0; kp < 8; ++kp) {
+              const float x0 = xf[kp * 2 + 0];
+              const float x1 = xf[kp * 2 + 1];
+              const esimd::simd<float, 16> w0 = q0.template select<16, 2>(kp * 32 + 0);
+              const esimd::simd<float, 16> w1 = q0.template select<16, 2>(kp * 32 + 1);
+              gsum += w0 * x0 + w1 * x1;
+            }
+#pragma unroll
+            for (int kp = 0; kp < 8; ++kp) {
+              const float x0 = xf[16 + kp * 2 + 0];
+              const float x1 = xf[16 + kp * 2 + 1];
+              const esimd::simd<float, 16> w0 = q1.template select<16, 2>(kp * 32 + 0);
+              const esimd::simd<float, 16> w1 = q1.template select<16, 2>(kp * 32 + 1);
+              gsum += w0 * x0 + w1 * x1;
+            }
+            acc += gsum * sc;
+          }
+
+          // 3. Fused sigmoid(gate) * o_v -> store o_gated[rh, tile*16 .. tile*16+15]!
+          const size_t off = rh * 256u + static_cast<size_t>(tile * 16);
+          const esimd::simd<float, 16> gf = esimd::block_load<bf16, 16>(a.gate_raw + off);
+          const esimd::simd<float, 16> sig = 1.0f / (1.0f + esimd::exp(-gf));
+          esimd::block_store<bf16, 16>(a.o_gated + off, esimd::simd<bf16, 16>(acc * sig));
+        });
+  });
+}
+
 void k_mla_project_v_and_gate_q8(sycl::queue &q, int rows, int n_heads,
                                  const bf16 *o_latent_512, const int8_t *kv_b_uv_i8, const bf16 *kv_b_uv_sc,
-                                 const bf16 *gate_raw, bf16 *o_gated) {
+                                 const bf16 *gate_raw, bf16 *o_gated,
+                                 const float *split_acc, const float *split_ml,
+                                 const float *sinks_local, int n_splits, int split_stride) {
   if (rows <= 0 || n_heads <= 0) return;
-  const Hy41MlaProjVQ8Args a{o_latent_512, kv_b_uv_i8, kv_b_uv_sc, gate_raw, o_gated, rows, n_heads};
   const bool stream = !hy41_q_is_igpu(q) && (rows <= 8);
+  if (split_acc != nullptr && split_ml != nullptr && sinks_local != nullptr && n_splits > 0 && rows <= 8) {
+    const Hy41MlaMergeProjVArgs ma{split_acc, split_ml, sinks_local, kv_b_uv_i8, kv_b_uv_sc, gate_raw, o_gated,
+                                   rows, n_heads, n_splits, split_stride};
+    if (stream) launch_mla_merge_proj_v_gated_q8<true>(q, ma);
+    else launch_mla_merge_proj_v_gated_q8<false>(q, ma);
+    return;
+  }
+  const Hy41MlaProjVQ8Args a{o_latent_512, kv_b_uv_i8, kv_b_uv_sc, gate_raw, o_gated, rows, n_heads};
   if (rows == 1) {
     if (stream) launch_mla_proj_v_gate_q8<1, 4, true>(q, a);
     else launch_mla_proj_v_gate_q8<1, 4, false>(q, a);
@@ -2104,7 +2511,7 @@ SYCL_ESIMD_FUNCTION inline float esimd_hmax16_mla(esimd::simd<float, 16> v) {
 }
 
 template <bool kSplit>
-static void launch_hy41_mla_xmx(sycl::queue &q, const Hy41MlaXmxArgs &a) {
+static void launch_hy41_mla_xmx(sycl::queue &q, const Hy41MlaXmxArgs &a, bool skip_merge = false) {
   const int h_blocks = (a.n_heads + 7) / 8;
   const int ns = kSplit ? a.n_splits : 1;
   const size_t total_wgs = static_cast<size_t>(a.rows) * static_cast<size_t>(h_blocks) * static_cast<size_t>(ns);
@@ -2391,6 +2798,7 @@ static void launch_hy41_mla_xmx(sycl::queue &q, const Hy41MlaXmxArgs &a) {
         });
   });
   if constexpr (kSplit) {
+    if (skip_merge) return;
     // Stage 2 ESIMD merge: 8 threads/head (each merges 64 floats across n_splits -> 16-wide coalesced!)
     const size_t total_heads = static_cast<size_t>(a.rows) * static_cast<size_t>(a.n_heads);
     q.submit([&](sycl::handler &h) {
@@ -2437,7 +2845,8 @@ void k_mla_attend_latent_sinks(sycl::queue &q, int rows, int n_heads, int kv_ran
                                bf16 *o_latent_512,
                                float *split_acc, float *split_ml,
                                const int32_t *rope_positions,
-                               const uint16_t *tree_mask) {
+                               const uint16_t *tree_mask,
+                               bool skip_merge) {
   if (rows <= 0 || n_heads <= 0) return;
 
   // Unified 8-Head-Shared Xe2 XMX DPAS FlashMLA for ALL modes (Plain decode rows=1..4 with Split-K=16,
@@ -2447,18 +2856,18 @@ void k_mla_attend_latent_sinks(sycl::queue &q, int rows, int n_heads, int kv_ran
   static const bool use_pf_xmx = env_flag_on("XEN_HY41_PF_ATTN_XMX", true);
   if (kv_rank == 512 && qk_rope == 64) {
     const bool want_tree = (tree_mask != nullptr);
-    if (rows <= 4 && (use_dec_xmx || want_tree) && split_acc != nullptr && split_ml != nullptr) {
-      const int n_splits = (rows == 1) ? 16 : 8;
+    if (rows <= 8 && (use_dec_xmx || want_tree) && split_acc != nullptr && split_ml != nullptr) {
+      const int n_splits = (rows == 1) ? 16 : ((rows <= 4) ? 8 : 4);
       const Hy41MlaXmxArgs a{
           q_abs_576, sinks_local, slot_ids, positions, rope_positions, tree_mask,
           swa_kv_bf16, dsa_kv_i8, dsa_kv_s_f32, dsa_kv_i4, dsa_kv_i4_s, sparse_indices,
           o_latent_512, split_acc, split_ml,
           rows, n_heads, is_swa ? 1 : 0, swa_window, swa_ring_cap, max_ctx, kv_mode, sparse_k,
           n_splits, 16, 1.0f / std::sqrt(256.0f)};
-      launch_hy41_mla_xmx<true>(q, a);
+      launch_hy41_mla_xmx<true>(q, a, skip_merge);
       return;
     }
-    if (rows >= 5 && ((rows <= 16 && (use_dec_xmx || want_tree)) || (rows > 16 && use_pf_xmx))) {
+    if (rows >= 9 && ((rows <= 16 && (use_dec_xmx || want_tree)) || (rows > 16 && use_pf_xmx))) {
       const Hy41MlaXmxArgs a{
           q_abs_576, sinks_local, slot_ids, positions, rope_positions, tree_mask,
           swa_kv_bf16, dsa_kv_i8, dsa_kv_s_f32, dsa_kv_i4, dsa_kv_i4_s, sparse_indices,
@@ -3325,6 +3734,84 @@ void k_hy41_compact_tree_kv(sycl::queue &q, int slot, int base_pos, int n_accept
         }
         sycl::group_barrier(it.get_group());
       }
+    });
+  });
+}
+
+void k_hy41_compact_tree_kv_all(sycl::queue &q, int slot, int base_pos, int n_accept,
+                                const int32_t *path_dev,
+                                int n_swa, int swa_ring_cap, bf16 *const *swa_ptrs_dev,
+                                int n_dsa, int max_ctx, int kv_mode,
+                                int8_t *const *dsa_i8_ptrs_dev, float *const *dsa_s_ptrs_dev,
+                                uint8_t *const *dsa_i4_ptrs_dev, uint16_t *const *dsa_i4s_ptrs_dev) {
+  const int total_layers = n_swa + n_dsa;
+  if (n_accept <= 1 || total_layers <= 0) return;
+  constexpr int kWg = 256;
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for(
+        sycl::nd_range<1>(static_cast<size_t>(total_layers) * kWg, kWg),
+        [=](sycl::nd_item<1> it) {
+          const int lg = static_cast<int>(it.get_group(0));
+          const int tid = static_cast<int>(it.get_local_id(0));
+          const bool is_swa = (lg < n_swa);
+          const int idx = is_swa ? lg : (lg - n_swa);
+          for (int i = 0; i < n_accept; ++i) {
+            const int src_rel = path_dev[i];
+            if (src_rel != i) {
+              const int src_p = base_pos + src_rel;
+              const int dst_p = base_pos + i;
+              if (src_p < max_ctx && dst_p < max_ctx) {
+                if (is_swa && swa_ptrs_dev && swa_ring_cap > 0) {
+                  bf16 *buf = swa_ptrs_dev[idx];
+                  if (buf) {
+                    const size_t sb = static_cast<size_t>(slot) * static_cast<size_t>(swa_ring_cap);
+                    const bf16 *sptr = buf + (sb + static_cast<size_t>(src_p % swa_ring_cap)) * 576u;
+                    bf16 *dptr = buf + (sb + static_cast<size_t>(dst_p % swa_ring_cap)) * 576u;
+                    for (int c = tid; c < 576; c += kWg) dptr[c] = sptr[c];
+                  }
+                } else if (!is_swa && kv_mode == 0 && dsa_i8_ptrs_dev && dsa_s_ptrs_dev) {
+                  int8_t *ibuf = dsa_i8_ptrs_dev[idx];
+                  float *sbuf = dsa_s_ptrs_dev[idx];
+                  if (ibuf && sbuf) {
+                    const size_t sb = static_cast<size_t>(slot) * static_cast<size_t>(max_ctx);
+                    const size_t so = sb + static_cast<size_t>(src_p);
+                    const size_t doff = sb + static_cast<size_t>(dst_p);
+                    for (int c = tid; c < 576; c += kWg) ibuf[doff * 576u + c] = ibuf[so * 576u + c];
+                    if (tid == 0) sbuf[doff] = sbuf[so];
+                  }
+                } else if (!is_swa && kv_mode == 1 && dsa_i4_ptrs_dev && dsa_i4s_ptrs_dev) {
+                  uint8_t *ibuf = dsa_i4_ptrs_dev[idx];
+                  uint16_t *sbuf = dsa_i4s_ptrs_dev[idx];
+                  if (ibuf && sbuf) {
+                    const size_t sb = static_cast<size_t>(slot) * static_cast<size_t>(max_ctx);
+                    const size_t so = sb + static_cast<size_t>(src_p);
+                    const size_t doff = sb + static_cast<size_t>(dst_p);
+                    for (int c = tid; c < 288; c += kWg) ibuf[doff * 288u + c] = ibuf[so * 288u + c];
+                    if (tid < 18) sbuf[doff * 18u + tid] = sbuf[so * 18u + tid];
+                  }
+                }
+              }
+            }
+            sycl::group_barrier(it.get_group());
+          }
+        });
+  });
+}
+
+void k_hy41_gather_rows_bf16(sycl::queue &q, int n_accept, int cols,
+                             const int32_t *path_dev, const bf16 *src, bf16 *dst) {
+  if (n_accept <= 0 || cols <= 0) return;
+  const size_t total = static_cast<size_t>(n_accept) * static_cast<size_t>(cols);
+  constexpr size_t kWg = 128;
+  const size_t grid = ((total + kWg - 1) / kWg) * kWg;
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for(sycl::nd_range<1>(grid, kWg), [=](sycl::nd_item<1> it) {
+      const size_t idx = it.get_global_id(0);
+      if (idx >= total) return;
+      const int r = static_cast<int>(idx / static_cast<size_t>(cols));
+      const int c = static_cast<int>(idx % static_cast<size_t>(cols));
+      const int sr = path_dev[r];
+      dst[idx] = src[static_cast<size_t>(sr) * static_cast<size_t>(cols) + static_cast<size_t>(c)];
     });
   });
 }
@@ -4509,6 +4996,33 @@ void k_split3_rows_bf16(sycl::queue &q, int rows, int d0, int d1, int d2,
   });
 }
 
+void k_split4_rows_bf16(sycl::queue &q, int rows, int d0, int d1, int d2, int d3,
+                        const bf16 *src, bf16 *out0, bf16 *out1, bf16 *out2, bf16 *out3) {
+  const int tot_d = d0 + d1 + d2 + d3;
+  const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(tot_d);
+  if (total == 0) return;
+  constexpr size_t kWg = 256;
+  const size_t grid = ((total + kWg - 1) / kWg) * kWg;
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for(sycl::nd_range<1>(sycl::range<1>(grid), sycl::range<1>(kWg)), [=](sycl::nd_item<1> it) {
+      const size_t idx = it.get_global_id(0);
+      if (idx >= total) return;
+      const int c = static_cast<int>(idx % static_cast<size_t>(tot_d));
+      const int r = static_cast<int>(idx / static_cast<size_t>(tot_d));
+      const bf16 v = src[idx];
+      if (c < d0) {
+        out0[static_cast<size_t>(r) * static_cast<size_t>(d0) + static_cast<size_t>(c)] = v;
+      } else if (c < d0 + d1) {
+        out1[static_cast<size_t>(r) * static_cast<size_t>(d1) + static_cast<size_t>(c - d0)] = v;
+      } else if (c < d0 + d1 + d2) {
+        out2[static_cast<size_t>(r) * static_cast<size_t>(d2) + static_cast<size_t>(c - d0 - d1)] = v;
+      } else if (out3) {
+        out3[static_cast<size_t>(r) * static_cast<size_t>(d3) + static_cast<size_t>(c - d0 - d1 - d2)] = v;
+      }
+    });
+  });
+}
+
 void k_split_moe_in_silu_bf16(sycl::queue &q, int rows, int moe_hidden, int si,
                               const bf16 *src, bf16 *lat_out, bf16 *shared_act_out,
                               int shared_out_stride, int shared_out_offset) {
@@ -5531,14 +6045,22 @@ struct P2pArNormIhcArgs {
   const bf16 *out_norm;
   bf16 *streams;
   const float *hc_post;
+  const float *next_fn;      // optional fused next-stage iHC pre+RMSNorm epilogue (nullptr = off!)
+  const float *next_base;
+  const float *next_scale;
+  const bf16 *next_norm_w;
+  float *next_hc_post;
+  bf16 *next_h_norm;
   float rms_eps;
+  float hc_magnitude;
+  float hc_eps;
   int rows;
   int rank;
   int tp;
   uint32_t par_off;
   uint32_t slot_words;
 };
-static_assert(sizeof(P2pArNormIhcArgs) <= 112, "compact ESIMD payload");
+static_assert(sizeof(P2pArNormIhcArgs) <= 176, "compact ESIMD payload (<< 512 B)");
 
 inline uint32_t *p2p_mb_of_ni(const P2pArNormIhcArgs &a, int r) SYCL_ESIMD_FUNCTION {
   return (r == 0) ? a.mb[0] : ((r == 1) ? a.mb[1] : ((r == 2) ? a.mb[2] : a.mb[3]));
@@ -5547,18 +6069,34 @@ inline uint32_t *p2p_mb_of_ni(const P2pArNormIhcArgs &a, int r) SYCL_ESIMD_FUNCT
 
 void k_p2p_allreduce_i8_rmsnorm_ihc(sycl::queue &q, const P2pMailboxPtrs &p2p, int rows, int H,
                                     const bf16 *local_in, const bf16 *out_norm, float rms_eps,
-                                    bf16 *streams, const float *hc_post) {
+                                    bf16 *streams, const float *hc_post,
+                                    const NextIhcPreArgs *next_ihc) {
   if (rows <= 0 || H <= 0) return;
+  const bool has_next = (next_ihc != nullptr && next_ihc->fn != nullptr);
   if (p2p.tp <= 1 || H != 3072 || rows > 16 || static_cast<uint32_t>(rows * 24) * 64u > p2p.slot_words) {
     // Fallback cleanly if non-3072 or huge rows
     k_p2p_allreduce_i8(q, p2p, rows * H, local_in, const_cast<bf16 *>(local_in));
     k_rmsnorm_ihc_residual_add(q, rows, H, local_in, out_norm, rms_eps, streams, hc_post);
+    if (has_next) {
+      k_ihc_pre_rmsnorm(q, rows, H, streams, next_ihc->fn, next_ihc->base, next_ihc->scale,
+                        next_ihc->hc_magnitude, next_ihc->hc_eps, rms_eps,
+                        next_ihc->norm_w, next_ihc->out_post, next_ihc->out_norm);
+    }
     return;
   }
   constexpr int kChunksPerRow = 24;  // 3072 / 128 = 24 threads per WG (1 WG per row!)
   const P2pArNormIhcArgs a{
       {p2p.mb[0], p2p.mb[1], p2p.mb[2], p2p.mb[3]},
-      p2p.err_flag, local_in, out_norm, streams, hc_post, rms_eps,
+      p2p.err_flag, local_in, out_norm, streams, hc_post,
+      has_next ? next_ihc->fn : nullptr,
+      has_next ? next_ihc->base : nullptr,
+      has_next ? next_ihc->scale : nullptr,
+      has_next ? next_ihc->norm_w : nullptr,
+      has_next ? next_ihc->out_post : nullptr,
+      has_next ? next_ihc->out_norm : nullptr,
+      rms_eps,
+      has_next ? next_ihc->hc_magnitude : 2.0f,
+      has_next ? next_ihc->hc_eps : 1e-6f,
       rows, p2p.rank, p2p.tp,
       static_cast<uint32_t>(p2p.parity) * static_cast<uint32_t>(p2p.tp) * p2p.slot_words,
       p2p.slot_words};
@@ -5566,7 +6104,8 @@ void k_p2p_allreduce_i8_rmsnorm_ihc(sycl::queue &q, const P2pMailboxPtrs &p2p, i
     h.parallel_for<Hy41P2pArNormIhcK>(
         sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows) * kChunksPerRow), sycl::range<1>(kChunksPerRow)),
         [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-          esimd::slm_init<128u>();  // 32 floats (24 chunks + 8 zero pad)
+          // SLM: 9 stats x 32 floats (1,152 B) + 4 floats next_pre (16 B) = 1,168 B!
+          esimd::slm_init<1216u>();
           const int r = static_cast<int>(it.get_group(0));
           const int lc = static_cast<int>(it.get_local_id(0));  // 0..23
           const int c = r * kChunksPerRow + lc;
@@ -5680,6 +6219,9 @@ void k_p2p_allreduce_i8_rmsnorm_ihc(sycl::queue &q, const P2pMailboxPtrs &p2p, i
 
           const esimd::simd<float, 4> pv = esimd::block_load<float, 4>(a.hc_post + static_cast<size_t>(r) * 4u);
           bf16 *sr_base = a.streams + static_cast<size_t>(r) * 4u * 3072u + col0;
+          esimd::simd<float, 32> ns_ss(0.0f);
+          esimd::simd<float, 32> nd0(0.0f), nd1(0.0f), nd2(0.0f), nd3(0.0f);
+          esimd::simd<float, 32> nd4(0.0f), nd5(0.0f), nd6(0.0f), nd7(0.0f);
 #pragma unroll
           for (int hc = 0; hc < 4; ++hc) {
             const float ph = pv[hc];
@@ -5688,10 +6230,109 @@ void k_p2p_allreduce_i8_rmsnorm_ihc(sycl::queue &q, const P2pMailboxPtrs &p2p, i
             esimd::simd<float, 32> s1 = esimd::block_load<bf16, 32>(sr + 32);
             esimd::simd<float, 32> s2 = esimd::block_load<bf16, 32>(sr + 64);
             esimd::simd<float, 32> s3 = esimd::block_load<bf16, 32>(sr + 96);
-            esimd::block_store<bf16, 32>(sr + 0,  esimd::simd<bf16, 32>(ph * yn0 + s0));
-            esimd::block_store<bf16, 32>(sr + 32, esimd::simd<bf16, 32>(ph * yn1 + s1));
-            esimd::block_store<bf16, 32>(sr + 64, esimd::simd<bf16, 32>(ph * yn2 + s2));
-            esimd::block_store<bf16, 32>(sr + 96, esimd::simd<bf16, 32>(ph * yn3 + s3));
+            const esimd::simd<bf16, 32> o0 = ph * yn0 + s0;
+            const esimd::simd<bf16, 32> o1 = ph * yn1 + s1;
+            const esimd::simd<bf16, 32> o2 = ph * yn2 + s2;
+            const esimd::simd<bf16, 32> o3 = ph * yn3 + s3;
+            esimd::block_store<bf16, 32>(sr + 0,  o0);
+            esimd::block_store<bf16, 32>(sr + 32, o1);
+            esimd::block_store<bf16, 32>(sr + 64, o2);
+            esimd::block_store<bf16, 32>(sr + 96, o3);
+            if (a.next_fn != nullptr) {
+              auto acc_blk = [&](const esimd::simd<bf16, 32> &ob, size_t off_d) SYCL_ESIMD_FUNCTION {
+                const esimd::simd<float, 32> vf = ob;
+                ns_ss += vf * vf;
+                nd0 += vf * esimd::block_load<float, 32>(a.next_fn + 0u * 12288u + off_d, kPastL2);
+                nd1 += vf * esimd::block_load<float, 32>(a.next_fn + 1u * 12288u + off_d, kPastL2);
+                nd2 += vf * esimd::block_load<float, 32>(a.next_fn + 2u * 12288u + off_d, kPastL2);
+                nd3 += vf * esimd::block_load<float, 32>(a.next_fn + 3u * 12288u + off_d, kPastL2);
+                nd4 += vf * esimd::block_load<float, 32>(a.next_fn + 4u * 12288u + off_d, kPastL2);
+                nd5 += vf * esimd::block_load<float, 32>(a.next_fn + 5u * 12288u + off_d, kPastL2);
+                nd6 += vf * esimd::block_load<float, 32>(a.next_fn + 6u * 12288u + off_d, kPastL2);
+                nd7 += vf * esimd::block_load<float, 32>(a.next_fn + 7u * 12288u + off_d, kPastL2);
+              };
+              const size_t base_d = static_cast<size_t>(hc) * 3072u + col0;
+              acc_blk(o0, base_d + 0u);
+              acc_blk(o1, base_d + 32u);
+              acc_blk(o2, base_d + 64u);
+              acc_blk(o3, base_d + 96u);
+            }
+          }
+
+          // Fused next-stage iHC pre + RMSNorm epilogue (-158 kernel launches/step!)
+          if (a.next_fn != nullptr) {
+            esimd::barrier();  // ensure all threads finished reading previous tot_ss from SLM[0..95]
+            auto put_stat = [&](int st, float val) SYCL_ESIMD_FUNCTION {
+              esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(static_cast<uint32_t>((st * 32 + lc) * 4)),
+                                           esimd::simd<float, 1>(val));
+            };
+            put_stat(0, esimd_hsum32_top(ns_ss));
+            put_stat(1, esimd_hsum32_top(nd0));
+            put_stat(2, esimd_hsum32_top(nd1));
+            put_stat(3, esimd_hsum32_top(nd2));
+            put_stat(4, esimd_hsum32_top(nd3));
+            put_stat(5, esimd_hsum32_top(nd4));
+            put_stat(6, esimd_hsum32_top(nd5));
+            put_stat(7, esimd_hsum32_top(nd6));
+            put_stat(8, esimd_hsum32_top(nd7));
+            if (lc == 0) {
+              const esimd::simd<float, 8> z8(0.0f);
+#pragma unroll
+              for (int st = 0; st < 9; ++st) esimd::slm_block_store<float, 8>(static_cast<uint32_t>((st * 32 + 24) * 4), z8);
+            }
+            esimd::barrier();
+            if (lc == 0) {
+              const float ss_d = esimd_hsum32_top(esimd::slm_block_load<float, 32>(0u));
+              const float inv_d = 1.0f / esimd::sqrt(esimd::simd<float, 1>(ss_d / 12288.0f + a.rms_eps))[0];
+              const float sc0 = a.next_scale[0];
+              const float sc1 = a.next_scale[1];
+              esimd::simd<float, 4> npre, npost;
+#pragma unroll
+              for (int k = 0; k < 4; ++k) {
+                const float dot = esimd_hsum32_top(esimd::slm_block_load<float, 32>(static_cast<uint32_t>((k + 1) * 128)));
+                const float x = dot * inv_d * sc0 + a.next_base[k];
+                npre[k] = 1.0f / (1.0f + esimd::exp(esimd::simd<float, 1>(-x))[0]) + a.hc_eps;
+              }
+#pragma unroll
+              for (int k = 0; k < 4; ++k) {
+                const float dot = esimd_hsum32_top(esimd::slm_block_load<float, 32>(static_cast<uint32_t>((k + 5) * 128)));
+                const float x = dot * inv_d * sc1 + a.next_base[k + 4];
+                npost[k] = a.hc_magnitude / (1.0f + esimd::exp(esimd::simd<float, 1>(-x))[0]) + a.hc_eps;
+              }
+              esimd::slm_block_store<float, 4>(1152u, npre);
+              esimd::block_store<float, 4>(a.next_hc_post + static_cast<size_t>(r) * 4u, npost);
+            }
+            esimd::barrier();
+            const esimd::simd<float, 4> npre = esimd::slm_block_load<float, 4>(1152u);
+            const float p0 = npre[0], p1 = npre[1], p2 = npre[2], p3 = npre[3];
+            auto mix32_l1 = [&](size_t c) SYCL_ESIMD_FUNCTION -> esimd::simd<float, 32> {
+              esimd::simd<float, 32> s = p0 * esimd::simd<float, 32>(esimd::block_load<bf16, 32>(sr_base + 0 * 3072 + c))
+                                       + p1 * esimd::simd<float, 32>(esimd::block_load<bf16, 32>(sr_base + 1 * 3072 + c))
+                                       + p2 * esimd::simd<float, 32>(esimd::block_load<bf16, 32>(sr_base + 2 * 3072 + c))
+                                       + p3 * esimd::simd<float, 32>(esimd::block_load<bf16, 32>(sr_base + 3 * 3072 + c));
+              return esimd::simd<float, 32>(esimd::simd<bf16, 32>(s));
+            };
+            esimd::simd<float, 32> v0 = mix32_l1(0), v1 = mix32_l1(32), v2 = mix32_l1(64), v3 = mix32_l1(96);
+            const float nh_ss = esimd_hsum32_top(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
+            esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(static_cast<uint32_t>(lc * 4)),
+                                         esimd::simd<float, 1>(nh_ss));
+            if (lc == 0) esimd::slm_block_store<float, 8>(96u, esimd::simd<float, 8>(0.0f));
+            esimd::barrier();
+            const float nh_tot = esimd_hsum32_top(esimd::slm_block_load<float, 32>(0u));
+            const float inv_nh = 1.0f / esimd::sqrt(esimd::simd<float, 1>(nh_tot / 3072.0f + a.rms_eps))[0];
+            bf16 *on = a.next_h_norm + static_cast<size_t>(r) * 3072u + col0;
+            if (a.next_norm_w) {
+              v0 *= inv_nh * esimd::simd<float, 32>(esimd::block_load<bf16, 32>(a.next_norm_w + col0 + 0));
+              v1 *= inv_nh * esimd::simd<float, 32>(esimd::block_load<bf16, 32>(a.next_norm_w + col0 + 32));
+              v2 *= inv_nh * esimd::simd<float, 32>(esimd::block_load<bf16, 32>(a.next_norm_w + col0 + 64));
+              v3 *= inv_nh * esimd::simd<float, 32>(esimd::block_load<bf16, 32>(a.next_norm_w + col0 + 96));
+            } else {
+              v0 *= inv_nh; v1 *= inv_nh; v2 *= inv_nh; v3 *= inv_nh;
+            }
+            esimd::block_store<bf16, 32>(on + 0,  esimd::simd<bf16, 32>(v0));
+            esimd::block_store<bf16, 32>(on + 32, esimd::simd<bf16, 32>(v1));
+            esimd::block_store<bf16, 32>(on + 64, esimd::simd<bf16, 32>(v2));
+            esimd::block_store<bf16, 32>(on + 96, esimd::simd<bf16, 32>(v3));
           }
         });
   });
@@ -5828,7 +6469,8 @@ void k_p2p_broadcast_bf16(sycl::queue &q, const P2pMailboxPtrs &p2p, int n_elems
   });
 }
 
-void k_argmax_f32(sycl::queue &q, int rows, int vocab, const float *logits, int32_t *out_ids) {
+void k_argmax_f32(sycl::queue &q, int rows, int vocab, const float *logits, int32_t *out_ids,
+                  float *out_vals, int id_offset) {
   if (rows <= 0) return;
   constexpr int kWg = 256;
   q.submit([&](sycl::handler &h) {
@@ -5842,7 +6484,7 @@ void k_argmax_f32(sycl::queue &q, int rows, int vocab, const float *logits, int3
                      float bv = -1e30f;
                      int32_t bi = 0;
                      for (int i = tid; i < vocab; i += kWg) {
-                       if (lg[i] > bv) {
+                       if (lg[i] > bv || (lg[i] == bv && i < bi)) {
                          bv = lg[i];
                          bi = i;
                        }
@@ -5851,13 +6493,16 @@ void k_argmax_f32(sycl::queue &q, int rows, int vocab, const float *logits, int3
                      sm_i[tid] = bi;
                      sycl::group_barrier(it.get_group());
                      for (int off = kWg / 2; off > 0; off >>= 1) {
-                       if (tid < off && sm_v[tid + off] > sm_v[tid]) {
+                       if (tid < off && (sm_v[tid + off] > sm_v[tid] || (sm_v[tid + off] == sm_v[tid] && sm_i[tid + off] < sm_i[tid]))) {
                          sm_v[tid] = sm_v[tid + off];
                          sm_i[tid] = sm_i[tid + off];
                        }
                        sycl::group_barrier(it.get_group());
                      }
-                     if (tid == 0) out_ids[r] = sm_i[0];
+                     if (tid == 0) {
+                       out_ids[r] = sm_i[0] + id_offset;
+                       if (out_vals) out_vals[r] = sm_v[0];
+                     }
                    });
   });
 }

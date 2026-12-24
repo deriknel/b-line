@@ -41,7 +41,8 @@ struct LayerWeights {
   int local_heads = 0;
   int head_begin = 0;
   // Fused [linear_gate (local_heads*256) ; q_a_proj (1536) ; kv_a_proj (576)] -> 1 launch instead of 3!
-  LinearW qkvg_proj;                   // [local_heads * 256 + q_lora_rank + 576, H]
+  LinearW qkvg_proj;                   // [local_heads * 256 + q_lora_rank + 576 (+ 128 idx_wk on DSA), H]
+  bool qkvg_has_idx_wk = false;
   bf16 *q_a_ln = nullptr;              // [q_lora_rank]
   LinearW q_b_proj;                    // [local_heads * 256, q_lora_rank] (sharded rows)
   bf16 *kv_a_ln = nullptr;             // [512]
@@ -144,7 +145,10 @@ struct CardWeights {
   float *hc_head_fn = nullptr;            // [4, 4*H] F32
   float *hc_head_base = nullptr;          // [4] F32
   float *hc_head_scale = nullptr;         // [1] F32
-  LinearW lm_head_w;                      // [vocab, H] Q8_G128 or BF16 (rank 0 only!)
+  LinearW lm_head_w;                      // [lm_head_vpc, H] Q8_G32 (TP-sharded when vocab%(tp*16)==0!)
+  int lm_head_v0 = 0;                     // starting vocab offset for this rank
+  int lm_head_vpc = 0;                    // local vocab rows on this rank (0 if unused)
+  bool lm_head_sharded = false;           // true when sharded across all TP ranks
 
   // Cold-expert reusable GPU bounce buffer (1 expert = 3.50 MiB, only allocated when cold_experts > 0!)
   uint32_t *bounce_gu_packed = nullptr;   // [3072, 192]

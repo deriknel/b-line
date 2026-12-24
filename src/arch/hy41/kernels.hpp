@@ -67,6 +67,11 @@ void k_ihc_head_collapse(sycl::queue &q, int rows, int H,
                          const bf16 *streams, const float *fn, const float *base, const float *scale,
                          float hc_eps, float rms_eps, bf16 *out_h);
 
+// Fused head_collapse + final RMSNorm in ONE launch (-1 launch/step)
+void k_ihc_head_collapse_rmsnorm(sycl::queue &q, int rows, int H,
+                                 const bf16 *streams, const float *fn, const float *base, const float *scale,
+                                 float hc_eps, float rms_eps, const bf16 *final_norm, bf16 *out_h_norm);
+
 // 6) Engram per-head RMSNorm (16 heads x 96 dims, BF16 finfo.eps = 7.8125e-3f):
 //    embs [rows, 16, 96] BF16, weights [16, 96] BF16 -> out [rows, 1536] BF16
 void k_engram_head_norm(sycl::queue &q, int rows, const bf16 *embs, const bf16 *head_norms, bf16 *out_flat);
@@ -89,6 +94,18 @@ void k_rope_glm_vec(sycl::queue &q, int rows, int rope_dim, int stride, int offs
 //      - SWA ring buffer (BF16, [slots, 512, 576]) when is_swa == true, OR
 //      - Global DSA KV cache (int8 per-row or int4 g32, [slots, max_ctx, ...]) when is_swa == false.
 void k_mla_kv_prepare_and_store(sycl::queue &q, int rows, int kv_rank, int qk_rope,
+                                const bf16 *kv_a_raw, const bf16 *kv_a_norm_w, float rms_eps, float rope_theta,
+                                const int32_t *slot_ids, const int32_t *positions,
+                                bool is_swa, int swa_ring_cap, int max_ctx, int kv_mode,
+                                bf16 *swa_kv_bf16,
+                                int8_t *dsa_kv_i8, float *dsa_kv_s_f32,
+                                uint8_t *dsa_kv_i4, uint16_t *dsa_kv_i4_s,
+                                float *dfly_latent_out = nullptr,
+                                const int32_t *rope_positions = nullptr);
+
+// Fused q_a RMSNorm + kv_a RMSNorm/GLM-RoPE/KV-store in ONE single kernel launch (-42 launches/step!)
+void k_mla_qa_norm_and_kv_store(sycl::queue &q, int rows, int q_lora_rank, int kv_rank, int qk_rope,
+                                bf16 *qa_inplace, const bf16 *q_a_norm_w,
                                 const bf16 *kv_a_raw, const bf16 *kv_a_norm_w, float rms_eps, float rope_theta,
                                 const int32_t *slot_ids, const int32_t *positions,
                                 bool is_swa, int swa_ring_cap, int max_ctx, int kv_mode,
@@ -133,7 +150,8 @@ void k_mla_attend_latent_sinks(sycl::queue &q, int rows, int n_heads, int kv_ran
                                bf16 *o_latent_512,
                                float *split_acc = nullptr, float *split_ml = nullptr,
                                const int32_t *rope_positions = nullptr,
-                               const uint16_t *tree_mask = nullptr);
+                               const uint16_t *tree_mask = nullptr,
+                               bool skip_merge = false);
 
 // In-place ascending tree KV compaction for accepted path[0..n-1] (path[i] >= i guaranteed!)
 void k_hy41_compact_tree_kv(sycl::queue &q, int slot, int base_pos, int n_accept,
@@ -144,6 +162,22 @@ void k_hy41_compact_tree_kv(sycl::queue &q, int slot, int base_pos, int n_accept
                             uint8_t *dsa_kv_i4, uint16_t *dsa_kv_i4_s,
                             bf16 *dfly_ring_bf16 = nullptr, int dfly_ring_cap = 0);
 
+// Single-launch batched tree KV compaction across ALL 30 SWA + 12 DSA layers (1 launch vs 42!)
+void k_hy41_compact_tree_kv_all(sycl::queue &q, int slot, int base_pos, int n_accept,
+                                const int32_t *path_dev,
+                                int n_swa, int swa_ring_cap, bf16 *const *swa_ptrs_dev,
+                                int n_dsa, int max_ctx, int kv_mode,
+                                int8_t *const *dsa_i8_ptrs_dev, float *const *dsa_s_ptrs_dev,
+                                uint8_t *const *dsa_i4_ptrs_dev, uint16_t *const *dsa_i4s_ptrs_dev);
+
+// Single-launch gather of accepted rows from saved [16, 128] tree idx_k_tok into [n_accept, 128]
+void k_hy41_gather_rows_bf16(sycl::queue &q, int n_accept, int cols,
+                             const int32_t *path_dev, const bf16 *src, bf16 *dst);
+
+// Split 4-way fused [gate ; q_a ; kv_a ; idx_k_tok] for rows > 1
+void k_split4_rows_bf16(sycl::queue &q, int rows, int d0, int d1, int d2, int d3,
+                        const bf16 *src, bf16 *out0, bf16 *out1, bf16 *out2, bf16 *out3);
+
 void k_mla_project_v_and_gate(sycl::queue &q, int rows, int n_heads, int qk_nope, int kv_rank, int v_dim,
                               const bf16 *o_latent_512, const bf16 *kv_b_local, const bf16 *gate_raw,
                               bf16 *o_gated, bf16 *scratch_a = nullptr, bf16 *scratch_b = nullptr);
@@ -151,7 +185,9 @@ void k_mla_project_v_and_gate(sycl::queue &q, int rows, int n_heads, int qk_nope
 // Q8_G32 VNNI-2 Battlemage XMX DPAS multi-row MLA V-projection + fused sigmoid gate (rows=1..512, 0 oneDNN!)
 void k_mla_project_v_and_gate_q8(sycl::queue &q, int rows, int n_heads,
                                  const bf16 *o_latent_512, const int8_t *kv_b_uv_i8, const bf16 *kv_b_uv_sc,
-                                 const bf16 *gate_raw, bf16 *o_gated);
+                                 const bf16 *gate_raw, bf16 *o_gated,
+                                 const float *split_acc = nullptr, const float *split_ml = nullptr,
+                                 const float *sinks_local = nullptr, int n_splits = 0, int split_stride = 16);
 
 // 11) Compressed Indexer (DSA layers when pos >= index_topk = 2048):
 //     Updates token_key tail & pooled FP32 group keys (every 4 tokens) and selects top-512 groups -> 2048 token indices!
@@ -257,7 +293,7 @@ void k_add_f32_into_f32(sycl::queue &q, int n, const float *src, float *dst);
 void k_f32_to_bf16(sycl::queue &q, int n, const float *in, bf16 *out);
 void k_f32_to_bf16_strided(sycl::queue &q, int rows, int cols, const float *in, bf16 *out, int out_stride);
 void k_bf16_to_f32(sycl::queue &q, int n, const bf16 *in, float *out);
-void k_argmax_f32(sycl::queue &q, int rows, int vocab, const float *logits, int32_t *out_ids);
+void k_argmax_f32(sycl::queue &q, int rows, int vocab, const float *logits, int32_t *out_ids, float *out_vals = nullptr, int id_offset = 0);
 
 // 15) Zero-Host-Sync Level-Zero P2P ESIMD Mailbox Collectives (TP = 2, 3, 4; <= 128 B payload, 0 spills):
 //     Each rank owns a double-buffered peer-resident mailbox (allocated via Fabric::alloc_mailbox):
@@ -282,9 +318,20 @@ void k_p2p_allreduce_bf16(sycl::queue &q, const P2pMailboxPtrs &p2p, int n_elems
 void k_p2p_allreduce_i8(sycl::queue &q, const P2pMailboxPtrs &p2p, int n_elems,
                         const bf16 *local_in, bf16 *local_out);
 // Fused WIRE_I8 2-hop P2P AllReduce + RMSNorm + iHC Residual Add (-84 launches + -84 DRAM roundtrips/step!)
+struct NextIhcPreArgs {
+  const float *fn = nullptr;         // [8, 4*H] F32 (nullptr = disabled)
+  const float *base = nullptr;       // [8] F32
+  const float *scale = nullptr;      // [2] F32
+  const bf16 *norm_w = nullptr;      // [H] BF16
+  float *out_post = nullptr;         // [rows, 4] F32
+  bf16 *out_norm = nullptr;          // [rows, H] BF16
+  float hc_magnitude = 2.0f;
+  float hc_eps = 1e-6f;
+};
 void k_p2p_allreduce_i8_rmsnorm_ihc(sycl::queue &q, const P2pMailboxPtrs &p2p, int rows, int H,
                                     const bf16 *local_in, const bf16 *out_norm, float rms_eps,
-                                    bf16 *streams, const float *hc_post);
+                                    bf16 *streams, const float *hc_post,
+                                    const NextIhcPreArgs *next_ihc = nullptr);
 void k_p2p_allreduce_f32_to_bf16(sycl::queue &q, const P2pMailboxPtrs &p2p, int n_elems,
                                  const float *local_in_f32, bf16 *local_out_bf16);
 void k_p2p_broadcast_bf16(sycl::queue &q, const P2pMailboxPtrs &p2p, int n_elems,

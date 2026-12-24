@@ -246,11 +246,24 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
     return p;
   };
 
-  // Trunk (embed kept on host RAM for rank 0 -> 0 VRAM; lm_head on rank 0 VRAM)
+  // Trunk (embed kept on host RAM for rank 0 -> 0 VRAM; lm_head TP-sharded when vocab%(tp*16)==0!)
+  const bool shard_lm = (tp > 1) && ((cfg.vocab % (tp * 16)) == 0);
   if (rank == 0) {
     out.embed_host_bf16 = read_bf16_vec(ck, "model.embed_tokens.weight");
+  }
+  if (shard_lm || rank == 0) {
+    const int vpc = shard_lm ? (cfg.vocab / tp) : cfg.vocab;
+    const int v0 = shard_lm ? (rank * vpc) : 0;
+    out.lm_head_sharded = shard_lm;
+    out.lm_head_v0 = v0;
+    out.lm_head_vpc = vpc;
+    auto full_lm = read_bf16_vec(ck, "lm_head.weight");
     // LM_STREAM=0 per B-Line cookbook: keep lm_head cached cleanly without L2 streaming penalty!
-    out.lm_head_w = up_linear(read_bf16_vec(ck, "lm_head.weight"), cfg.vocab, cfg.hidden, /*stream_l2=*/false);
+    if (shard_lm) {
+      out.lm_head_w = up_linear(slice_rows_bf16(full_lm, cfg.hidden, v0, vpc), vpc, cfg.hidden, /*stream_l2=*/false);
+    } else {
+      out.lm_head_w = up_linear(full_lm, cfg.vocab, cfg.hidden, /*stream_l2=*/false);
+    }
     out.final_norm = up_bf16(read_bf16_vec(ck, "model.norm.weight"));
     out.hc_head_fn = up_f32(read_f32_tensor(ck, "model.hc_head.hc_head_fn"));
     out.hc_head_base = up_f32(read_f32_tensor(ck, "model.hc_head.hc_head_base"));
@@ -356,12 +369,20 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
       const auto lg_slice = slice_rows_bf16(full_lg, cfg.hidden, hr.begin * cfg.v_head_dim, hr.count * cfg.v_head_dim);
       const auto qa_mat = read_bf16_linear(ck, ap + ".q_a_proj");
       const auto kva_mat = read_bf16_linear(ck, ap + ".kv_a_proj_with_mqa");
+      const bool fuse_idx_wk = !cfg.is_swa_layer(lid) &&
+                               (ck.find(ap + ".compressed_indexer.token_key_projection.weight") != nullptr);
+      std::vector<uint16_t> idx_wk_mat;
+      if (fuse_idx_wk) {
+        idx_wk_mat = read_bf16_linear(ck, ap + ".compressed_indexer.token_key_projection");
+        lw.qkvg_has_idx_wk = true;
+      }
       std::vector<uint16_t> qkvg;
-      qkvg.reserve(lg_slice.size() + qa_mat.size() + kva_mat.size());
+      qkvg.reserve(lg_slice.size() + qa_mat.size() + kva_mat.size() + idx_wk_mat.size());
       qkvg.insert(qkvg.end(), lg_slice.begin(), lg_slice.end());
       qkvg.insert(qkvg.end(), qa_mat.begin(), qa_mat.end());
       qkvg.insert(qkvg.end(), kva_mat.begin(), kva_mat.end());
-      const int n_qkvg = hr.count * cfg.v_head_dim + cfg.q_lora_rank + 576;
+      if (fuse_idx_wk) qkvg.insert(qkvg.end(), idx_wk_mat.begin(), idx_wk_mat.end());
+      const int n_qkvg = hr.count * cfg.v_head_dim + cfg.q_lora_rank + 576 + (fuse_idx_wk ? 128 : 0);
       lw.qkvg_proj = up_linear(qkvg, n_qkvg, cfg.hidden);
     }
     lw.q_a_ln = up_bf16(read_bf16_vec(ck, ap + ".q_a_layernorm.weight"));
@@ -431,7 +452,7 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
       lw.has_indexer = true;
       const std::string ip = ap + ".compressed_indexer";
       lw.idx_wq_b = up_linear(read_bf16_linear(ck, ip + ".query_projection"), 2048, cfg.q_lora_rank);
-      lw.idx_wk = up_linear(read_bf16_linear(ck, ip + ".token_key_projection"), 128, cfg.hidden);
+      if (!lw.qkvg_has_idx_wk) lw.idx_wk = up_linear(read_bf16_linear(ck, ip + ".token_key_projection"), 128, cfg.hidden);
       lw.idx_head_w_proj = up_linear(read_bf16_linear(ck, ip + ".head_weight_projection"), 16, cfg.hidden);
       lw.idx_k_norm = up_bf16(read_bf16_vec(ck, ip + ".token_key_norm.weight"));
       lw.idx_comp_val_w = up_f32(read_f32_tensor(ck, ip + ".key_value_projection.weight"));
