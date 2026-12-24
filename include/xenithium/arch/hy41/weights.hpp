@@ -78,8 +78,7 @@ struct LayerWeights {
   // Fused [routed_down_proj (1536) ; shared_gate (si) ; shared_up (si)] -> 1 launch instead of 3!
   int shared_inter_local = 0;          // 1536 / tp (exact multiple of 128 for TP=1,2,3,4!)
   LinearW moe_in_proj;                 // [1536 + 2 * shared_inter_local, H]
-  LinearW routed_up_proj;              // [H, 1536] (replicated -> linear sum before single AllReduce!)
-  LinearW shared_down;                 // [H, shared_inter_local] (TP col-sharded!)
+  LinearW moe_out_proj;                // [H, 1536 + shared_inter_local] fused [routed_up_proj | shared_down] (-41 GEMVs!)
   bf16 *combine_out_norm = nullptr;    // [H]
 
   // Routed INT4-g128 experts assigned to this rank: [e_begin .. e_begin + e_local)

@@ -61,7 +61,7 @@ void k_hy41_moe_int4_batched_esimd_bf16(sycl::queue &q, int total_rows, int max_
                                         const int32_t *n_jobs_dev, int moe_hidden, int moe_inter,
                                         const bf16 *lat_in, const Hy41Int4BatchedJob *jobs_dev,
                                         float swiglu_limit, bf16 *act_scratch, float *part_scratch,
-                                        bf16 *lat_out_bf16);
+                                        bf16 *lat_out_bf16, int out_row_stride = 0);
 
 // Lossless on-load SOA-16 tile repack for Wave 1 INT4-g128 (+0 bytes VRAM, exact 64B cache-line loads):
 // Input  pk: [n_exp, out_dim, cols/8] uint32_t, sc: [n_exp, out_dim, cols/128] uint16_t (BF16 bits)
@@ -82,7 +82,26 @@ void k_hy41_moe_int4_soa16_xmx_batched_esimd_bf16(sycl::queue &q, int total_rows
                                                   const int32_t *n_jobs_dev, int moe_hidden, int moe_inter,
                                                   const bf16 *lat_in, const Hy41Int4BatchedJob *jobs_dev,
                                                   float swiglu_limit, bf16 *act_scratch, float *part_scratch,
-                                                  bf16 *lat_out_bf16, int max_nt_hint = 8);
+                                                  bf16 *lat_out_bf16, int max_nt_hint = 8, int out_row_stride = 0);
+
+// M=16 Single-Read-Per-Expert Grouped XMX MoE Prefill (reads each 3.65 MiB expert ONCE per 16 tokens -> 2x faster MoE prefill!)
+struct Hy41Int4PrefillJob {
+  const uint32_t *gu_packed;
+  const bf16 *gu_scale;
+  const uint32_t *dn_packed;
+  const bf16 *dn_scale;
+  int32_t tok_pos[16];
+  float tok_w[16];
+  int32_t n_tok;  // 1..16
+  int32_t pad;
+};
+static_assert(sizeof(Hy41Int4PrefillJob) == 168, "compact M=16 prefill job descriptor");
+
+void k_hy41_moe_int4_soa16_prefill_xmx(sycl::queue &q, int total_rows, int n_jobs,
+                                       int moe_hidden, int moe_inter,
+                                       const bf16 *lat_in, const Hy41Int4PrefillJob *jobs_dev,
+                                       float swiglu_limit, bf16 *act_scratch, float *part_scratch,
+                                       float *lat_out_f32, bool zero_out = true);
 
 // ---------------------------------------------------------------------------
 // 2) Wave 2 SOA-16 IQ3_S / IQ2_S / IQ2_XXS Multi-Row (k=1..8) ESIMD Kernels
@@ -235,6 +254,6 @@ void k_hy41_moe_mixed_batched_esimd_bf16(sycl::queue &q, int total_rows, int max
                                          const Hy41IqBatchedJob *iq_jobs_dev,
                                          float swiglu_limit, bf16 *act_scratch, float *part_scratch,
                                          bf16 *lat_out_bf16, int max_nt_hint = 8,
-                                         bool int4_soa16 = false);
+                                         bool int4_soa16 = false, int out_row_stride = 0);
 
 }  // namespace xenithium::arch::hy41

@@ -48,6 +48,7 @@ struct ModelOptions {
   std::string drafter_dir;                    // empty = auto-discover ../DFly2.1 if drafter_enabled
   bool drafter_enabled = false;
   bool drafter_cpu = false;
+  bool drafter_int4 = false;                  // on-load INT4-g128 SOA-16 XMX for DFly2.1 MLP + lm_head (--drafter-int4 1)
   bool drafter_depth_explicit = false;
   int drafter_depth = 5;                      // 1..7 drafted tokens per verify pass
   double drafter_cut = 0.02;                  // confidence probability cutoff (0 = disabled)
@@ -88,6 +89,7 @@ class Model final : public core::StepModel {
   // Speculative decoding (DFly2.1 5-layer KV/Index-shared drafter)
   int draft_depth(int sequences) const override;
   bool verifies_trees(std::span<const int> slots, std::span<const int> rows) const override;
+  void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) override;
   std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override;
   void verify(const std::vector<SpecSeg> &segs) override;
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override;
@@ -107,6 +109,23 @@ class Model final : public core::StepModel {
   void resume(int slot) override;
   void kv_trim(int slot, int64_t tokens) override;
   int64_t kv_held_tokens(int slot) const override;
+
+  // Tier-2 KV spill (PR #82: --kv-spill-dir ram | /nvme/path)
+  bool spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err = nullptr);
+  bool spill_on() const override;
+  bool spill_ephemeral() const override;
+  uint64_t spill_model_tag() const override;
+  uint64_t spill_cap_bytes() const;
+  size_t spill_record_bytes(int64_t tokens) const;
+  void spill_clear() override;
+  uint64_t snap_spill(int slot, int id) override;
+  uint64_t kv_spill(int slot, int64_t tokens) override;
+  bool kv_restore(int slot, uint64_t key, int64_t tokens) override;
+  bool snap_restore_disk(int slot, uint64_t key) override;
+  void spill_drop(uint64_t kv_key, uint64_t snap_key) override;
+  bool spill_has(uint64_t key) const override;
+  uint64_t spill_disk_bytes() const override;
+  uint64_t spill_evictions() const override;
 
  private:
   struct Impl;

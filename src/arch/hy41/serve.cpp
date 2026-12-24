@@ -279,6 +279,18 @@ EngramBackend resolve_engram_backend() {
   return EngramBackend::mmap;
 }
 
+// TP-aware DFly2.1 depth & confidence cutoff resolvers (C11: zero-flag optimal depth per card count!)
+int resolve_dfly_depth(int tp, int depth_opt, bool depth_explicit) {
+  if (depth_explicit && depth_opt > 0) return std::clamp(depth_opt, 1, 7);
+  if (tp <= 1) return 4;
+  return 5;
+}
+
+double resolve_dfly_cut(int /*tp*/, double cut_opt, bool cut_explicit) {
+  if (cut_explicit) return std::clamp(cut_opt, 0.0, 1.0);
+  return 0.02;
+}
+
 class Backend final : public serve::Backend {
  public:
   explicit Backend(const serve::Options &o) : model_(make_opts(o)) {
@@ -301,6 +313,21 @@ class Backend final : public serve::Backend {
                    vdir.c_str(), cpu_offload ? "CPU (0.00 GiB VRAM)" : "GPU Q8-g128",
                    vst.layers, static_cast<double>(vst.gpu_bytes) / 1073741824.0,
                    static_cast<double>(vst.host_bytes) / 1073741824.0, vst.load_seconds);
+    }
+    if (!o.kv_spill_dir.empty()) {
+      std::string serr;
+      const uint64_t cap = o.kv_spill_gib > 0.0 ? static_cast<uint64_t>(o.kv_spill_gib * 1073741824.0) : 0ULL;
+      if (model_.spill_init(o.kv_spill_dir, cap, &serr)) {
+        constexpr double G = 1073741824.0;
+        const int64_t sample_ctx = std::min<int64_t>(o.context > 0 ? o.context : 32768, 131072);
+        std::fprintf(stderr, "server: hy41 Tier-2 KV spill (%s): %s (cap %.2f GiB, ~%.3f GiB/seq @ %lldK)\n",
+                     model_.spill_ephemeral() ? "Host-RAM swap" : "NVMe", o.kv_spill_dir.c_str(),
+                     static_cast<double>(model_.spill_cap_bytes()) / G,
+                     static_cast<double>(model_.spill_record_bytes(sample_ctx)) / G,
+                     static_cast<long long>(sample_ctx / 1024));
+      } else {
+        std::fprintf(stderr, "server: hy41 Tier-2 KV spill disabled: %s\n", serr.c_str());
+      }
     }
   }
 
@@ -353,8 +380,9 @@ class Backend final : public serve::Backend {
       if (!ea || std::atoi(ea) != 0) mo.drafter_enabled = true;
     }
     mo.drafter_depth_explicit = (o.drafter_depth > 0);
-    mo.drafter_depth = (o.drafter_depth > 0) ? std::clamp(o.drafter_depth, 1, 7) : 5;
-    mo.drafter_cut = o.drafter_cut_explicit ? o.drafter_cut : 0.02;
+    mo.drafter_depth = resolve_dfly_depth(tp, o.drafter_depth, mo.drafter_depth_explicit);
+    mo.drafter_cut = resolve_dfly_cut(tp, o.drafter_cut, o.drafter_cut_explicit);
+    mo.drafter_int4 = (o.drafter_int4 != 0);
     mo.graphs = o.graphs;
     mo.copy_lookup = (o.copy_lookup != 0);
     return mo;

@@ -197,7 +197,24 @@ void k_build_moe_mixed_jobs_gpu(sycl::queue &q, int rows, int topk, int e_begin,
 void k_split3_rows_bf16(sycl::queue &q, int rows, int d0, int d1, int d2,
                         const bf16 *src, bf16 *out0, bf16 *out1, bf16 *out2);
 void k_split_moe_in_silu_bf16(sycl::queue &q, int rows, int moe_hidden, int si,
-                              const bf16 *src, bf16 *lat_out, bf16 *shared_act_out);
+                              const bf16 *src, bf16 *lat_out, bf16 *shared_act_out,
+                              int shared_out_stride = 0, int shared_out_offset = 0);
+
+// Fused 1-WG parallel SLM top-16 router + canonical ascending-loc_e cross-row expert-dedup job builder
+// (build_expert_bins) + shared_act SiLU*Up + lat_in extract! Replaces 3 kernels & kills serial single_task!
+void k_hy41_route_bin_silu_fused(
+    sycl::queue &q, int rows, int topk, int e_begin, int hot_experts, int max_jobs,
+    const float *router_logits, const float *e_bias, bool norm_topk, float scaling_factor,
+    const bf16 *moe_in_out, int moe_hidden, int si,
+    bf16 *lat_in_out, bf16 *moe_post_in,
+    int32_t *out_idx, float *out_w,
+    bool layer_has_iq, bool need_int4,
+    const uint16_t *gu_iq_soa16_dev, size_t gu_iq_expert_u16,
+    const uint16_t *dn_iq_soa16_dev, size_t dn_iq_expert_u16,
+    const uint32_t *gu_packed_dev, const bf16 *gu_scale_dev,
+    const uint32_t *dn_packed_dev, const bf16 *dn_scale_dev,
+    int moe_inter, Hy41Int4BatchedJob *jobs_dev, Hy41IqBatchedJob *iq_jobs_dev,
+    int32_t *n_jobs_dev);
 
 // 13) ESIMD Vectorized Symmetric Offset-8 INT4-g128 LatentMoE Expert Kernel:
 //     Computes for one active expert `e` over `n_tok` routed tokens:
@@ -225,6 +242,7 @@ void k_silu_mul_bf16(sycl::queue &q, int n, const bf16 *gate, const bf16 *up, bf
 void k_add_bf16(sycl::queue &q, int n, const bf16 *a, const bf16 *b, bf16 *out);
 void k_add_f32_into_f32(sycl::queue &q, int n, const float *src, float *dst);
 void k_f32_to_bf16(sycl::queue &q, int n, const float *in, bf16 *out);
+void k_f32_to_bf16_strided(sycl::queue &q, int rows, int cols, const float *in, bf16 *out, int out_stride);
 void k_bf16_to_f32(sycl::queue &q, int n, const bf16 *in, float *out);
 void k_argmax_f32(sycl::queue &q, int rows, int vocab, const float *logits, int32_t *out_ids);
 
@@ -250,6 +268,10 @@ void k_p2p_allreduce_bf16(sycl::queue &q, const P2pMailboxPtrs &p2p, int n_elems
 // Quantized INT8-g32 P2P ESIMD Mailbox AllReduce (136 B / 128 elems, 2-hop recursive doubling on TP=4 -> 2.83x less PCIe bytes!)
 void k_p2p_allreduce_i8(sycl::queue &q, const P2pMailboxPtrs &p2p, int n_elems,
                         const bf16 *local_in, bf16 *local_out);
+// Fused WIRE_I8 2-hop P2P AllReduce + RMSNorm + iHC Residual Add (-84 launches + -84 DRAM roundtrips/step!)
+void k_p2p_allreduce_i8_rmsnorm_ihc(sycl::queue &q, const P2pMailboxPtrs &p2p, int rows, int H,
+                                    const bf16 *local_in, const bf16 *out_norm, float rms_eps,
+                                    bf16 *streams, const float *hc_post);
 void k_p2p_allreduce_f32_to_bf16(sycl::queue &q, const P2pMailboxPtrs &p2p, int n_elems,
                                  const float *local_in_f32, bf16 *local_out_bf16);
 void k_p2p_broadcast_bf16(sycl::queue &q, const P2pMailboxPtrs &p2p, int n_elems,

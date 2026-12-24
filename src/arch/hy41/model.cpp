@@ -1,4 +1,8 @@
 #include "xenithium/arch/hy41/model.hpp"
+#include "xenithium/model/kv_spill.hpp"
+#include <deque>
+#include <unordered_map>
+#include <sys/sysinfo.h>
 #include "xenithium/serve/backend.hpp"
 
 #include <algorithm>
@@ -157,6 +161,9 @@ struct CardScratch {
   bf16 *mlp_gate = nullptr;         // [max_rows, 13824]
   bf16 *mlp_up = nullptr;           // [max_rows, 13824]
   bf16 *shared_act = nullptr;       // [max_rows, 1536] (dedicated shared_experts SwiGLU buf — never aliased with XMX scratch!)
+  bf16 *moe_post_in = nullptr;      // [max_rows, 1536 + si] fused [lat_out_bf16 | shared_act] for 1-GEMV moe_out_proj!
+  Hy41Int4PrefillJob *pf_i4_jobs_dev = nullptr;   // [256] M=16 single-read-per-expert prefill jobs
+  Hy41Int4PrefillJob *pf_i4_jobs_host = nullptr;  // [256] pinned host staging
   bf16 *mlp_out = nullptr;          // [max_rows, H]
   float *router_lg = nullptr;       // [max_rows, 512]
   int32_t *topk_idx = nullptr;      // [max_rows, 16]
@@ -217,8 +224,12 @@ struct CardScratch {
   int32_t *idx_host = nullptr;      // [max_rows, 16]
   float *w_host = nullptr;          // [max_rows, 16]
 
-  // P2P error flag on device
+  // P2P error flag on device + Level-Zero BCS DMA prefill AllReduce state (C09)
   uint32_t *p2p_err_dev = nullptr;
+  bf16 *bcs_recv[2] = {nullptr, nullptr};  // [kMaxP2pRows * H] peer receive staging for BCS DMA
+  ze_command_list_handle_t bcs_list = nullptr;
+  ze_event_pool_handle_t bcs_epool = nullptr;
+  ze_event_handle_t bcs_ev[2] = {nullptr, nullptr};
 
   // KV caches: 30 SWA layers (BF16 ring buffer [slots, swa_ring_cap, 576]) + 12 DSA layers
   std::vector<bf16 *> swa_kv_bf16;
@@ -343,6 +354,35 @@ struct Model::Impl {
   uint32_t p2p_seq = 0;
   uint32_t p2p_slot_words = 0;
   uint32_t *p2p_mb[4] = {nullptr, nullptr, nullptr, nullptr};
+  bool bulk_bcs_on_ = false;
+
+  // Tier-2 KV spill state (RAM swap or NVMe KvSpill, C12)
+  struct RamSpillRec {
+    model::KvSpill::Meta meta;
+    std::vector<uint8_t> bytes;
+  };
+  model::KvSpill spill_;
+  bool spill_enabled = false;
+  bool spill_ram_mode = false;
+  uint64_t spill_tag = 0;
+  uint64_t ram_cap = 0;
+  uint64_t ram_bytes = 0;
+  uint64_t ram_evictions = 0;
+  uint64_t ram_next_key = 0;
+  std::unordered_map<uint64_t, RamSpillRec> ram_recs;
+  std::deque<uint64_t> ram_order;
+
+  static bool is_ram_spill_dir(const std::string &dir) {
+    return dir == "ram" || dir == "RAM" || dir == "mem" || dir == "memory" || dir == ":ram:";
+  }
+  static uint64_t auto_ram_cap_bytes() {
+    struct sysinfo si{};
+    if (sysinfo(&si) == 0 && si.totalram > 0) {
+      const uint64_t total = static_cast<uint64_t>(si.totalram) * static_cast<uint64_t>(si.mem_unit);
+      return std::max<uint64_t>(1ULL << 30, total / 4ULL);
+    }
+    return 16ULL << 30;
+  }
 
   std::unique_ptr<l0::Loader> loader;
   std::unique_ptr<Fabric> fab;
@@ -528,6 +568,58 @@ struct Model::Impl {
         qs[static_cast<size_t>(r)]->memcpy(p2p_mb[r], init_empty.data(), mb_bytes).wait();
       }
     }
+    cs.resize(static_cast<size_t>(tp));
+    // Level-Zero BCS hardware copy-engine immediate command lists for prefill AllReduce (rows > 16, C09)
+    bulk_bcs_on_ = use_p2p_ar && (tp >= 2) && (tp <= 4) && env_flag_on("XEN_HY41_BULK_BCS", true);
+    if (bulk_bcs_on_) {
+      for (int r = 0; r < tp && bulk_bcs_on_; ++r) {
+        auto &s = cs[static_cast<size_t>(r)];
+        ze_device_handle_t dev = fab->ze_device(static_cast<size_t>(r));
+        ze_command_queue_desc_t qd{};
+        qd.stype = ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC;
+        qd.ordinal = fab->copy(static_cast<size_t>(r)).ordinal();
+        qd.index = 0;
+        qd.flags = 0;
+        qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
+        qd.priority = ZE_COMMAND_QUEUE_PRIORITY_NORMAL;
+        if (zeCommandListCreateImmediate(fab->ze_context(), dev, &qd, &s.bcs_list) != ZE_RESULT_SUCCESS) {
+          s.bcs_list = nullptr;
+          bulk_bcs_on_ = false;
+          break;
+        }
+        ze_event_pool_desc_t epd{};
+        epd.stype = ZE_STRUCTURE_TYPE_EVENT_POOL_DESC;
+        epd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
+        epd.count = 2u;
+        if (zeEventPoolCreate(fab->ze_context(), &epd, 1, &dev, &s.bcs_epool) != ZE_RESULT_SUCCESS) {
+          s.bcs_epool = nullptr;
+          bulk_bcs_on_ = false;
+          break;
+        }
+        for (int b = 0; b < 2; ++b) {
+          ze_event_desc_t ed{};
+          ed.stype = ZE_STRUCTURE_TYPE_EVENT_DESC;
+          ed.signal = ZE_EVENT_SCOPE_FLAG_HOST;
+          ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
+          ed.index = static_cast<uint32_t>(b);
+          if (zeEventCreate(s.bcs_epool, &ed, &s.bcs_ev[b]) != ZE_RESULT_SUCCESS) {
+            s.bcs_ev[b] = nullptr;
+            bulk_bcs_on_ = false;
+            break;
+          }
+        }
+      }
+      if (!bulk_bcs_on_) {
+        for (int r = 0; r < tp; ++r) {
+          auto &s = cs[static_cast<size_t>(r)];
+          for (int b = 0; b < 2; ++b) {
+            if (s.bcs_ev[b]) { zeEventDestroy(s.bcs_ev[b]); s.bcs_ev[b] = nullptr; }
+          }
+          if (s.bcs_epool) { zeEventPoolDestroy(s.bcs_epool); s.bcs_epool = nullptr; }
+          if (s.bcs_list) { zeCommandListDestroy(s.bcs_list); s.bcs_list = nullptr; }
+        }
+      }
+    }
 
     // Enable Level-Zero v2 persistent SYCL graphs when requested & supported (disabled on L0 v1)
     const char *v2_env = std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2");
@@ -535,7 +627,6 @@ struct Model::Impl {
     use_graphs = opt.graphs && !is_l0_v1 && env_flag_on("XEN_HY41_GRAPHS", true) && (tp == 1 || use_p2p_ar);
 
     // Allocate per-card scratch & KV caches
-    cs.resize(static_cast<size_t>(tp));
     const int mr = std::max({opt.batch, opt.slots, kMaxP2pRows});
     for (int r = 0; r < tp; ++r) {
       CardScratch &s = cs[static_cast<size_t>(r)];
@@ -561,6 +652,9 @@ struct Model::Impl {
       s.mlp_gate = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.dense_intermediate));
       s.mlp_up = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.dense_intermediate));
       s.shared_act = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.moe_intermediate));
+      s.moe_post_in = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.moe_hidden + cfg.moe_intermediate / tp));
+      s.pf_i4_jobs_dev = s.alloc_dev<Hy41Int4PrefillJob>(256u);
+      s.pf_i4_jobs_host = s.alloc_host<Hy41Int4PrefillJob>(256u);
       s.mlp_out = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.hidden));
       s.router_lg = s.alloc_dev<float>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.n_routed_experts));
       s.topk_idx = s.alloc_dev<int32_t>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.topk));
@@ -614,6 +708,10 @@ struct Model::Impl {
       s.idx_host = s.alloc_host<int32_t>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.topk));
       s.w_host = s.alloc_host<float>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.topk));
       s.p2p_err_dev = s.alloc_dev<uint32_t>(1);
+      if (bulk_bcs_on_) {
+        s.bcs_recv[0] = s.alloc_dev<bf16>(static_cast<size_t>(kMaxP2pRows) * static_cast<size_t>(cfg.hidden));
+        s.bcs_recv[1] = s.alloc_dev<bf16>(static_cast<size_t>(kMaxP2pRows) * static_cast<size_t>(cfg.hidden));
+      }
       s.q->memset(s.p2p_err_dev, 0, sizeof(uint32_t)).wait();
 
       if (r == 0) {
@@ -687,7 +785,7 @@ struct Model::Impl {
 
     // Load DFly2.1 5-layer KV/Index-shared speculative drafter if enabled & present
     if (!dfly_path.empty()) {
-      dfly21 = std::make_unique<Hy41Dfly21Drafter>(dfly_gpu ? qs[0] : nullptr, dfly_path, !dfly_gpu, 16);
+      dfly21 = std::make_unique<Hy41Dfly21Drafter>(dfly_gpu ? qs[0] : nullptr, dfly_path, !dfly_gpu, 16, opt.drafter_int4);
       if (!dfly21->stats().cpu_mode) {
         const int rcap = (opt.slots > 8) ? 1024 : Hy41Dfly21Drafter::kDefaultRingCap;
         dfly21->init_gpu_kv_ring(opt.slots, rcap);
@@ -708,6 +806,20 @@ struct Model::Impl {
     slot_pos.assign(static_cast<size_t>(opt.slots), 0);
     slot_prev1.assign(static_cast<size_t>(opt.slots), cfg.engram_pad_id);
     slot_prev2.assign(static_cast<size_t>(opt.slots), cfg.engram_pad_id);
+    {
+      uint64_t h = 0x517cc1b727220a95ull ^ static_cast<uint64_t>(model::KvSpill::kLayoutVersion);
+      auto mix = [&](uint64_t v) {
+        h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+      };
+      mix(static_cast<uint64_t>(cfg.vocab));
+      mix(static_cast<uint64_t>(cfg.layers));
+      mix(static_cast<uint64_t>(opt.kv_mode));
+      mix(static_cast<uint64_t>(opt.max_ctx));
+      mix(static_cast<uint64_t>(swa_ring_cap));
+      mix(static_cast<uint64_t>(dfly21 ? 1 : 0));
+      for (unsigned char ch : opt.model_dir) mix(ch);
+      spill_tag = h;
+    }
     gpu_sampler = std::make_unique<TpGpuSampler>();
     gpu_sampler->init({qs[0]}, std::min(mr, TpGpuSampler::kMaxRows));
 
@@ -736,8 +848,17 @@ struct Model::Impl {
   ~Impl() {
     full_graphs.clear();
     hybrid_graphs.clear();
+    spill_.close();
     if (fab) {
       fab->drain();
+      for (int r = 0; r < tp; ++r) {
+        auto &s = cs[static_cast<size_t>(r)];
+        for (int b = 0; b < 2; ++b) {
+          if (s.bcs_ev[b]) { zeEventDestroy(s.bcs_ev[b]); s.bcs_ev[b] = nullptr; }
+        }
+        if (s.bcs_epool) { zeEventPoolDestroy(s.bcs_epool); s.bcs_epool = nullptr; }
+        if (s.bcs_list) { zeCommandListDestroy(s.bcs_list); s.bcs_list = nullptr; }
+      }
       for (int r = 0; r < 4; ++r) {
         if (p2p_mb[r]) {
           fab->release(p2p_mb[r]);
@@ -771,6 +892,71 @@ struct Model::Impl {
   void allreduce_bf16(int rows, int dim, bf16 *(CardScratch::*field), int fixed_parity = -1) {
     if (tp == 1) return;
     const size_t n = static_cast<size_t>(rows) * static_cast<size_t>(dim);
+    // Hardware Level-Zero BCS DMA AllReduce for prefill chunks (rows > 16): full PCIe DMA burst, zero Xe-core spin!
+    if (bulk_bcs_on_ && rows > 16 && rows <= kMaxP2pRows && dim == cfg.hidden && cs[0].bcs_list != nullptr) {
+      const size_t bytes = n * sizeof(bf16);
+      for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->wait();
+      if (tp == 2) {
+        for (int r = 0; r < 2; ++r) {
+          auto &s = cs[static_cast<size_t>(r)];
+          auto &p = cs[static_cast<size_t>(r ^ 1)];
+          zeEventHostReset(s.bcs_ev[0]);
+          zeCommandListAppendMemoryCopy(s.bcs_list, p.bcs_recv[0], s.*field, bytes, s.bcs_ev[0], 0, nullptr);
+        }
+        for (int r = 0; r < 2; ++r) zeEventHostSynchronize(cs[static_cast<size_t>(r)].bcs_ev[0], UINT64_MAX);
+        for (int r = 0; r < 2; ++r) {
+          auto &s = cs[static_cast<size_t>(r)];
+          k_add_bf16(*qs[static_cast<size_t>(r)], static_cast<int>(n), s.*field, s.bcs_recv[0], s.*field);
+        }
+        return;
+      } else if (tp == 4) {
+        // 2-hop recursive halving/doubling over BCS: Hop 0 (r <-> r^1), Hop 1 (r <-> r^2)
+        for (int r = 0; r < 4; ++r) {
+          auto &s = cs[static_cast<size_t>(r)];
+          auto &p = cs[static_cast<size_t>(r ^ 1)];
+          zeEventHostReset(s.bcs_ev[0]);
+          zeCommandListAppendMemoryCopy(s.bcs_list, p.bcs_recv[0], s.*field, bytes, s.bcs_ev[0], 0, nullptr);
+        }
+        for (int r = 0; r < 4; ++r) zeEventHostSynchronize(cs[static_cast<size_t>(r)].bcs_ev[0], UINT64_MAX);
+        for (int r = 0; r < 4; ++r) {
+          auto &s = cs[static_cast<size_t>(r)];
+          k_add_bf16(*qs[static_cast<size_t>(r)], static_cast<int>(n), s.*field, s.bcs_recv[0], s.*field);
+        }
+        for (int r = 0; r < 4; ++r) qs[static_cast<size_t>(r)]->wait();
+        for (int r = 0; r < 4; ++r) {
+          auto &s = cs[static_cast<size_t>(r)];
+          auto &p = cs[static_cast<size_t>(r ^ 2)];
+          zeEventHostReset(s.bcs_ev[1]);
+          zeCommandListAppendMemoryCopy(s.bcs_list, p.bcs_recv[1], s.*field, bytes, s.bcs_ev[1], 0, nullptr);
+        }
+        for (int r = 0; r < 4; ++r) zeEventHostSynchronize(cs[static_cast<size_t>(r)].bcs_ev[1], UINT64_MAX);
+        for (int r = 0; r < 4; ++r) {
+          auto &s = cs[static_cast<size_t>(r)];
+          k_add_bf16(*qs[static_cast<size_t>(r)], static_cast<int>(n), s.*field, s.bcs_recv[1], s.*field);
+        }
+        return;
+      } else if (tp == 3) {
+        for (int r = 0; r < 3; ++r) {
+          auto &s = cs[static_cast<size_t>(r)];
+          auto &p1 = cs[static_cast<size_t>((r + 1) % 3)];
+          auto &p2 = cs[static_cast<size_t>((r + 2) % 3)];
+          zeEventHostReset(s.bcs_ev[0]);
+          zeEventHostReset(s.bcs_ev[1]);
+          zeCommandListAppendMemoryCopy(s.bcs_list, p1.bcs_recv[0], s.*field, bytes, s.bcs_ev[0], 0, nullptr);
+          zeCommandListAppendMemoryCopy(s.bcs_list, p2.bcs_recv[1], s.*field, bytes, s.bcs_ev[1], 0, nullptr);
+        }
+        for (int r = 0; r < 3; ++r) {
+          zeEventHostSynchronize(cs[static_cast<size_t>(r)].bcs_ev[0], UINT64_MAX);
+          zeEventHostSynchronize(cs[static_cast<size_t>(r)].bcs_ev[1], UINT64_MAX);
+        }
+        for (int r = 0; r < 3; ++r) {
+          auto &s = cs[static_cast<size_t>(r)];
+          k_add_bf16(*qs[static_cast<size_t>(r)], static_cast<int>(n), s.*field, s.bcs_recv[0], s.*field);
+          k_add_bf16(*qs[static_cast<size_t>(r)], static_cast<int>(n), s.*field, s.bcs_recv[1], s.*field);
+        }
+        return;
+      }
+    }
     if (use_p2p_ar && rows <= kMaxP2pRows && (n % 64u) == 0u &&
         static_cast<uint32_t>(n / 2u) <= p2p_slot_words) {
       const int par = (fixed_parity >= 0) ? fixed_parity : static_cast<int>(p2p_seq++ % 3u);
@@ -936,6 +1122,50 @@ struct Model::Impl {
         continue;
       }
 
+      // Fast M=16 Single-Read-Per-Expert Grouped XMX Prefill for Wave 1 INT4-SOA16 (2x less MoE prefill DRAM!)
+      if (!allow_xmx && rows > 8 && lw.int4_is_soa16 && (cpu_moe || lw.hot_experts == lw.e_local)) {
+        std::vector<Hy41Int4PrefillJob> pf16_jobs;
+        pf16_jobs.reserve(160);
+        for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
+          const int slot = lw.local_to_slot[static_cast<size_t>(loc_e)];
+          if (slot >= lw.hot_experts) continue;
+          const int g_e = lw.e_begin + loc_e;
+          const auto &toks = e_toks[static_cast<size_t>(g_e)];
+          if (toks.empty()) continue;
+          const auto &wts = e_wts[static_cast<size_t>(g_e)];
+          const int nt = static_cast<int>(toks.size());
+          for (int off = 0; off < nt; off += 16) {
+            const int cnt = std::min(16, nt - off);
+            Hy41Int4PrefillJob jb{};
+            jb.gu_packed = lw.gu_packed_dev + static_cast<size_t>(slot) * gu_pk_e;
+            jb.gu_scale = lw.gu_scale_dev + static_cast<size_t>(slot) * gu_sc_e;
+            jb.dn_packed = lw.dn_packed_dev + static_cast<size_t>(slot) * dn_pk_e;
+            jb.dn_scale = lw.dn_scale_dev + static_cast<size_t>(slot) * dn_sc_e;
+            jb.n_tok = cnt;
+            for (int j = 0; j < cnt; ++j) {
+              jb.tok_pos[j] = toks[static_cast<size_t>(off + j)];
+              jb.tok_w[j] = wts[static_cast<size_t>(off + j)];
+            }
+            pf16_jobs.push_back(jb);
+          }
+        }
+        if (pf16_jobs.empty()) {
+          q.memset(s.lat_out_f32, 0, static_cast<size_t>(rows) * static_cast<size_t>(cfg.moe_hidden) * 4);
+        } else {
+          for (size_t w0 = 0; w0 < pf16_jobs.size(); w0 += 256u) {
+            const int nj = static_cast<int>(std::min<size_t>(256u, pf16_jobs.size() - w0));
+            std::memcpy(s.pf_i4_jobs_host, pf16_jobs.data() + w0, static_cast<size_t>(nj) * sizeof(Hy41Int4PrefillJob));
+            q.memcpy(s.pf_i4_jobs_dev, s.pf_i4_jobs_host, static_cast<size_t>(nj) * sizeof(Hy41Int4PrefillJob));
+            k_hy41_moe_int4_soa16_prefill_xmx(
+                q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
+                s.lat_in, s.pf_i4_jobs_dev, cfg.swiglu_limit,
+                s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/(w0 == 0));
+            if (w0 + static_cast<size_t>(nj) < pf16_jobs.size()) q.wait();
+          }
+        }
+        continue;
+      }
+
       std::vector<Hy41Int4BatchedJob> gpu_jobs;
       gpu_jobs.reserve(32);
 
@@ -1050,6 +1280,34 @@ struct Model::Impl {
   }
 
   // Modular GPU enqueue blocks (shared identically by direct execution AND SYCL command_graph recording!)
+  // Fused WIRE_I8 P2P AllReduce + RMSNorm + iHC Residual Add (-84 launches + -84 DRAM roundtrips/step!)
+  void allreduce_rmsnorm_ihc(int rows, int dim, bf16 *(CardScratch::*field), int lid, int norm_kind, int fixed_parity = -1) {
+    // norm_kind: 0 = post_proj_norm (attn), 1 = post_fc2_norm (L0 dense), 2 = combine_out_norm (MoE)
+    auto get_norm = [&](const LayerWeights &lw) -> const bf16 * {
+      return (norm_kind == 0) ? lw.post_proj_norm : ((norm_kind == 1) ? lw.post_fc2_norm : lw.combine_out_norm);
+    };
+    const size_t n = static_cast<size_t>(rows) * static_cast<size_t>(dim);
+    if (tp > 1 && use_p2p_ar && use_wire_i8 && rows <= 16 && dim == 3072 &&
+        static_cast<uint32_t>(rows * 24) * 64u <= p2p_slot_words &&
+        static_cast<uint32_t>(n / 2u) <= p2p_slot_words) {
+      const int par = (fixed_parity >= 0) ? fixed_parity : static_cast<int>(p2p_seq++ % 3u);
+      for (int r = 0; r < tp; ++r) {
+        auto &s = cs[static_cast<size_t>(r)];
+        const auto &lw = cw[static_cast<size_t>(r)].layers[static_cast<size_t>(lid)];
+        k_p2p_allreduce_i8_rmsnorm_ihc(*qs[static_cast<size_t>(r)], make_p2p(r, par), rows, dim,
+                                       s.*field, get_norm(lw), cfg.rms_eps, s.streams, s.hc_post);
+      }
+      return;
+    }
+    allreduce_bf16(rows, dim, field, fixed_parity);
+    for (int rank = 0; rank < tp; ++rank) {
+      auto &q = *qs[static_cast<size_t>(rank)];
+      auto &s = cs[static_cast<size_t>(rank)];
+      const auto &lw = cw[static_cast<size_t>(rank)].layers[static_cast<size_t>(lid)];
+      k_rmsnorm_ihc_residual_add(q, rows, dim, s.*field, get_norm(lw), cfg.rms_eps, s.streams, s.hc_post);
+    }
+  }
+
   void enqueue_engram_gpu(int lid, int eslot, int rows) {
     const int H = cfg.hidden;
     for (int rank = 0; rank < tp; ++rank) {
@@ -1158,14 +1416,7 @@ struct Model::Impl {
   }
 
   void enqueue_attn_ar_res(int lid, int rows) {
-    const int H = cfg.hidden;
-    allreduce_bf16(rows, H, &CardScratch::attn_out, (lid == 0) ? 2 : 0);
-    for (int rank = 0; rank < tp; ++rank) {
-      auto &q = *qs[static_cast<size_t>(rank)];
-      auto &s = cs[static_cast<size_t>(rank)];
-      const auto &lw = cw[static_cast<size_t>(rank)].layers[static_cast<size_t>(lid)];
-      k_rmsnorm_ihc_residual_add(q, rows, H, s.attn_out, lw.post_proj_norm, cfg.rms_eps, s.streams, s.hc_post);
-    }
+    allreduce_rmsnorm_ihc(rows, cfg.hidden, &CardScratch::attn_out, lid, /*norm_kind=*/0, (lid == 0) ? 2 : 0);
   }
 
   void enqueue_l0_dense(int rows) {
@@ -1182,13 +1433,7 @@ struct Model::Impl {
       k_silu_mul_bf16(q, rows * di, s.mlp_gate, s.mlp_up, s.mlp_gate);
       lin(q, s, rows, H, di, s.mlp_gate, lw.dense_down, nullptr, s.mlp_out);
     }
-    allreduce_bf16(rows, H, &CardScratch::mlp_out, 1);
-    for (int rank = 0; rank < tp; ++rank) {
-      auto &q = *qs[static_cast<size_t>(rank)];
-      auto &s = cs[static_cast<size_t>(rank)];
-      const auto &lw = cw[static_cast<size_t>(rank)].layers[0];
-      k_rmsnorm_ihc_residual_add(q, rows, H, s.mlp_out, lw.post_fc2_norm, cfg.rms_eps, s.streams, s.hc_post);
-    }
+    allreduce_rmsnorm_ihc(rows, H, &CardScratch::mlp_out, 0, /*norm_kind=*/1, 1);
   }
 
   void enqueue_moe_pre(int lid, int rows, bool route_all_ranks) {
@@ -1198,7 +1443,7 @@ struct Model::Impl {
       auto &s = cs[static_cast<size_t>(rank)];
       const auto &lw = cw[static_cast<size_t>(rank)].layers[static_cast<size_t>(lid)];
       const int si = lw.shared_inter_local;
-      // Fused iHC pre_post + post_attn_ln (-41 launches/tok!)
+      const int post_stride = cfg.moe_hidden + si;
       k_ihc_pre_rmsnorm(q, rows, H, s.streams, lw.hc_mlp_fn, lw.hc_mlp_base, lw.hc_mlp_scale,
                         cfg.hc_magnitude, cfg.hc_eps, cfg.rms_eps, lw.post_attn_ln, s.hc_post, s.h_norm);
       if (route_all_ranks || rank == 0) {
@@ -1206,47 +1451,33 @@ struct Model::Impl {
         k_moe_route_sigmoid(q, rows, cfg.n_routed_experts, cfg.topk, s.router_lg, lw.router_bias,
                             cfg.norm_topk_prob, cfg.routed_scaling_factor, s.topk_idx, s.topk_w);
       }
-      // Fused [routed_down_proj (1536) ; shared_gate (si) ; shared_up (si)] -> 1 launch instead of 3 (-82 launches/tok!)
       lin(q, s, rows, cfg.moe_hidden + 2 * si, H, s.h_norm, lw.moe_in_proj, nullptr, s.moe_in_out);
       if (rows == 1) {
-        // Zero-copy lat_in at moe_in_out[0..1535] on GPU-route pure-VRAM path; copy to s.lat_in for CPU/hybrid path!
         if (any_cold || !use_gpu_route) q.memcpy(s.lat_in, s.moe_in_out, static_cast<size_t>(cfg.moe_hidden) * 2);
-        k_silu_mul_bf16(q, si, s.moe_in_out + cfg.moe_hidden, s.moe_in_out + cfg.moe_hidden + si, s.shared_act);
+        k_silu_mul_bf16(q, si, s.moe_in_out + cfg.moe_hidden, s.moe_in_out + cfg.moe_hidden + si,
+                        s.moe_post_in + cfg.moe_hidden);
       } else {
-        k_split_moe_in_silu_bf16(q, rows, cfg.moe_hidden, si, s.moe_in_out, s.lat_in, s.shared_act);
+        k_split_moe_in_silu_bf16(q, rows, cfg.moe_hidden, si, s.moe_in_out, s.lat_in, s.moe_post_in,
+                                 post_stride, cfg.moe_hidden);
       }
     }
   }
 
-  // TP-sharded shared_down + distributed routed_up_proj (fused AddTo!) + ONE WIRE_I8 AllReduce + fused RMSNorm+iHC!
-  // When `lat_already_bf16 == true`, skips k_f32_to_bf16 (-41 launches/tok!).
-  void enqueue_moe_post(int lid, int rows, bool lat_already_bf16 = false) {
+  // Single-GEMV fused [routed_up_proj | shared_down] + fused WIRE_I8 AR+RMSNorm+iHC! (-125 launches/step!)
+  void enqueue_moe_post(int lid, int rows, bool lat_already_in_post = false) {
     const int H = cfg.hidden;
     for (int rank = 0; rank < tp; ++rank) {
       auto &q = *qs[static_cast<size_t>(rank)];
       auto &s = cs[static_cast<size_t>(rank)];
       const auto &lw = cw[static_cast<size_t>(rank)].layers[static_cast<size_t>(lid)];
       const int si = lw.shared_inter_local;
-      if (!lat_already_bf16) {
-        k_f32_to_bf16(q, rows * cfg.moe_hidden, s.lat_out_f32, s.lat_out_bf16);
+      const int post_stride = cfg.moe_hidden + si;
+      if (!lat_already_in_post) {
+        k_f32_to_bf16_strided(q, rows, cfg.moe_hidden, s.lat_out_f32, s.moe_post_in, post_stride);
       }
-      if (lw.routed_up_proj.vnni && lw.routed_up_proj.i8_w) {
-        // Fused AddTo epilogue: shared_down -> mlp_out, then routed_up += mlp_out (-41 k_add_bf16 launches!)
-        lin(q, s, rows, H, si, s.shared_act, lw.shared_down, nullptr, s.mlp_out);
-        lin(q, s, rows, H, cfg.moe_hidden, s.lat_out_bf16, lw.routed_up_proj, nullptr, s.mlp_out, nullptr, /*add_to_out=*/true);
-      } else {
-        lin(q, s, rows, H, si, s.shared_act, lw.shared_down, nullptr, s.shared_out);
-        lin(q, s, rows, H, cfg.moe_hidden, s.lat_out_bf16, lw.routed_up_proj, nullptr, s.routed_out);
-        k_add_bf16(q, rows * H, s.routed_out, s.shared_out, s.mlp_out);
-      }
+      lin(q, s, rows, H, post_stride, s.moe_post_in, lw.moe_out_proj, nullptr, s.mlp_out);
     }
-    allreduce_bf16(rows, H, &CardScratch::mlp_out, 1);
-    for (int rank = 0; rank < tp; ++rank) {
-      auto &q = *qs[static_cast<size_t>(rank)];
-      auto &s = cs[static_cast<size_t>(rank)];
-      const auto &lw = cw[static_cast<size_t>(rank)].layers[static_cast<size_t>(lid)];
-      k_rmsnorm_ihc_residual_add(q, rows, H, s.mlp_out, lw.combine_out_norm, cfg.rms_eps, s.streams, s.hc_post);
-    }
+    allreduce_rmsnorm_ihc(rows, H, &CardScratch::mlp_out, lid, /*norm_kind=*/2, 1);
   }
 
   void enqueue_final_head(int rows, bool compute_logits_all) {
@@ -1266,43 +1497,62 @@ struct Model::Impl {
     k_argmax_f32(q0, log_rows, cfg.vocab, s0.logits_f32, s0.picks_dev);
   }
 
+  // Split cleanly into pre+route+bin (prof.moe_route_ms) and batched MoE compute (prof.moe_exec_ms)
+  void enqueue_moe_fused_route(int lid, int rows, int max_jobs) {
+    const int H = cfg.hidden;
+    for (int rank = 0; rank < tp; ++rank) {
+      auto &q = *qs[static_cast<size_t>(rank)];
+      auto &s = cs[static_cast<size_t>(rank)];
+      const auto &lw = cw[static_cast<size_t>(rank)].layers[static_cast<size_t>(lid)];
+      const int si = lw.shared_inter_local;
+      const bool layer_has_iq = hy41_fmt_is_iq(lw.gu_fmt) || hy41_fmt_is_iq(lw.dn_fmt);
+      const bool need_int4 = (lw.gu_fmt == Hy41MatrixFmt::int4) || (lw.dn_fmt == Hy41MatrixFmt::int4);
+
+      k_ihc_pre_rmsnorm(q, rows, H, s.streams, lw.hc_mlp_fn, lw.hc_mlp_base, lw.hc_mlp_scale,
+                        cfg.hc_magnitude, cfg.hc_eps, cfg.rms_eps, lw.post_attn_ln, s.hc_post, s.h_norm);
+      lin(q, s, rows, cfg.n_routed_experts, H, s.h_norm, lw.router_w, nullptr, nullptr, s.router_lg);
+      lin(q, s, rows, cfg.moe_hidden + 2 * si, H, s.h_norm, lw.moe_in_proj, nullptr, s.moe_in_out);
+      k_hy41_route_bin_silu_fused(
+          q, rows, cfg.topk, lw.e_begin, lw.hot_experts, max_jobs,
+          s.router_lg, lw.router_bias, cfg.norm_topk_prob, cfg.routed_scaling_factor,
+          s.moe_in_out, cfg.moe_hidden, si,
+          (rows > 1) ? s.lat_in : nullptr, s.moe_post_in,
+          s.topk_idx, s.topk_w, layer_has_iq, need_int4,
+          lw.gu_iq_soa16_dev, lw.gu_iq_expert_u16, lw.dn_iq_soa16_dev, lw.dn_iq_expert_u16,
+          lw.gu_packed_dev, lw.gu_scale_dev, lw.dn_packed_dev, lw.dn_scale_dev,
+          cfg.moe_intermediate, s.jobs_dev, s.iq_jobs_dev, s.n_jobs_dev);
+    }
+  }
+
   void enqueue_moe_gpu_fast(int lid, int rows, int max_jobs) {
     for (int rank = 0; rank < tp; ++rank) {
       auto &q = *qs[static_cast<size_t>(rank)];
       auto &s = cs[static_cast<size_t>(rank)];
       const auto &wcard = cw[static_cast<size_t>(rank)];
       const auto &lw = wcard.layers[static_cast<size_t>(lid)];
+      const int si = lw.shared_inter_local;
+      const int post_stride = cfg.moe_hidden + si;
       const bf16 *lat_ptr = (rows == 1) ? s.moe_in_out : s.lat_in;
       const bool layer_has_iq = hy41_fmt_is_iq(lw.gu_fmt) || hy41_fmt_is_iq(lw.dn_fmt);
+      const bool need_int4 = (lw.gu_fmt == Hy41MatrixFmt::int4) || (lw.dn_fmt == Hy41MatrixFmt::int4);
       if (!layer_has_iq) {
-        k_build_moe_jobs_gpu(q, rows, cfg.topk, lw.e_begin, lw.hot_experts, max_jobs,
-                             s.topk_idx, s.topk_w,
-                             lw.gu_packed_dev, lw.gu_scale_dev, lw.dn_packed_dev, lw.dn_scale_dev,
-                             cfg.moe_hidden, cfg.moe_intermediate, s.jobs_dev, s.n_jobs_dev);
         if (lw.int4_is_soa16) {
           k_hy41_moe_int4_soa16_xmx_batched_esimd_bf16(q, rows, max_jobs, s.n_jobs_dev, cfg.moe_hidden, cfg.moe_intermediate,
                                                        lat_ptr, s.jobs_dev, cfg.swiglu_limit,
-                                                       s.moe_act_batch, s.moe_part_batch, s.lat_out_bf16,
-                                                       /*max_nt_hint=*/rows);
+                                                       s.moe_act_batch, s.moe_part_batch, s.moe_post_in,
+                                                       /*max_nt_hint=*/rows, /*out_row_stride=*/post_stride);
         } else {
           k_hy41_moe_int4_batched_esimd_bf16(q, rows, max_jobs, s.n_jobs_dev, cfg.moe_hidden, cfg.moe_intermediate,
                                              lat_ptr, s.jobs_dev, cfg.swiglu_limit,
-                                             s.moe_act_batch, s.moe_part_batch, s.lat_out_bf16);
+                                             s.moe_act_batch, s.moe_part_batch, s.moe_post_in,
+                                             /*out_row_stride=*/post_stride);
         }
       } else {
-        const bool need_int4 = (lw.gu_fmt == Hy41MatrixFmt::int4) || (lw.dn_fmt == Hy41MatrixFmt::int4);
-        k_build_moe_mixed_jobs_gpu(q, rows, cfg.topk, lw.e_begin, lw.hot_experts, max_jobs,
-                                   s.topk_idx, s.topk_w,
-                                   lw.gu_iq_soa16_dev, lw.gu_iq_expert_u16,
-                                   lw.dn_iq_soa16_dev, lw.dn_iq_expert_u16,
-                                   lw.gu_packed_dev, lw.gu_scale_dev, lw.dn_packed_dev, lw.dn_scale_dev,
-                                   cfg.moe_hidden, cfg.moe_intermediate,
-                                   s.iq_jobs_dev, need_int4 ? s.jobs_dev : nullptr, s.n_jobs_dev);
         k_hy41_moe_mixed_batched_esimd_bf16(q, rows, max_jobs, s.n_jobs_dev, cfg.moe_hidden, cfg.moe_intermediate,
                                             lw.gu_fmt, lw.dn_fmt, &wcard.iq_tables, lat_ptr,
                                             need_int4 ? s.jobs_dev : nullptr, s.iq_jobs_dev,
-                                            cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.lat_out_bf16,
-                                            /*max_nt_hint=*/rows, lw.int4_is_soa16);
+                                            cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.moe_post_in,
+                                            /*max_nt_hint=*/rows, lw.int4_is_soa16, /*out_row_stride=*/post_stride);
       }
     }
   }
@@ -1318,9 +1568,9 @@ struct Model::Impl {
         if (eslot >= 0) enqueue_engram_gpu(lid, eslot, rows);
         enqueue_attn_compute(lid, rows);
         enqueue_attn_ar_res(lid, rows);
-        enqueue_moe_pre(lid, rows, /*route_all_ranks=*/true);
+        enqueue_moe_fused_route(lid, rows, max_jobs);
         enqueue_moe_gpu_fast(lid, rows, max_jobs);
-        enqueue_moe_post(lid, rows, /*lat_already_bf16=*/true);
+        enqueue_moe_post(lid, rows, /*lat_already_in_post=*/true);
       }
     }
   }
@@ -1694,16 +1944,16 @@ struct Model::Impl {
           sync_if_prof();
           if (do_prof) prof.moe_exec_ms += now_ms() - tm0;
         } else if (!any_cold && use_gpu_route && rows <= 8) {
-          enqueue_moe_pre(lid, rows, /*route_all_ranks=*/true);
+          const int max_jobs = (rows == 1) ? cfg.topk : std::min(kMaxBatchedJobs, rows * cfg.topk);
+          enqueue_moe_fused_route(lid, rows, max_jobs);
           sync_if_prof();
           const double tm1 = do_prof ? now_ms() : 0.0;
           if (do_prof) prof.moe_route_ms += tm1 - tm0;
-          const int max_jobs = (rows == 1) ? cfg.topk : std::min(kMaxBatchedJobs, rows * cfg.topk);
           enqueue_moe_gpu_fast(lid, rows, max_jobs);
           sync_if_prof();
           const double tm2 = do_prof ? now_ms() : 0.0;
           if (do_prof) prof.moe_exec_ms += tm2 - tm1;
-          enqueue_moe_post(lid, rows, /*lat_already_bf16=*/true);
+          enqueue_moe_post(lid, rows, /*lat_already_in_post=*/true);
           sync_if_prof();
           if (do_prof) prof.moe_ar_ms += now_ms() - tm2;
         } else {
@@ -1963,6 +2213,12 @@ int Model::draft_depth(int sequences) const {
 }
 
 bool Model::verifies_trees(std::span<const int>, std::span<const int>) const { return false; }
+
+void Model::draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) {
+  if (m_->dfly21 && slot >= 0 && slot < m_->opt.slots) {
+    m_->dfly21->set_noise(slot, key, pos, inv_t);
+  }
+}
 
 std::vector<int32_t> Model::first_drafts(int slot, int32_t first, int depth, int /*sequences*/) {
   return m_->draft_for_slot(slot, first, depth);
@@ -2240,6 +2496,399 @@ void Model::kv_trim(int slot, int64_t tokens) {
 int64_t Model::kv_held_tokens(int slot) const {
   if (slot < 0 || slot >= m_->opt.slots) return 0;
   return static_cast<int64_t>(m_->slot_pos[static_cast<size_t>(slot)]);
+}
+
+// ---- Tier-2 KV Spill (PR #82: --kv-spill-dir ram | /nvme/path, C12) -------------------------------------------------
+
+bool Model::spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err) {
+  if (dir.empty()) {
+    if (err) *err = "empty spill directory";
+    return false;
+  }
+  spill_clear();
+  m_->spill_.close();
+  m_->spill_enabled = false;
+  m_->spill_ram_mode = false;
+  m_->ram_evictions = 0;
+  if (Impl::is_ram_spill_dir(dir)) {
+    m_->ram_cap = (cap_bytes > 0) ? cap_bytes : Impl::auto_ram_cap_bytes();
+    m_->spill_ram_mode = true;
+    m_->spill_enabled = true;
+    return true;
+  }
+  if (!m_->spill_.open(dir, cap_bytes, err)) return false;
+  m_->spill_ram_mode = false;
+  m_->spill_enabled = true;
+  return true;
+}
+
+bool Model::spill_on() const { return m_->spill_enabled; }
+bool Model::spill_ephemeral() const { return m_->spill_enabled && m_->spill_ram_mode; }
+uint64_t Model::spill_model_tag() const { return m_->spill_tag; }
+
+uint64_t Model::spill_cap_bytes() const {
+  if (!m_->spill_enabled) return 0;
+  return m_->spill_ram_mode ? m_->ram_cap : m_->spill_.cap_bytes();
+}
+
+size_t Model::spill_record_bytes(int64_t tokens) const {
+  const size_t t = static_cast<size_t>(std::max<int64_t>(0, std::min<int64_t>(tokens, m_->opt.max_ctx)));
+  const size_t n_dsa = static_cast<size_t>(m_->cfg.n_dsa_layers());
+  const size_t dsa_per_tok = (m_->opt.kv_mode == 0) ? (576u + 4u) : (288u + 36u);
+  const size_t n_g = (t + 3u) / 4u;
+  const size_t idx_bytes = m_->cs[0].idx_group_keys.empty() ? 0u : (n_dsa * n_g * 128u * sizeof(uint16_t));
+  return n_dsa * t * dsa_per_tok + idx_bytes;
+}
+
+void Model::spill_clear() {
+  if (m_->spill_ram_mode) {
+    m_->ram_recs.clear();
+    m_->ram_order.clear();
+    m_->ram_bytes = 0;
+    return;
+  }
+  if (m_->spill_.is_open()) {
+    for (uint64_t k : m_->spill_.keys()) m_->spill_.erase(k);
+  }
+}
+
+uint64_t Model::snap_spill(int slot, int id) {
+  if (!m_->spill_enabled || slot < 0 || slot >= m_->opt.slots || id < 0 || id >= Impl::kSnapCapacity) return 0;
+  const auto &sn = m_->snaps[static_cast<size_t>(id)];
+  if (!sn.used) return 0;
+
+  const uint64_t hdr[7] = {
+      static_cast<uint64_t>(static_cast<int64_t>(sn.pos)),
+      static_cast<uint64_t>(static_cast<int64_t>(sn.prev1)),
+      static_cast<uint64_t>(static_cast<int64_t>(sn.prev2)),
+      static_cast<uint64_t>(sn.swa_rings.size()),
+      static_cast<uint64_t>(sn.idx_tails.size()),
+      static_cast<uint64_t>(sn.h_norm_bf16.size()),
+      static_cast<uint64_t>(sn.dfly_ring_bf16.size())};
+  const size_t total = sizeof(hdr) +
+                       sn.swa_rings.size() * sizeof(bf16) +
+                       sn.idx_tails.size() * sizeof(bf16) +
+                       sn.h_norm_bf16.size() * sizeof(uint16_t) +
+                       sn.dfly_ring_bf16.size() * sizeof(uint16_t);
+  std::vector<uint8_t> buf(total);
+  size_t off = 0;
+  auto put = [&](const void *p, size_t b) {
+    if (b > 0) { std::memcpy(buf.data() + off, p, b); off += b; }
+  };
+  put(hdr, sizeof(hdr));
+  put(sn.swa_rings.data(), sn.swa_rings.size() * sizeof(bf16));
+  put(sn.idx_tails.data(), sn.idx_tails.size() * sizeof(bf16));
+  put(sn.h_norm_bf16.data(), sn.h_norm_bf16.size() * sizeof(uint16_t));
+  put(sn.dfly_ring_bf16.data(), sn.dfly_ring_bf16.size() * sizeof(uint16_t));
+
+  model::KvSpill::Meta meta;
+  meta.kind = model::KvSpill::kSnapshot;
+  meta.slot = slot;
+  meta.pos = sn.pos;
+  meta.aux[0] = static_cast<int64_t>(m_->opt.kv_mode);
+  meta.aux[1] = static_cast<int64_t>(m_->swa_ring_cap);
+  meta.aux[2] = static_cast<int64_t>(model::KvSpill::kLayoutVersion);
+  meta.aux[3] = static_cast<int64_t>(m_->spill_tag);
+  meta.bytes = total;
+
+  if (m_->spill_ram_mode) {
+    if (m_->ram_cap > 0 && total > m_->ram_cap) return 0;
+    while (m_->ram_cap > 0 && m_->ram_bytes + total > m_->ram_cap && !m_->ram_order.empty()) {
+      const uint64_t evk = m_->ram_order.front();
+      m_->ram_order.pop_front();
+      auto it = m_->ram_recs.find(evk);
+      if (it != m_->ram_recs.end()) {
+        m_->ram_bytes -= it->second.bytes.size();
+        m_->ram_recs.erase(it);
+        ++m_->ram_evictions;
+      }
+    }
+    meta.key = ++m_->ram_next_key;
+    m_->ram_bytes += total;
+    m_->ram_order.push_back(meta.key);
+    m_->ram_recs.emplace(meta.key, Impl::RamSpillRec{meta, std::move(buf)});
+    return meta.key;
+  }
+
+  meta.key = m_->spill_.next_key();
+  std::string err;
+  if (!m_->spill_.save(meta, buf.data(), buf.size(), &err)) return 0;
+  return meta.key;
+}
+
+uint64_t Model::kv_spill(int slot, int64_t tokens) {
+  if (!m_->spill_enabled || slot < 0 || slot >= m_->opt.slots) return 0;
+  const int pos = static_cast<int>(std::clamp<int64_t>(tokens, 0, m_->opt.max_ctx));
+  if (pos <= 0) return 0;
+  const int n_dsa = m_->cfg.n_dsa_layers();
+  const size_t max_c = static_cast<size_t>(m_->opt.max_ctx);
+  const size_t n_g = static_cast<size_t>((pos + 3) / 4);
+  const bool has_idx = !m_->cs[0].idx_group_keys.empty();
+  const size_t total = spill_record_bytes(pos);
+
+  std::vector<uint8_t> buf(total);
+  size_t off = 0;
+  auto &q0 = *m_->qs[0];
+  auto &s0 = m_->cs[0];
+  if (m_->opt.kv_mode == 0) {
+    const size_t d_bytes = static_cast<size_t>(pos) * 576u;
+    const size_t s_bytes = static_cast<size_t>(pos) * sizeof(float);
+    for (int i = 0; i < n_dsa; ++i) {
+      q0.memcpy(buf.data() + off, s0.dsa_kv_i8[static_cast<size_t>(i)] + static_cast<size_t>(slot) * max_c * 576u, d_bytes);
+      off += d_bytes;
+      q0.memcpy(buf.data() + off, s0.dsa_kv_s_f32[static_cast<size_t>(i)] + static_cast<size_t>(slot) * max_c, s_bytes);
+      off += s_bytes;
+    }
+  } else {
+    const size_t d_bytes = static_cast<size_t>(pos) * 288u;
+    const size_t s_bytes = static_cast<size_t>(pos) * 18u * sizeof(uint16_t);
+    for (int i = 0; i < n_dsa; ++i) {
+      q0.memcpy(buf.data() + off, s0.dsa_kv_i4[static_cast<size_t>(i)] + static_cast<size_t>(slot) * max_c * 288u, d_bytes);
+      off += d_bytes;
+      q0.memcpy(buf.data() + off, s0.dsa_kv_i4_s[static_cast<size_t>(i)] + static_cast<size_t>(slot) * max_c * 18u, s_bytes);
+      off += s_bytes;
+    }
+  }
+  if (has_idx && n_g > 0) {
+    const size_t g_bytes = n_g * 128u * sizeof(uint16_t);
+    for (int i = 0; i < n_dsa; ++i) {
+      q0.memcpy(buf.data() + off,
+                s0.idx_group_keys[static_cast<size_t>(i)] +
+                    static_cast<size_t>(slot) * static_cast<size_t>(m_->max_groups) * 128u,
+                g_bytes);
+      off += g_bytes;
+    }
+  }
+  q0.wait();
+
+  model::KvSpill::Meta meta;
+  meta.kind = model::KvSpill::kSlotKv;
+  meta.slot = slot;
+  meta.pos = pos;
+  meta.aux[0] = static_cast<int64_t>(m_->opt.kv_mode);
+  meta.aux[1] = static_cast<int64_t>(has_idx ? n_g : 0u);
+  meta.aux[2] = static_cast<int64_t>(model::KvSpill::kLayoutVersion);
+  meta.aux[3] = static_cast<int64_t>(m_->spill_tag);
+  meta.bytes = total;
+
+  if (m_->spill_ram_mode) {
+    if (m_->ram_cap > 0 && total > m_->ram_cap) return 0;
+    while (m_->ram_cap > 0 && m_->ram_bytes + total > m_->ram_cap && !m_->ram_order.empty()) {
+      const uint64_t evk = m_->ram_order.front();
+      m_->ram_order.pop_front();
+      auto it = m_->ram_recs.find(evk);
+      if (it != m_->ram_recs.end()) {
+        m_->ram_bytes -= it->second.bytes.size();
+        m_->ram_recs.erase(it);
+        ++m_->ram_evictions;
+      }
+    }
+    meta.key = ++m_->ram_next_key;
+    m_->ram_bytes += total;
+    m_->ram_order.push_back(meta.key);
+    m_->ram_recs.emplace(meta.key, Impl::RamSpillRec{meta, std::move(buf)});
+    return meta.key;
+  }
+
+  meta.key = m_->spill_.next_key();
+  std::string err;
+  if (!m_->spill_.save(meta, buf.data(), buf.size(), &err)) return 0;
+  return meta.key;
+}
+
+bool Model::kv_restore(int slot, uint64_t key, int64_t tokens) {
+  if (!m_->spill_enabled || slot < 0 || slot >= m_->opt.slots || key == 0) return false;
+  model::KvSpill::Meta meta;
+  std::vector<uint8_t> buf;
+  if (m_->spill_ram_mode) {
+    auto it = m_->ram_recs.find(key);
+    if (it == m_->ram_recs.end()) return false;
+    meta = it->second.meta;
+    buf = it->second.bytes;
+  } else {
+    std::string err;
+    model::KvSpill::In in;
+    if (!in.open(m_->spill_, key, &meta, &err)) return false;
+    buf.resize(static_cast<size_t>(meta.bytes));
+    size_t got = 0;
+    while (got < buf.size()) {
+      const size_t n = in.read(buf.data() + got, buf.size() - got);
+      if (n == 0) break;
+      got += n;
+    }
+    if (got != buf.size() || !in.finish(&err)) return false;
+  }
+  if (meta.kind != model::KvSpill::kSlotKv ||
+      meta.aux[0] != static_cast<int64_t>(m_->opt.kv_mode) ||
+      meta.aux[2] != static_cast<int64_t>(model::KvSpill::kLayoutVersion) ||
+      meta.aux[3] != static_cast<int64_t>(m_->spill_tag)) {
+    return false;
+  }
+  const int pos = static_cast<int>(meta.pos);
+  if (pos <= 0 || pos > m_->opt.max_ctx || (tokens > 0 && tokens > pos)) return false;
+  const int n_dsa = m_->cfg.n_dsa_layers();
+  const size_t max_c = static_cast<size_t>(m_->opt.max_ctx);
+  const size_t n_g = static_cast<size_t>(meta.aux[1]);
+  const bool has_idx = !m_->cs[0].idx_group_keys.empty() && n_g > 0;
+  if (buf.size() != spill_record_bytes(pos)) return false;
+
+  for (int r = 0; r < m_->tp; ++r) {
+    auto &q = *m_->qs[static_cast<size_t>(r)];
+    auto &s = m_->cs[static_cast<size_t>(r)];
+    size_t off = 0;
+    if (m_->opt.kv_mode == 0) {
+      const size_t d_bytes = static_cast<size_t>(pos) * 576u;
+      const size_t s_bytes = static_cast<size_t>(pos) * sizeof(float);
+      for (int i = 0; i < n_dsa; ++i) {
+        q.memcpy(s.dsa_kv_i8[static_cast<size_t>(i)] + static_cast<size_t>(slot) * max_c * 576u, buf.data() + off, d_bytes);
+        off += d_bytes;
+        q.memcpy(s.dsa_kv_s_f32[static_cast<size_t>(i)] + static_cast<size_t>(slot) * max_c, buf.data() + off, s_bytes);
+        off += s_bytes;
+      }
+    } else {
+      const size_t d_bytes = static_cast<size_t>(pos) * 288u;
+      const size_t s_bytes = static_cast<size_t>(pos) * 18u * sizeof(uint16_t);
+      for (int i = 0; i < n_dsa; ++i) {
+        q.memcpy(s.dsa_kv_i4[static_cast<size_t>(i)] + static_cast<size_t>(slot) * max_c * 288u, buf.data() + off, d_bytes);
+        off += d_bytes;
+        q.memcpy(s.dsa_kv_i4_s[static_cast<size_t>(i)] + static_cast<size_t>(slot) * max_c * 18u, buf.data() + off, s_bytes);
+        off += s_bytes;
+      }
+    }
+    if (has_idx) {
+      const size_t g_bytes = n_g * 128u * sizeof(uint16_t);
+      for (int i = 0; i < n_dsa; ++i) {
+        q.memcpy(s.idx_group_keys[static_cast<size_t>(i)] +
+                     static_cast<size_t>(slot) * static_cast<size_t>(m_->max_groups) * 128u,
+                 buf.data() + off, g_bytes);
+        off += g_bytes;
+      }
+    }
+  }
+  for (int r = 0; r < m_->tp; ++r) m_->qs[static_cast<size_t>(r)]->wait();
+  return true;
+}
+
+bool Model::snap_restore_disk(int slot, uint64_t key) {
+  if (!m_->spill_enabled || slot < 0 || slot >= m_->opt.slots || key == 0) return false;
+  model::KvSpill::Meta meta;
+  std::vector<uint8_t> buf;
+  if (m_->spill_ram_mode) {
+    auto it = m_->ram_recs.find(key);
+    if (it == m_->ram_recs.end()) return false;
+    meta = it->second.meta;
+    buf = it->second.bytes;
+  } else {
+    std::string err;
+    model::KvSpill::In in;
+    if (!in.open(m_->spill_, key, &meta, &err)) return false;
+    buf.resize(static_cast<size_t>(meta.bytes));
+    size_t got = 0;
+    while (got < buf.size()) {
+      const size_t n = in.read(buf.data() + got, buf.size() - got);
+      if (n == 0) break;
+      got += n;
+    }
+    if (got != buf.size() || !in.finish(&err)) return false;
+  }
+  if (meta.kind != model::KvSpill::kSnapshot ||
+      meta.aux[1] != static_cast<int64_t>(m_->swa_ring_cap) ||
+      meta.aux[2] != static_cast<int64_t>(model::KvSpill::kLayoutVersion) ||
+      meta.aux[3] != static_cast<int64_t>(m_->spill_tag) ||
+      buf.size() < 7u * sizeof(uint64_t)) {
+    return false;
+  }
+  uint64_t hdr[7];
+  std::memcpy(hdr, buf.data(), sizeof(hdr));
+  const int pos = static_cast<int>(static_cast<int64_t>(hdr[0]));
+  const int32_t prev1 = static_cast<int32_t>(static_cast<int64_t>(hdr[1]));
+  const int32_t prev2 = static_cast<int32_t>(static_cast<int64_t>(hdr[2]));
+  const size_t n_swa_elems = static_cast<size_t>(hdr[3]);
+  const size_t n_tail_elems = static_cast<size_t>(hdr[4]);
+  const size_t n_hn = static_cast<size_t>(hdr[5]);
+  const size_t n_dr = static_cast<size_t>(hdr[6]);
+  const size_t expect = sizeof(hdr) + (n_swa_elems + n_tail_elems + n_hn + n_dr) * sizeof(uint16_t);
+  if (buf.size() != expect) return false;
+
+  const size_t n_swa = static_cast<size_t>(m_->cfg.n_swa_layers());
+  const size_t ring_elems = static_cast<size_t>(m_->swa_ring_cap) * 576u;
+  if (n_swa_elems != n_swa * ring_elems) return false;
+
+  const uint8_t *p = buf.data() + sizeof(hdr);
+  const bf16 *swa_ptr = reinterpret_cast<const bf16 *>(p);
+  p += n_swa_elems * sizeof(bf16);
+  const bf16 *tail_ptr = reinterpret_cast<const bf16 *>(p);
+  p += n_tail_elems * sizeof(bf16);
+  const uint16_t *hn_ptr = reinterpret_cast<const uint16_t *>(p);
+  p += n_hn * sizeof(uint16_t);
+  const uint16_t *dr_ptr = reinterpret_cast<const uint16_t *>(p);
+
+  m_->slot_pos[static_cast<size_t>(slot)] = pos;
+  m_->slot_prev1[static_cast<size_t>(slot)] = prev1;
+  m_->slot_prev2[static_cast<size_t>(slot)] = prev2;
+  for (int r = 0; r < m_->tp; ++r) {
+    auto &q = *m_->qs[static_cast<size_t>(r)];
+    auto &s = m_->cs[static_cast<size_t>(r)];
+    for (size_t i = 0; i < n_swa; ++i) {
+      q.memcpy(s.swa_kv_bf16[i] + static_cast<size_t>(slot) * ring_elems,
+               swa_ptr + i * ring_elems, ring_elems * sizeof(bf16));
+    }
+    if (!s.idx_tail_keys.empty() && n_tail_elems > 0) {
+      const size_t n_dsa = static_cast<size_t>(m_->cfg.n_dsa_layers());
+      constexpr size_t kTailElems = 16u * 128u;
+      if (n_tail_elems == n_dsa * kTailElems) {
+        for (size_t i = 0; i < n_dsa; ++i) {
+          q.memcpy(s.idx_tail_keys[i] + static_cast<size_t>(slot) * kTailElems,
+                   tail_ptr + i * kTailElems, kTailElems * sizeof(bf16));
+        }
+      }
+    }
+  }
+  for (int r = 0; r < m_->tp; ++r) m_->qs[static_cast<size_t>(r)]->wait();
+  if (m_->dfly21 && !m_->dfly21->stats().cpu_mode) {
+    if (n_hn == static_cast<size_t>(m_->cfg.hidden)) {
+      m_->qs[0]->memcpy(m_->cs[0].slot_h_norm_bf16 + static_cast<size_t>(slot) * n_hn,
+                        hn_ptr, n_hn * sizeof(uint16_t)).wait();
+    }
+    if (n_dr > 0) {
+      std::vector<uint16_t> dr_vec(dr_ptr, dr_ptr + n_dr);
+      m_->dfly21->restore_kv_ring_slot(slot, dr_vec);
+    }
+  }
+  return true;
+}
+
+void Model::spill_drop(uint64_t kv_key, uint64_t snap_key) {
+  auto drop_one = [&](uint64_t k) {
+    if (k == 0) return;
+    if (m_->spill_ram_mode) {
+      auto it = m_->ram_recs.find(k);
+      if (it != m_->ram_recs.end()) {
+        m_->ram_bytes -= it->second.bytes.size();
+        m_->ram_recs.erase(it);
+      }
+    } else if (m_->spill_.is_open()) {
+      m_->spill_.erase(k);
+    }
+  };
+  drop_one(kv_key);
+  drop_one(snap_key);
+}
+
+bool Model::spill_has(uint64_t key) const {
+  if (!m_->spill_enabled || key == 0) return false;
+  if (m_->spill_ram_mode) return m_->ram_recs.find(key) != m_->ram_recs.end();
+  return m_->spill_.has(key);
+}
+
+uint64_t Model::spill_disk_bytes() const {
+  if (!m_->spill_enabled) return 0;
+  return m_->spill_ram_mode ? m_->ram_bytes : m_->spill_.stats().bytes;
+}
+
+uint64_t Model::spill_evictions() const {
+  if (!m_->spill_enabled) return 0;
+  return m_->spill_ram_mode ? m_->ram_evictions : m_->spill_.stats().evictions;
 }
 
 }  // namespace xenithium::arch::hy41

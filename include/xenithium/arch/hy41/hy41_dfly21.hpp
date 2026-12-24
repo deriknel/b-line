@@ -112,7 +112,8 @@ class Hy41Dfly21Drafter {
 
   // gpu_q may be nullptr when cpu_mode == true (0.000 GiB GPU VRAM).
   // pack_dir may be a directory containing dfly21.safetensors + dfly_config.json or direct path to dfly21.safetensors.
-  Hy41Dfly21Drafter(sycl::queue *gpu_q, const std::string &pack_dir, bool cpu_mode = false, int threads = 16);
+  Hy41Dfly21Drafter(sycl::queue *gpu_q, const std::string &pack_dir, bool cpu_mode = false, int threads = 16,
+                    bool int4_weights = false);
   ~Hy41Dfly21Drafter();
   Hy41Dfly21Drafter(const Hy41Dfly21Drafter &) = delete;
   Hy41Dfly21Drafter &operator=(const Hy41Dfly21Drafter &) = delete;
@@ -131,6 +132,9 @@ class Hy41Dfly21Drafter {
   void save_kv_ring_slot(int slot, std::vector<uint16_t> &out_bf16) const;
   void restore_kv_ring_slot(int slot, const std::vector<uint16_t> &in_bf16);
   void fork_kv_ring_slot(int dst, int src);
+
+  // Coupled Gumbel-max speculative sampling parameters (inv_t <= 0 -> greedy argmax; inv_t > 0 -> logit*inv_t + gpu_gumbel(key, pos+k, tok)).
+  void set_noise(int slot, uint64_t key, uint64_t pos, float inv_t);
 
   // Zero-copy fast GPU draft using resident Card-0 BF16 KV ring, XMX DPAS Q8_G32, persistent SYCL graph,
   // early-stop max_steps (depth) + conf_cut break, and GPU MTP fuse + GPU logit correction!

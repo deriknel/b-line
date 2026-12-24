@@ -495,8 +495,8 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
     } else {
       lw.router_w = up_linear(read_bf16_vec(ck, mp + ".gate.weight"), cfg.n_routed_experts, cfg.hidden);
       lw.router_bias = up_f32(read_f32_tensor(ck, mp + ".gate.e_score_correction_bias"));
-      lw.routed_up_proj = up_linear(read_bf16_linear(ck, mp + ".routed_expert_up_proj"), cfg.hidden, cfg.moe_hidden);
       // Fused [routed_down_proj (1536) ; TP-sharded shared_gate (si) ; TP-sharded shared_up (si)] -> 1 launch instead of 3!
+      // Fused [routed_up_proj (1536) | TP-sharded shared_down (si)] -> 1 launch instead of 2 + AddTo! (0 extra VRAM!)
       {
         const int si = cfg.moe_intermediate / tp;
         const int s0 = rank * si;
@@ -510,8 +510,20 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
         moe_in.insert(moe_in.end(), sg_slice.begin(), sg_slice.end());
         moe_in.insert(moe_in.end(), su_slice.begin(), su_slice.end());
         lw.moe_in_proj = up_linear(moe_in, cfg.moe_hidden + 2 * si, cfg.hidden);
+
+        const auto ru_mat = read_bf16_linear(ck, mp + ".routed_expert_up_proj");
         const auto full_sd = read_bf16_linear(ck, mp + ".shared_experts.down_proj");
-        lw.shared_down = up_linear(slice_cols_bf16(full_sd, cfg.hidden, cfg.moe_intermediate, s0, si), cfg.hidden, si);
+        const auto sd_slice = slice_cols_bf16(full_sd, cfg.hidden, cfg.moe_intermediate, s0, si);
+        const int k_tot = cfg.moe_hidden + si;
+        std::vector<uint16_t> moe_out(static_cast<size_t>(cfg.hidden) * static_cast<size_t>(k_tot));
+        for (int row = 0; row < cfg.hidden; ++row) {
+          uint16_t *dst = moe_out.data() + static_cast<size_t>(row) * static_cast<size_t>(k_tot);
+          std::memcpy(dst, ru_mat.data() + static_cast<size_t>(row) * static_cast<size_t>(cfg.moe_hidden),
+                      static_cast<size_t>(cfg.moe_hidden) * 2u);
+          std::memcpy(dst + cfg.moe_hidden, sd_slice.data() + static_cast<size_t>(row) * static_cast<size_t>(si),
+                      static_cast<size_t>(si) * 2u);
+        }
+        lw.moe_out_proj = up_linear(moe_out, cfg.hidden, k_tot);
       }
       lw.combine_out_norm = up_bf16(read_bf16_vec(ck, mp + ".combine_output_norm.weight"));
 
