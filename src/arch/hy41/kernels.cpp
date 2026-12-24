@@ -1386,9 +1386,19 @@ static_assert(sizeof(Hy41MlaProjVQ8Args) <= 64, "compact MLA projV Q8 payload");
 template <int kM, int KS, bool STREAM>
 class Hy41MlaProjVQ8K;
 
+SYCL_ESIMD_FUNCTION inline void store_mla_gated_16(const Hy41MlaProjVQ8Args &a, int r, int hd, int tile,
+                                                   esimd::simd<float, 16> v) {
+  if (r >= a.rows) return;
+  const size_t off = (static_cast<size_t>(r) * static_cast<size_t>(a.n_heads) + static_cast<size_t>(hd)) * 256u + tile * 16;
+  const esimd::simd<float, 16> gf = esimd::block_load<bf16, 16>(a.gate_raw + off);
+  const esimd::simd<float, 16> sig = 1.0f / (1.0f + esimd::exp(-gf));
+  esimd::block_store<bf16, 16>(a.o_gated + off, esimd::simd<bf16, 16>(v * sig));
+}
+
 template <int kM, int KS, bool STREAM>
 void launch_mla_proj_v_gate_q8(sycl::queue &q, const Hy41MlaProjVQ8Args &a) {
   constexpr int kAcc = kM * 16;
+  static_assert(static_cast<size_t>(KS) * static_cast<size_t>(kAcc) * sizeof(float) <= 65536u, "MLA projV SLM bound");
   const int m_blocks = (a.rows + kM - 1) / kM;
   const size_t total_wgs = static_cast<size_t>(m_blocks) * static_cast<size_t>(a.n_heads) * 16u;
   q.submit([&](sycl::handler &h) {
@@ -1433,18 +1443,9 @@ void launch_mla_proj_v_gate_q8(sycl::queue &q, const Hy41MlaProjVQ8Args &a) {
             }
           }
 
-          auto store_gated = [&](int i, esimd::simd<float, 16> v) SYCL_ESIMD_FUNCTION {
-            const int r = r0 + i;
-            if (r >= a.rows) return;
-            const size_t off = (static_cast<size_t>(r) * static_cast<size_t>(a.n_heads) + static_cast<size_t>(hd)) * 256u + tile * 16;
-            const esimd::simd<float, 16> gf = esimd::block_load<bf16, 16>(a.gate_raw + off);
-            const esimd::simd<float, 16> sig = 1.0f / (1.0f + esimd::exp(-gf));
-            esimd::block_store<bf16, 16>(a.o_gated + off, esimd::simd<bf16, 16>(v * sig));
-          };
-
           if constexpr (KS == 1) {
 #pragma unroll
-            for (int i = 0; i < kM; ++i) store_gated(i, acc.template select<16, 1>(i * 16));
+            for (int i = 0; i < kM; ++i) store_mla_gated_16(a, r0 + i, hd, tile, acc.template select<16, 1>(i * 16));
           } else {
             esimd::slm_block_store<float, kAcc>(static_cast<uint32_t>(part * kAcc * sizeof(float)), acc);
             esimd::barrier();
@@ -1455,7 +1456,7 @@ void launch_mla_proj_v_gate_q8(sycl::queue &q, const Hy41MlaProjVQ8Args &a) {
                 for (int p = 0; p < KS; ++p) {
                   sum += esimd::slm_block_load<float, 16>(static_cast<uint32_t>((p * kAcc + i * 16) * sizeof(float)));
                 }
-                store_gated(i, sum);
+                store_mla_gated_16(a, r0 + i, hd, tile, sum);
               }
             }
           }
@@ -1731,7 +1732,7 @@ void k_mla_attend_latent_sinks(sycl::queue &q, int rows, int n_heads, int kv_ran
     const size_t n_wgs = (total_tasks + kTasksPerWg - 1) / kTasksPerWg;
     const float scale = sycl::rsqrt(256.0f);
 
-    q.submit([&](sycl::handler &h) {
+    sycl::event ev_s1 = q.submit([&](sycl::handler &h) {
       h.parallel_for(
           sycl::nd_range<1>(sycl::range<1>(n_wgs * (kTasksPerWg * kSg)), sycl::range<1>(kTasksPerWg * kSg)),
           [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
@@ -1902,6 +1903,7 @@ void k_mla_attend_latent_sinks(sycl::queue &q, int rows, int n_heads, int kv_ran
     // Stage 2: Combine splits with exact learnable sink online-softmax
     const size_t comb_wgs = (total_heads + kTasksPerWg - 1) / kTasksPerWg;
     q.submit([&](sycl::handler &h) {
+      h.depends_on(ev_s1);
       h.parallel_for(
           sycl::nd_range<1>(sycl::range<1>(comb_wgs * (kTasksPerWg * kSg)), sycl::range<1>(kTasksPerWg * kSg)),
           [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {

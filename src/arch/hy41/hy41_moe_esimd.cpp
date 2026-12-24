@@ -1415,7 +1415,10 @@ void k_hy41_moe_int4_soa16_xmx_batched_esimd(sycl::queue &q, int total_rows, int
   if ((moe_hidden % 128) != 0 || (moe_inter % 128) != 0) {
     throw std::invalid_argument("k_hy41_moe_int4_soa16_xmx_batched_esimd: dims must be multiples of 128");
   }
-  const int hint = (max_nt_hint > 0 && max_nt_hint <= 8) ? max_nt_hint : 8;
+  if (max_nt_hint > 8) {
+    throw std::invalid_argument("hy41_moe_esimd: max_nt_hint > 8 requires prefill path, not batched M<=8 kernel");
+  }
+  const int hint = (max_nt_hint > 0) ? max_nt_hint : 8;
   const int m_cap = (hint <= 1) ? 1 : (hint <= 4 ? 4 : 8);
   sycl::event ev_gu = dispatch_int4_xmx_gu(q, n_jobs, nullptr, moe_hidden, moe_inter, lat_in, jobs_dev, swiglu_limit, act_scratch, m_cap);
   sycl::event ev_dn = dispatch_int4_xmx_dn(q, n_jobs, nullptr, moe_hidden, moe_inter, act_scratch, jobs_dev, part_scratch, ev_gu, m_cap);
@@ -1431,7 +1434,10 @@ void k_hy41_moe_int4_soa16_xmx_batched_esimd_bf16(sycl::queue &q, int total_rows
   if ((moe_hidden % 128) != 0 || (moe_inter % 128) != 0) {
     throw std::invalid_argument("k_hy41_moe_int4_soa16_xmx_batched_esimd_bf16: dims must be multiples of 128");
   }
-  const int hint = (max_nt_hint > 0 && max_nt_hint <= 8) ? max_nt_hint : 8;
+  if (max_nt_hint > 8) {
+    throw std::invalid_argument("hy41_moe_esimd: max_nt_hint > 8 requires prefill path, not batched M<=8 kernel");
+  }
+  const int hint = (max_nt_hint > 0) ? max_nt_hint : 8;
   const int m_cap = (hint <= 1) ? 1 : (hint <= 4 ? 4 : 8);
   sycl::event ev_gu = dispatch_int4_xmx_gu(q, max_jobs, n_jobs_dev, moe_hidden, moe_inter, lat_in, jobs_dev, swiglu_limit, act_scratch, m_cap);
   sycl::event ev_dn = dispatch_int4_xmx_dn(q, max_jobs, n_jobs_dev, moe_hidden, moe_inter, act_scratch, jobs_dev, part_scratch, ev_gu, m_cap);
@@ -1458,7 +1464,10 @@ void k_hy41_moe_iq_batched_esimd(sycl::queue &q, int total_rows, int n_jobs, int
   if ((moe_hidden % 256) != 0 || (moe_inter % 256) != 0) {
     throw std::invalid_argument("k_hy41_moe_iq_batched_esimd: dims must be multiples of 256");
   }
-  const int hint = (max_nt_hint > 0 && max_nt_hint <= 8) ? max_nt_hint : 8;
+  if (max_nt_hint > 8) {
+    throw std::invalid_argument("hy41_moe_esimd: max_nt_hint > 8 requires prefill path, not batched M<=8 kernel");
+  }
+  const int hint = (max_nt_hint > 0) ? max_nt_hint : 8;
   const int m_cap = (hint <= 1) ? 1 : (hint <= 4 ? 4 : 8);
   sycl::event ev_gu, ev_dn;
   switch (fmt) {
@@ -1584,7 +1593,10 @@ void k_hy41_moe_mixed_batched_esimd(sycl::queue &q, int total_rows, int n_jobs, 
   if (need_int4 && !int4_jobs_dev) {
     throw std::invalid_argument("k_hy41_moe_mixed_batched_esimd: INT4 jobs required");
   }
-  const int hint = (max_nt_hint > 0 && max_nt_hint <= 8) ? max_nt_hint : 8;
+  if (max_nt_hint > 8) {
+    throw std::invalid_argument("hy41_moe_esimd: max_nt_hint > 8 requires prefill path, not batched M<=8 kernel");
+  }
+  const int hint = (max_nt_hint > 0) ? max_nt_hint : 8;
   const int m_cap = (hint <= 1) ? 1 : (hint <= 4 ? 4 : 8);
   const int eff_cap = (need_iq || int4_soa16) ? m_cap : 8;
 
@@ -1650,7 +1662,10 @@ void k_hy41_moe_mixed_batched_esimd_bf16(sycl::queue &q, int total_rows, int max
   if (need_int4 && !int4_jobs_dev) {
     throw std::invalid_argument("k_hy41_moe_mixed_batched_esimd_bf16: INT4 jobs required");
   }
-  const int hint = (max_nt_hint > 0 && max_nt_hint <= 8) ? max_nt_hint : 8;
+  if (max_nt_hint > 8) {
+    throw std::invalid_argument("hy41_moe_esimd: max_nt_hint > 8 requires prefill path, not batched M<=8 kernel");
+  }
+  const int hint = (max_nt_hint > 0) ? max_nt_hint : 8;
   const int m_cap = (hint <= 1) ? 1 : (hint <= 4 ? 4 : 8);
   const int eff_cap = (need_iq || int4_soa16) ? m_cap : 8;
 

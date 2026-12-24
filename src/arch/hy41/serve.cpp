@@ -218,7 +218,8 @@ void load_dfly_config(const std::filesystem::path &cfg_p) {
   std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
   json::Value j;
   std::string jerr;
-  if (!json::parse(raw, j, &jerr) || !j.is_object() || !j.get("num_hidden_layers")) {
+  if (!json::parse(raw, j, &jerr) || !j.is_object() ||
+      (!j.get("dfly_target_kv_layers") && !j.get("num_hidden_layers"))) {
     throw serve::OptionError("hy41 --drafter-model has invalid dfly_config.json: " + cfg_p.string());
   }
 }
@@ -244,10 +245,11 @@ void check_options(const serve::Options &o) {
   if (!o.drafter_model.empty() && (!o.drafter_explicit || o.drafter != 0)) {
     const std::filesystem::path ddir(o.drafter_model);
     const auto cfg_p = ddir / "dfly_config.json";
-    const auto wt_p = ddir / "model.safetensors";
-    if (!std::filesystem::exists(cfg_p) || !std::filesystem::exists(wt_p)) {
+    const bool has_wt = std::filesystem::exists(ddir / "dfly21.safetensors") ||
+                        std::filesystem::exists(ddir / "model.safetensors");
+    if (!std::filesystem::exists(cfg_p) || !has_wt) {
       throw serve::OptionError(
-          "hy41 --drafter-model must point to a DFly2.1 directory containing dfly_config.json and model.safetensors: " +
+          "hy41 --drafter-model must point to a DFly2.1 directory containing dfly_config.json and dfly21.safetensors: " +
           o.drafter_model);
     }
     try {
@@ -255,8 +257,8 @@ void check_options(const serve::Options &o) {
       const auto ck = model::Checkpoint::open(o.drafter_model);
       for (const auto &ti : ck.tensors()) {
         const auto &name = ti.name;
-        if (name.find(".weight_packed") != std::string::npos ||
-            name.find(".qweight") != std::string::npos) {
+        if (name.find(".qweight") != std::string::npos ||
+            name.find(".qzeros") != std::string::npos) {
           throw serve::OptionError(
               "hy41 --drafter-model uses unsupported pre-quantized format (" + name +
               "); use standard DFly2.1 safetensors");

@@ -422,12 +422,12 @@ struct Model::Impl {
     fab = std::make_unique<Fabric>(*loader, opt.cards, /*profiling=*/false);
     qs.resize(static_cast<size_t>(tp));
     devs.resize(static_cast<size_t>(tp));
-    size_t min_vram = size_t{32} * 1024 * 1024 * 1024;
+    size_t min_avail_vram = size_t{32} * 1024 * 1024 * 1024;
     for (int r = 0; r < tp; ++r) {
       qs[static_cast<size_t>(r)] = &fab->compute(static_cast<size_t>(r));
       const auto &dev = fab->device(static_cast<size_t>(r));
       const size_t gm = dev.get_info<sycl::info::device::global_mem_size>();
-      min_vram = std::min(min_vram, gm);
+      min_avail_vram = std::min(min_avail_vram, gm);
       devs[static_cast<size_t>(r)] = server::Device{
           dev.get_info<sycl::info::device::name>(),
           static_cast<uint64_t>(gm),
@@ -436,10 +436,10 @@ struct Model::Impl {
           {},
       };
     }
-    // PR #90 real-free-VRAM guard: cap min_vram by runtime Sysman free memory when available
+    // PR #90 real-free-VRAM guard: cap min_avail_vram by runtime Sysman free memory when available
     if (const double free_gib = serve::vram_free_gib(*loader, *fab); free_gib > 1.0) {
       const size_t free_bytes = static_cast<size_t>(free_gib * 1073741824.0);
-      if (free_bytes < min_vram) min_vram = free_bytes;
+      if (free_bytes < min_avail_vram) min_avail_vram = free_bytes;
     }
 
     // Optional DFly2.1 5-layer KV/Index-shared drafter (reserve ~1.25 GiB on card 0 if GPU mode)
@@ -459,7 +459,7 @@ struct Model::Impl {
       if (const char *eh = std::getenv("XEN_HY41_HOT_EXPERTS"); eh && *eh) {
         hot_e = std::atoi(eh);
       } else {
-        hot_e = auto_hot_experts_per_layer(cfg, tp, opt.slots, opt.max_ctx, opt.kv_mode, min_vram,
+        hot_e = auto_hot_experts_per_layer(cfg, tp, opt.slots, opt.max_ctx, opt.kv_mode, min_avail_vram,
                                            total_reserve_gib, use_dense_i8, pack_fmts);
       }
     }
