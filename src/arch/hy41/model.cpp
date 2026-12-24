@@ -37,7 +37,7 @@ namespace xenithium::arch::hy41 {
 namespace {
 
 constexpr int kMaxP2pRows = 512;         // P2P ESIMD mailbox covers decode, verify AND full 512-row prefill chunks (~24 MiB/card)!
-constexpr int kMaxBatchedJobs = 128;     // wave size for k_hy41_moe_int4_batched_esimd (~6 MiB scratch/card)
+constexpr int kMaxBatchedJobs = 512;     // wave size for batched ESIMD XMX MoE (~36 MiB scratch/card, single-wave 512-tok prefill!)
 constexpr int kSwaSafetySlots = 16;      // extra SWA ring slots so DFly2.1 verify+rollback never clobbers live window
 constexpr int kDflyLayers[5] = {25, 29, 33, 37, 41};
 
@@ -818,8 +818,10 @@ struct Model::Impl {
     }
 
     // 2) Concurrently dispatch ALL hot VRAM experts on ALL `tp` GPUs:
-    static const bool use_moe_pf_xmx = env_flag_on("XEN_HY41_MOE_PF_XMX", true);
-    const bool allow_xmx = use_moe_pf_xmx && (rows >= 32) && (rows <= 512);
+    // Prefer batched INT4-SOA16-XMX ESIMD (0 oneDNN, 0 BF16 weight dequant, 3 launches/layer!) over serial oneDNN loop;
+    // keep XEN_HY41_MOE_PF_ONEDNN=1 opt-in fallback for legacy non-SOA16 weights.
+    static const bool use_moe_pf_onednn = env_flag_on("XEN_HY41_MOE_PF_ONEDNN", false);
+    const bool allow_xmx = use_moe_pf_onednn && (rows >= 32) && (rows <= 512);
     for (int rank = 0; rank < tp; ++rank) {
       auto &q = *qs[static_cast<size_t>(rank)];
       auto &s = cs[static_cast<size_t>(rank)];

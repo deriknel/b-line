@@ -1958,6 +1958,187 @@ void k_mla_attend_latent_sinks(sycl::queue &q, int rows, int n_heads, int kv_ran
     return;
   }
 
+  // Head-Shared Tiled MLA Prefill FlashAttention (rows > 8, kv_rank=512, qk_rope=64):
+  // Since MLA has n_kv_heads=1, 16 query heads of row r collaboratively load 8 KV tokens ONCE into SLM
+  // (18 KiB) -> 16x less KV DRAM traffic on BOTH SWA (30L) and sparse/dense DSA (12L)!
+  if (kv_rank == 512 && qk_rope == 64 && rows > 8) {
+    constexpr int kSg = 16;
+    constexpr int kHeadTile = 16;  // 16 SGs = 256 threads/WG
+    constexpr int kWg = kHeadTile * kSg;
+    constexpr int kKvTile = 8;     // 8 * 576 floats = 18,432 B SLM
+    const int h_blocks = (n_heads + kHeadTile - 1) / kHeadTile;
+    const size_t total_wgs = static_cast<size_t>(rows) * static_cast<size_t>(h_blocks);
+    const float scale = sycl::rsqrt(256.0f);
+
+    q.submit([&](sycl::handler &h) {
+      sycl::local_accessor<float, 1> slm_kv(sycl::range<1>(kKvTile * 576), h);
+      sycl::local_accessor<uint8_t, 1> slm_valid(sycl::range<1>(kKvTile), h);
+      h.parallel_for(
+          sycl::nd_range<1>(sycl::range<1>(total_wgs * kWg), sycl::range<1>(kWg)),
+          [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
+            const size_t wg = it.get_group(0);
+            const int hb = static_cast<int>(wg % static_cast<size_t>(h_blocks));
+            const int r = static_cast<int>(wg / static_cast<size_t>(h_blocks));
+            const int tid = static_cast<int>(it.get_local_id(0));
+            const int h_loc = tid >> 4;
+            const int lane = tid & 15;
+            const int hd = hb * kHeadTile + h_loc;
+            const bool active_h = (hd < n_heads);
+            auto sg = it.get_sub_group();
+
+            const int slot = slot_ids[r];
+            const int pos = positions[r];
+            const int pos_clamped = (pos < max_ctx) ? pos : (max_ctx - 1);
+            int t_begin = 0;
+            int t_count = pos_clamped + 1;
+            bool use_sparse = false;
+            if (is_swa) {
+              t_begin = (pos_clamped + 1 > swa_window) ? (pos_clamped + 1 - swa_window) : 0;
+              t_count = pos_clamped + 1 - t_begin;
+            } else if (sparse_indices != nullptr && sparse_k > 0 && (pos_clamped + 1) > sparse_k) {
+              use_sparse = true;
+              t_count = sparse_k;
+            }
+
+            auto bf16_lo = [](uint32_t p) -> float { return sycl::bit_cast<float>((p & 0xFFFFu) << 16); };
+            auto bf16_hi = [](uint32_t p) -> float { return sycl::bit_cast<float>(p & 0xFFFF0000u); };
+
+            float ql[32];
+            float qr0 = 0.0f, qr1 = 0.0f, qr2 = 0.0f, qr3 = 0.0f;
+            float m_val = 0.0f;
+            float l_val = 1.0f;
+            float acc[32];
+#pragma unroll
+            for (int i = 0; i < 32; ++i) { ql[i] = 0.0f; acc[i] = 0.0f; }
+
+            const size_t rh = static_cast<size_t>(r) * static_cast<size_t>(n_heads) + static_cast<size_t>(active_h ? hd : 0);
+            if (active_h) {
+              const bf16 *qh = q_abs_576 + rh * 576u;
+#pragma unroll
+              for (int c = 0; c < 4; ++c) {
+                const sycl::vec<uint32_t, 4> qv =
+                    *reinterpret_cast<const sycl::vec<uint32_t, 4> *>(qh + c * 128 + lane * 8);
+                ql[c * 8 + 0] = bf16_lo(qv[0]); ql[c * 8 + 1] = bf16_hi(qv[0]);
+                ql[c * 8 + 2] = bf16_lo(qv[1]); ql[c * 8 + 3] = bf16_hi(qv[1]);
+                ql[c * 8 + 4] = bf16_lo(qv[2]); ql[c * 8 + 5] = bf16_hi(qv[2]);
+                ql[c * 8 + 6] = bf16_lo(qv[3]); ql[c * 8 + 7] = bf16_hi(qv[3]);
+              }
+              const sycl::vec<uint32_t, 2> qrv =
+                  *reinterpret_cast<const sycl::vec<uint32_t, 2> *>(qh + 512 + lane * 4);
+              qr0 = bf16_lo(qrv[0]); qr1 = bf16_hi(qrv[0]);
+              qr2 = bf16_lo(qrv[1]); qr3 = bf16_hi(qrv[1]);
+              m_val = sinks_local[hd];
+            }
+
+            // Collaborative loader indices: 256 threads = 8 tokens x 32 threads/token (16 latent + 2 rope elems/thread)
+            const int kv_i = tid >> 5;
+            const int sub = tid & 31;
+            const int lat_ch = sub * 16;
+            const int rope_ch = 512 + sub * 2;
+
+            for (int base = 0; base < t_count; base += kKvTile) {
+              const int tile_n = (base + kKvTile <= t_count) ? kKvTile : (t_count - base);
+              if (kv_i < tile_n) {
+                const int t = use_sparse ? sparse_indices[r * sparse_k + base + kv_i] : (t_begin + base + kv_i);
+                const bool valid = (t >= 0 && t <= pos_clamped && t < max_ctx);
+                if (sub == 0) slm_valid[kv_i] = valid ? uint8_t{1} : uint8_t{0};
+                if (valid) {
+                  const int slm_off = kv_i * 576;
+                  if (is_swa) {
+                    const int ring = t % swa_ring_cap;
+                    const bf16 *kv = swa_kv_bf16 +
+                        (static_cast<size_t>(slot) * static_cast<size_t>(swa_ring_cap) + static_cast<size_t>(ring)) * 576u;
+                    const sycl::vec<uint32_t, 4> v0 = *reinterpret_cast<const sycl::vec<uint32_t, 4> *>(kv + lat_ch + 0);
+                    const sycl::vec<uint32_t, 4> v1 = *reinterpret_cast<const sycl::vec<uint32_t, 4> *>(kv + lat_ch + 8);
+                    slm_kv[slm_off + lat_ch + 0] = bf16_lo(v0[0]); slm_kv[slm_off + lat_ch + 1] = bf16_hi(v0[0]);
+                    slm_kv[slm_off + lat_ch + 2] = bf16_lo(v0[1]); slm_kv[slm_off + lat_ch + 3] = bf16_hi(v0[1]);
+                    slm_kv[slm_off + lat_ch + 4] = bf16_lo(v0[2]); slm_kv[slm_off + lat_ch + 5] = bf16_hi(v0[2]);
+                    slm_kv[slm_off + lat_ch + 6] = bf16_lo(v0[3]); slm_kv[slm_off + lat_ch + 7] = bf16_hi(v0[3]);
+                    slm_kv[slm_off + lat_ch + 8] = bf16_lo(v1[0]); slm_kv[slm_off + lat_ch + 9] = bf16_hi(v1[0]);
+                    slm_kv[slm_off + lat_ch + 10] = bf16_lo(v1[1]); slm_kv[slm_off + lat_ch + 11] = bf16_hi(v1[1]);
+                    slm_kv[slm_off + lat_ch + 12] = bf16_lo(v1[2]); slm_kv[slm_off + lat_ch + 13] = bf16_hi(v1[2]);
+                    slm_kv[slm_off + lat_ch + 14] = bf16_lo(v1[3]); slm_kv[slm_off + lat_ch + 15] = bf16_hi(v1[3]);
+                    const uint32_t rp = *reinterpret_cast<const uint32_t *>(kv + rope_ch);
+                    slm_kv[slm_off + rope_ch + 0] = bf16_lo(rp);
+                    slm_kv[slm_off + rope_ch + 1] = bf16_hi(rp);
+                  } else if (kv_mode == 0) {
+                    const size_t row_idx = static_cast<size_t>(slot) * static_cast<size_t>(max_ctx) + static_cast<size_t>(t);
+                    const float sc = dsa_kv_s_f32[row_idx];
+                    const int8_t *kv = dsa_kv_i8 + row_idx * 576u;
+                    const sycl::vec<int8_t, 16> v16 = *reinterpret_cast<const sycl::vec<int8_t, 16> *>(kv + lat_ch);
+#pragma unroll
+                    for (int u = 0; u < 16; ++u) slm_kv[slm_off + lat_ch + u] = static_cast<float>(v16[u]) * sc;
+                    slm_kv[slm_off + rope_ch + 0] = static_cast<float>(kv[rope_ch + 0]) * sc;
+                    slm_kv[slm_off + rope_ch + 1] = static_cast<float>(kv[rope_ch + 1]) * sc;
+                  } else {
+                    const size_t row_idx = static_cast<size_t>(slot) * static_cast<size_t>(max_ctx) + static_cast<size_t>(t);
+                    const uint8_t *kv = dsa_kv_i4 + row_idx * 288u;
+                    const uint16_t *ks = dsa_kv_i4_s + row_idx * 18u;
+                    const float sc = sycl::bit_cast<float>(static_cast<uint32_t>(ks[sub >> 1]) << 16);
+                    const uint32_t p0 = *reinterpret_cast<const uint32_t *>(kv + (lat_ch >> 1));
+                    const uint32_t p1 = *reinterpret_cast<const uint32_t *>(kv + (lat_ch >> 1) + 4);
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) {
+                      slm_kv[slm_off + lat_ch + u] = static_cast<float>(static_cast<int>((p0 >> (u * 4)) & 0xFu) - 8) * sc;
+                      slm_kv[slm_off + lat_ch + 8 + u] = static_cast<float>(static_cast<int>((p1 >> (u * 4)) & 0xFu) - 8) * sc;
+                    }
+                    const float rsc = sycl::bit_cast<float>(static_cast<uint32_t>(ks[16 + (sub >> 4)]) << 16);
+                    const uint8_t rb = kv[256 + sub];
+                    slm_kv[slm_off + rope_ch + 0] = static_cast<float>(static_cast<int>(rb & 0xFu) - 8) * rsc;
+                    slm_kv[slm_off + rope_ch + 1] = static_cast<float>(static_cast<int>((rb >> 4) & 0xFu) - 8) * rsc;
+                  }
+                }
+              } else if (sub == 0) {
+                slm_valid[kv_i] = 0;
+              }
+              sycl::group_barrier(it.get_group());
+
+              if (active_h) {
+                for (int ki = 0; ki < tile_n; ++ki) {
+                  if (slm_valid[ki] == 0) continue;
+                  const int so = ki * 576;
+                  float dot = 0.0f;
+                  float cv[32];
+#pragma unroll
+                  for (int c = 0; c < 4; ++c) {
+                    const int bch = so + c * 128 + lane * 8;
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) {
+                      const float v = slm_kv[bch + u];
+                      cv[c * 8 + u] = v;
+                      dot += ql[c * 8 + u] * v;
+                    }
+                  }
+                  const int rch = so + 512 + lane * 4;
+                  dot += qr0 * slm_kv[rch + 0] + qr1 * slm_kv[rch + 1] + qr2 * slm_kv[rch + 2] + qr3 * slm_kv[rch + 3];
+                  const float tot_dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
+                  const float score = tot_dot * scale;
+                  const float m_new = sycl::fmax(m_val, score);
+                  const float alpha = sycl::exp(m_val - m_new);
+                  const float p = sycl::exp(score - m_new);
+                  l_val = l_val * alpha + p;
+#pragma unroll
+                  for (int i = 0; i < 32; ++i) acc[i] = acc[i] * alpha + p * cv[i];
+                  m_val = m_new;
+                }
+              }
+              sycl::group_barrier(it.get_group());
+            }
+
+            if (active_h) {
+              const float inv_l = 1.0f / l_val;
+              bf16 *out = o_latent_512 + rh * 512u;
+#pragma unroll
+              for (int c = 0; c < 4; ++c) {
+#pragma unroll
+                for (int u = 0; u < 8; ++u) out[c * 128 + lane * 8 + u] = bf16(acc[c * 8 + u] * inv_l);
+              }
+            }
+          });
+    });
+    return;
+  }
+
   // Fast ZERO-BARRIER 1-SG16-per-head FlashAttention (kv_rank=512, qk_rope=64):
   // Eliminates ALL SLM group_barrier() stalls (up to 15,360 barriers/tok at SWA=512!) and uses 16B coalesced loads!
   if (kv_rank == 512 && qk_rope == 64) {
