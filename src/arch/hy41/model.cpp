@@ -12,6 +12,7 @@
 #include <iomanip>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -350,6 +351,16 @@ struct Model::Impl {
   std::vector<std::vector<float>> slot_h_final;             // [slots][3072]
   std::vector<std::array<std::vector<float>, 5>> slot_dfly_kv;  // [slots][5][pos * 576]
   std::vector<VerifySegState> last_verify_segs;
+
+  // One prefix-cache snapshot: each card's window rows in pinned host memory (its CardScratch owns it), allocated on first use.
+  struct Snap {
+    int pos = 0;    // 0 = free
+    int slot = -1;  // whose KV rows [0, pos) it continues
+    int32_t prev1 = 0, prev2 = 0;
+    std::vector<float> h_final;
+    std::array<uint8_t *, 4> host{};
+  };
+  std::vector<Snap> snaps;
   std::vector<float> last_h_norm_f32;                       // [last_rows * 3072]
 
   int last_rows = 0;
@@ -634,6 +645,7 @@ struct Model::Impl {
     }
 
     slot_pos.assign(static_cast<size_t>(opt.slots), 0);
+    snaps.resize(static_cast<size_t>(std::clamp(opt.prefix_cache_gib * 1073741824.0 / static_cast<double>(snap_bytes() * static_cast<size_t>(tp)), 0.0, 128.0)));
     slot_prev1.assign(static_cast<size_t>(opt.slots), cfg.engram_pad_id);
     slot_prev2.assign(static_cast<size_t>(opt.slots), cfg.engram_pad_id);
     gpu_sampler = std::make_unique<TpGpuSampler>();
@@ -1608,6 +1620,75 @@ struct Model::Impl {
     }
   }
 
+  size_t snap_bytes() const { return static_cast<size_t>(cfg.n_swa_layers()) * static_cast<size_t>(cfg.sliding_window) * 576u * sizeof(bf16); }
+
+  void wait_all() {
+    for (auto *q : qs) q->wait();
+  }
+
+  // The window's rows before s.pos of a slot's ring into the snapshot (save) or back from it.
+  void copy_window(int slot, Snap &s, bool save) {
+    const int n = std::min(s.pos, cfg.sliding_window), first = (s.pos - n) % swa_ring_cap;
+    const int head = std::min(n, swa_ring_cap - first);  // the rest wraps to the ring's start
+    constexpr size_t kRow = 576u;
+    wait_all();
+    for (int c = 0; c < tp; ++c) {
+      auto *h = reinterpret_cast<bf16 *>(s.host[static_cast<size_t>(c)]);
+      for (bf16 *layer : cs[static_cast<size_t>(c)].swa_kv_bf16) {
+        bf16 *ring = layer + static_cast<size_t>(slot) * static_cast<size_t>(swa_ring_cap) * kRow;
+        auto cp = [&](int at, int rows) {
+          if (rows <= 0) return;
+          bf16 *dev = ring + static_cast<size_t>(at) * kRow;
+          const size_t bytes = static_cast<size_t>(rows) * kRow * sizeof(bf16);
+          if (save) qs[static_cast<size_t>(c)]->memcpy(h, dev, bytes);
+          else qs[static_cast<size_t>(c)]->memcpy(dev, h, bytes);
+          h += static_cast<size_t>(rows) * kRow;
+        };
+        cp(first, head);
+        cp(0, n - head);
+      }
+    }
+    wait_all();
+  }
+
+  // KV rows [0, n) of the full-attention layers, slot src to slot dst.
+  void copy_kv(int dst, int src, int n) {
+    wait_all();
+    for (int c = 0; c < tp; ++c) {
+      CardScratch &s = cs[static_cast<size_t>(c)];
+      auto cp = [&](auto &layers, size_t row) {
+        for (auto *p : layers)
+          qs[static_cast<size_t>(c)]->memcpy(p + static_cast<size_t>(dst) * static_cast<size_t>(opt.max_ctx) * row,
+                                             p + static_cast<size_t>(src) * static_cast<size_t>(opt.max_ctx) * row,
+                                             static_cast<size_t>(n) * row * sizeof(*p));
+      };
+      cp(s.dsa_kv_i8, 576u), cp(s.dsa_kv_s_f32, 1u), cp(s.dsa_kv_i4, 288u), cp(s.dsa_kv_i4_s, 18u);
+    }
+    wait_all();
+  }
+
+  // The slot stands at the snapshot's position; its KV rows below it are in place.
+  void put_state(int slot, Snap &s) {
+    copy_window(slot, s, false);
+    const size_t i = static_cast<size_t>(slot);
+    slot_pos[i] = s.pos;
+    slot_prev1[i] = s.prev1;
+    slot_prev2[i] = s.prev2;
+    if (dfly21) {
+      slot_h_final[i] = s.h_final;
+      for (auto &v : slot_dfly_kv[i]) v.resize(static_cast<size_t>(s.pos) * 576u);
+    }
+  }
+
+  Snap &snap_at(int slot, int id, const char *what) {
+    if (slot < 0 || slot >= opt.slots || id < 0 || id >= static_cast<int>(snaps.size()))
+      throw std::invalid_argument(std::string("hy41: ") + what + ": bad slot or id");
+    Snap &s = snaps[static_cast<size_t>(id)];
+    if (s.pos <= 0 || s.slot != slot || s.pos > slot_pos[static_cast<size_t>(slot)])
+      throw std::runtime_error(std::string("hy41: ") + what + ": snapshot " + std::to_string(id) + " is not of slot " + std::to_string(slot));
+    return s;
+  }
+
   std::vector<int32_t> draft_for_slot(int slot, int32_t anchor_tok, int depth) {
     if (!dfly21 || depth <= 0 || slot < 0 || slot >= opt.slots) return {};
     const int ctx_len = slot_pos[static_cast<size_t>(slot)];
@@ -1702,6 +1783,61 @@ void Model::prefill_rows(int slot, const int32_t *tokens, int n, int32_t /*next*
     m_->qs[0]->memcpy(all_lg.data(), m_->cs[0].logits_f32, all_lg.size() * 4).wait();
     on_rows(0, n, all_lg.data());
   }
+}
+
+int Model::snap_capacity() const { return static_cast<int>(m_->snaps.size()); }
+size_t Model::snapshot_card_bytes() const { return m_->snap_bytes(); }
+int64_t Model::kv_fill_tokens() const { return std::accumulate(m_->slot_pos.begin(), m_->slot_pos.end(), int64_t{0}); }
+
+bool Model::snap_live(int slot) const {
+  return slot >= 0 && slot < m_->opt.slots && snap_capacity() > 0 && m_->slot_pos[static_cast<size_t>(slot)] > 0;
+}
+
+void Model::resume(int slot) {
+  if (!snap_live(slot)) throw std::runtime_error("hy41: resume without a live sequence on slot " + std::to_string(slot));
+}
+
+int Model::snap_save(int slot) {
+  if (!snap_live(slot)) throw std::runtime_error("hy41: snap_save without a sequence on slot " + std::to_string(slot));
+  const size_t i = static_cast<size_t>(slot);
+  for (size_t id = 0; id < m_->snaps.size(); ++id) {
+    auto &s = m_->snaps[id];
+    if (s.pos) continue;
+    try {
+      for (int c = 0; c < m_->tp; ++c)
+        if (!s.host[static_cast<size_t>(c)]) s.host[static_cast<size_t>(c)] = m_->cs[static_cast<size_t>(c)].alloc_host<uint8_t>(m_->snap_bytes());
+    } catch (const std::exception &) {  // no pinned memory left: the engine frees a snapshot and asks again
+      return -1;
+    }
+    s.pos = m_->slot_pos[i];
+    s.slot = slot;
+    s.prev1 = m_->slot_prev1[i];
+    s.prev2 = m_->slot_prev2[i];
+    if (m_->dfly21) s.h_final = m_->slot_h_final[i];
+    m_->copy_window(slot, s, true);
+    return static_cast<int>(id);
+  }
+  return -1;
+}
+
+void Model::snap_restore(int slot, int id) { m_->put_state(slot, m_->snap_at(slot, id, "snap_restore")); }
+
+void Model::snap_fork(int dst, int src, int id) {
+  if (dst < 0 || dst >= m_->opt.slots || dst == src) throw std::invalid_argument("hy41: snap_fork: bad slot");
+  auto &s = m_->snap_at(src, id, "snap_fork");
+  m_->copy_kv(dst, src, s.pos);
+  if (m_->dfly21)
+    for (size_t l = 0; l < 5; ++l) {
+      const auto &from = m_->slot_dfly_kv[static_cast<size_t>(src)][l];
+      m_->slot_dfly_kv[static_cast<size_t>(dst)][l].assign(from.begin(), from.begin() + static_cast<ptrdiff_t>(s.pos) * 576);
+    }
+  m_->put_state(dst, s);
+}
+
+void Model::snap_free(int id) {
+  if (id < 0 || id >= snap_capacity()) throw std::invalid_argument("hy41: snap_free: bad id");
+  m_->snaps[static_cast<size_t>(id)].pos = 0;
+  m_->snaps[static_cast<size_t>(id)].slot = -1;
 }
 
 int32_t Model::prefill_pick() {
