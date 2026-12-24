@@ -84,6 +84,10 @@ struct Dfly21ContextView {
   // when sparse_indices[l] == nullptr or n_sel[l] <= 0, attends to all [0..ctx_len-1].
   const int32_t *sparse_indices[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
   int n_sel[5] = {0, 0, 0, 0, 0};
+  // After reserve_context(): the slot this context belongs to, and how many of its rows the card already holds (draft_block
+  // uploads the rest and raises the count; whoever rewrites row p of ctx_latents_f32 lowers it to p).
+  int slot = 0;
+  int *on_card = nullptr;
 };
 
 struct Dfly21DraftOutput {
@@ -120,12 +124,15 @@ class Hy41Dfly21Drafter {
   const Dfly21Config &config() const;
   const Dfly21Stats &stats() const;
 
+  // Keeps every slot's context latents on the card (bf16), so a draft uploads only the rows added since the last one.
+  void reserve_context(int slots, int max_ctx);
+
   // Run one full 8-slot DFly2.1 speculative draft block (5 absorbed MLA+SwiGLU layers + FP8 lm_head +
   // 7-step autoregressive INT4-g128 logit_correction + confidence_head).
   bool draft_block(int32_t anchor_tok, int block_pos0, const float *h_target_final_f32,
                    const Dfly21ContextView &ctx, const EmbedLookupFn &embed_lookup,
                    Dfly21DraftOutput &out, double &draft_ms, std::string &err,
-                   bool want_full_logits = false, bool want_taps = false);
+                   bool want_full_logits = false, bool want_taps = false, int max_drafts = 7);
 
  private:
   struct Impl;

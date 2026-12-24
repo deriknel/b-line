@@ -2,6 +2,7 @@
 // B-Line native C++20/SYCL Hy4.1-flash DFly2.1 5-Layer KV/Index-Shared Speculative Drafter (1.190 GiB).
 // Supports BOTH Intel Arc Battlemage GPU (SYCL) AND pure-C++ 0-VRAM CPU execution.
 #include "xenithium/arch/hy41/hy41_dfly21.hpp"
+#include "mla_attend.hpp"
 
 #include <sycl/sycl.hpp>
 
@@ -1008,6 +1009,50 @@ struct Hy41Dfly21Drafter::Impl {
   float *d_ctx_lat = nullptr;
   int32_t *d_sp_idx = nullptr;
 
+  // reserve_context(): [slots][num_layers][ctx_rows][576], the block's own keys written behind the context
+  bf16 *d_ctx_store = nullptr;
+  size_t ctx_rows = 0;
+  std::vector<bf16> ctx_staging;
+  bf16 *d_q_abs_b = nullptr;
+  bf16 *d_lat_out_b = nullptr;
+  int32_t *d_zero = nullptr;
+  int32_t *d_pos = nullptr;
+
+  bf16 *ctx_store(int slot, int layer) const {
+    return d_ctx_store + (static_cast<size_t>(slot) * static_cast<size_t>(cfg.num_layers) + static_cast<size_t>(layer)) * ctx_rows *
+                             static_cast<size_t>(cfg.latent_dim());
+  }
+
+  void sync_context(const Dfly21ContextView &ctx) {
+    const int from = std::min(*ctx.on_card, ctx.ctx_len);
+    const size_t dim = static_cast<size_t>(cfg.latent_dim()), n = static_cast<size_t>(ctx.ctx_len - from) * dim;
+    if (n > 0) {
+      ctx_staging.resize(n * static_cast<size_t>(cfg.num_layers));
+      for (int l = 0; l < cfg.num_layers; ++l) {
+        bf16 *h = ctx_staging.data() + static_cast<size_t>(l) * n;
+        std::copy_n(ctx.ctx_latents_f32[l] + static_cast<size_t>(from) * dim, n, h);
+        gpu_q->memcpy(ctx_store(ctx.slot, l) + static_cast<size_t>(from) * dim, h, n * sizeof(bf16));
+      }
+    }
+    *ctx.on_card = ctx.ctx_len;
+  }
+
+  // The same attention the target runs, over the slot's context on the card and the block's own keys behind it.
+  void attend_reserved(const Dfly21ContextView &ctx, int layer, int B, const float *sinks) {
+    const size_t dim = static_cast<size_t>(cfg.latent_dim()), nh = static_cast<size_t>(cfg.num_heads);
+    bf16 *store = ctx_store(ctx.slot, layer), *own = store + static_cast<size_t>(ctx.ctx_len) * dim, *qb = d_q_abs_b;
+    const float *lat = d_lat_d, *qf = d_q_abs;
+    gpu_q->parallel_for(sycl::range<1>(static_cast<size_t>(B) * dim), [=](sycl::id<1> i) { own[i] = bf16(lat[i]); });
+    gpu_q->parallel_for(sycl::range<1>(static_cast<size_t>(B) * nh * dim), [=](sycl::id<1> i) { qb[i] = bf16(qf[i]); });
+    const int cap = static_cast<int>(ctx_rows);
+    mla_attend(*gpu_q, B, cfg.num_heads, qb, sinks, d_zero, d_pos,
+               MlaCache{true, cap, cap, cap, 0, store, nullptr, nullptr, nullptr, nullptr, nullptr, 0}, d_lat_out_b);
+    const bf16 *ob = d_lat_out_b;
+    float *of = d_lat_out;
+    gpu_q->parallel_for(sycl::range<1>(static_cast<size_t>(B) * nh * static_cast<size_t>(cfg.kv_lora_rank)),
+                        [=](sycl::id<1> i) { of[i] = static_cast<float>(ob[i]); });
+  }
+
   template <typename T>
   T *alloc_gpu(size_t count) {
     T *p = sycl::aligned_alloc_device<T>(64, count, *gpu_q);
@@ -1379,8 +1424,10 @@ struct Hy41Dfly21Drafter::Impl {
   }
 
   void run_gpu(int32_t anchor_tok, int block_pos0, const float *h_tgt, const Dfly21ContextView &ctx,
-               const EmbedLookupFn &embed_lookup, Dfly21DraftOutput &out, bool want_full_logits, bool want_taps) {
-    const int B = cfg.block_size;
+               const EmbedLookupFn &embed_lookup, Dfly21DraftOutput &out, bool want_full_logits, bool want_taps, int max_drafts) {
+    // Causal block: draft k reads rows 0..k only, so the rows past the last draft asked for are not computed.
+    const int n_slots = std::clamp(max_drafts, 1, cfg.lc_num_slots);
+    const int B = (cfg.attn_causal && !want_full_logits && !want_taps) ? n_slots : cfg.block_size;
     const int H = cfg.hidden_size;
     const int I = cfg.intermediate_size;
     const int nh = cfg.num_heads;
@@ -1406,7 +1453,16 @@ struct Hy41Dfly21Drafter::Impl {
     for (int l = 0; l < cfg.num_layers; ++l) {
       if (ctx.sparse_indices[l] && ctx.n_sel[l] > 0) max_sel = std::max(max_sel, ctx.n_sel[l]);
     }
-    ensure_ctx_scratch(static_cast<size_t>(ctx.ctx_len), static_cast<size_t>(max_sel));
+    const bool reserved = d_ctx_store && ctx.on_card && cfg.attn_causal && max_sel == ctx.ctx_len &&
+                          static_cast<size_t>(ctx.ctx_len + B) <= ctx_rows;
+    if (reserved) {
+      sync_context(ctx);
+      int32_t pos[8];
+      for (int b = 0; b < B; ++b) pos[b] = ctx.ctx_len + b;
+      gpu_q->memcpy(d_pos, pos, static_cast<size_t>(B) * sizeof(int32_t)).wait();
+    } else {
+      ensure_ctx_scratch(static_cast<size_t>(ctx.ctx_len), static_cast<size_t>(max_sel));
+    }
 
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(qkd));
 
@@ -1414,7 +1470,7 @@ struct Hy41Dfly21Drafter::Impl {
     for (int l = 0; l < cfg.num_layers; ++l) {
       const auto &L = layers[static_cast<size_t>(l)];
       const int n_sel = (ctx.sparse_indices[l] && ctx.n_sel[l] > 0) ? ctx.n_sel[l] : ctx.ctx_len;
-      gpu_q->memcpy(d_ctx_lat, ctx.ctx_latents_f32[l], static_cast<size_t>(ctx.ctx_len) * ldim * sizeof(float));
+      if (!reserved) gpu_q->memcpy(d_ctx_lat, ctx.ctx_latents_f32[l], static_cast<size_t>(ctx.ctx_len) * ldim * sizeof(float));
       if (ctx.sparse_indices[l] && ctx.n_sel[l] > 0) {
         gpu_q->memcpy(d_sp_idx, ctx.sparse_indices[l], static_cast<size_t>(n_sel) * sizeof(int32_t));
       }
@@ -1430,7 +1486,8 @@ struct Hy41Dfly21Drafter::Impl {
       gpu_rope_and_pack_draft(*gpu_q, B, nh, qkn, qkr, kvl, block_pos0, cfg.rope_theta, d_q, d_cd, d_kva, d_lat_d);
 
       gpu_absorb_q(*gpu_q, B, nh, qkn, qkr, kvl, vd, d_q, L.kv_b_proj.d_w, d_q_abs);
-      gpu_absorbed_mla_attn(*gpu_q, B, nh, kvl, qkr, n_sel, cfg.attn_causal, attn_scale, d_q_abs,
+      if (reserved) attend_reserved(ctx, l, B, L.d_sinks);
+      else gpu_absorbed_mla_attn(*gpu_q, B, nh, kvl, qkr, n_sel, cfg.attn_causal, attn_scale, d_q_abs,
                             d_ctx_lat, (ctx.sparse_indices[l] && ctx.n_sel[l] > 0) ? d_sp_idx : nullptr,
                             d_lat_d, L.d_sinks, d_lat_out);
       gpu_proj_v_gate(*gpu_q, B, nh, qkn, vd, kvl, d_lat_out, L.kv_b_proj.d_w, d_gate, d_attn_o);
@@ -1455,7 +1512,7 @@ struct Hy41Dfly21Drafter::Impl {
 
     // 3. Final norm + private FP8 lm_head
     gpu_rmsnorm(*gpu_q, d_h, d_final_norm, B, H, cfg.rms_norm_eps, d_hfinal);
-    const int lm_rows = want_full_logits ? B : cfg.lc_num_slots;
+    const int lm_rows = want_full_logits ? B : n_slots;
     gpu_gemm_fp8_block128(*gpu_q, lm_rows, V, H, d_hfinal, lm_head.d_q, lm_head.d_sc, d_fp8_lut, d_base_logits);
 
     out.h_final.resize(static_cast<size_t>(B) * H);
@@ -1466,8 +1523,7 @@ struct Hy41Dfly21Drafter::Impl {
       out.corr_logits.resize(static_cast<size_t>(cfg.lc_num_slots) * V);
     }
 
-    // 4. 7-step autoregressive INT4-g128 logit_correction + confidence_head
-    const int n_slots = cfg.lc_num_slots;
+    // 4. autoregressive INT4-g128 logit_correction + confidence_head, one step per draft
     out.draft_tokens.resize(static_cast<size_t>(n_slots));
     out.conf_logits.resize(static_cast<size_t>(n_slots));
     out.conf_probs.resize(static_cast<size_t>(n_slots));
@@ -1650,10 +1706,23 @@ Hy41Dfly21Drafter::~Hy41Dfly21Drafter() = default;
 const Dfly21Config &Hy41Dfly21Drafter::config() const { return impl_->cfg; }
 const Dfly21Stats &Hy41Dfly21Drafter::stats() const { return impl_->stats; }
 
+void Hy41Dfly21Drafter::reserve_context(int slots, int max_ctx) {
+  auto &m = *impl_;
+  if (m.stats.cpu_mode || !m.cfg.attn_causal || m.cfg.kv_lora_rank != 512 || m.cfg.qk_rope_head_dim != 64) return;
+  const size_t B = static_cast<size_t>(m.cfg.block_size), nh = static_cast<size_t>(m.cfg.num_heads);
+  m.ctx_rows = static_cast<size_t>(max_ctx) + B;
+  m.d_ctx_store = m.alloc_gpu<bf16>(static_cast<size_t>(slots) * static_cast<size_t>(m.cfg.num_layers) * m.ctx_rows * 576u);
+  m.d_q_abs_b = m.alloc_gpu<bf16>(B * nh * 576u);
+  m.d_lat_out_b = m.alloc_gpu<bf16>(B * nh * 512u);
+  m.d_zero = m.alloc_gpu<int32_t>(B);
+  m.d_pos = m.alloc_gpu<int32_t>(B);
+  m.gpu_q->memset(m.d_zero, 0, B * sizeof(int32_t)).wait();
+}
+
 bool Hy41Dfly21Drafter::draft_block(int32_t anchor_tok, int block_pos0, const float *h_target_final_f32,
                                     const Dfly21ContextView &ctx, const EmbedLookupFn &embed_lookup,
                                     Dfly21DraftOutput &out, double &draft_ms, std::string &err,
-                                    bool want_full_logits, bool want_taps) {
+                                    bool want_full_logits, bool want_taps, int max_drafts) {
   std::lock_guard<std::mutex> lk(impl_->mu);
   try {
     if (!h_target_final_f32 || !embed_lookup || ctx.ctx_len <= 0 || block_pos0 < 0) {
@@ -1679,7 +1748,7 @@ bool Hy41Dfly21Drafter::draft_block(int32_t anchor_tok, int block_pos0, const fl
     if (impl_->stats.cpu_mode) {
       impl_->run_cpu(anchor_tok, block_pos0, h_target_final_f32, ctx, embed_lookup, out, want_full_logits, want_taps);
     } else {
-      impl_->run_gpu(anchor_tok, block_pos0, h_target_final_f32, ctx, embed_lookup, out, want_full_logits, want_taps);
+      impl_->run_gpu(anchor_tok, block_pos0, h_target_final_f32, ctx, embed_lookup, out, want_full_logits, want_taps, max_drafts);
     }
     draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return true;

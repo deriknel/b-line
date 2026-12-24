@@ -1,4 +1,5 @@
 #include "kernels.hpp"
+#include "mla_attend.hpp"
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
 
 #include <algorithm>
@@ -1440,157 +1441,11 @@ void k_mla_attend_latent_sinks(sycl::queue &q, int rows, int n_heads, int kv_ran
                                bf16 *o_latent_512) {
   if (rows <= 0 || n_heads <= 0) return;
 
-  // Fast ZERO-BARRIER 1-SG16-per-head FlashAttention (kv_rank=512, qk_rope=64):
-  // Eliminates ALL SLM group_barrier() stalls (up to 15,360 barriers/tok at SWA=512!) and uses 16B coalesced loads!
   if (kv_rank == 512 && qk_rope == 64) {
-    constexpr int kSg = 16;
-    constexpr int kHeadsPerWg = 4;  // 64 threads/WG, ZERO shared memory, ZERO barriers!
-    const size_t total_heads = static_cast<size_t>(rows) * static_cast<size_t>(n_heads);
-    const size_t n_wgs = (total_heads + kHeadsPerWg - 1) / kHeadsPerWg;
-    const float scale = sycl::rsqrt(256.0f);
-
-    q.submit([&](sycl::handler &h) {
-      h.parallel_for(
-          sycl::nd_range<1>(sycl::range<1>(n_wgs * (kHeadsPerWg * kSg)), sycl::range<1>(kHeadsPerWg * kSg)),
-          [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
-            const size_t gid = it.get_global_id(0);
-            const size_t rh = gid >> 4;
-            const int lane = static_cast<int>(gid & 15u);
-            if (rh >= total_heads) return;
-
-            const int r = static_cast<int>(rh / static_cast<size_t>(n_heads));
-            const int hd = static_cast<int>(rh % static_cast<size_t>(n_heads));
-            const int slot = slot_ids[r];
-            const int pos = positions[r];
-            auto sg = it.get_sub_group();
-
-            auto bf16_lo = [](uint32_t p) -> float { return sycl::bit_cast<float>((p & 0xFFFFu) << 16); };
-            auto bf16_hi = [](uint32_t p) -> float { return sycl::bit_cast<float>(p & 0xFFFF0000u); };
-
-            // Each lane holds 32 latent channels = 4 chunks of 8 contiguous elems (lane*8 + c*128)!
-            // Plus 4 rope channels at 512 + lane*4!
-            const bf16 *qh = q_abs_576 + rh * 576u;
-            float ql[32];
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
-              const sycl::vec<uint32_t, 4> qv =
-                  *reinterpret_cast<const sycl::vec<uint32_t, 4> *>(qh + c * 128 + lane * 8);
-              ql[c * 8 + 0] = bf16_lo(qv[0]); ql[c * 8 + 1] = bf16_hi(qv[0]);
-              ql[c * 8 + 2] = bf16_lo(qv[1]); ql[c * 8 + 3] = bf16_hi(qv[1]);
-              ql[c * 8 + 4] = bf16_lo(qv[2]); ql[c * 8 + 5] = bf16_hi(qv[2]);
-              ql[c * 8 + 6] = bf16_lo(qv[3]); ql[c * 8 + 7] = bf16_hi(qv[3]);
-            }
-            const sycl::vec<uint32_t, 2> qrv =
-                *reinterpret_cast<const sycl::vec<uint32_t, 2> *>(qh + 512 + lane * 4);
-            const float qr0 = bf16_lo(qrv[0]), qr1 = bf16_hi(qrv[0]);
-            const float qr2 = bf16_lo(qrv[1]), qr3 = bf16_hi(qrv[1]);
-
-            const int pos_clamped = (pos < max_ctx) ? pos : (max_ctx - 1);
-            int t_begin = 0;
-            int t_count = pos_clamped + 1;
-            bool use_sparse = false;
-            if (is_swa) {
-              t_begin = (pos_clamped + 1 > swa_window) ? (pos_clamped + 1 - swa_window) : 0;
-              t_count = pos_clamped + 1 - t_begin;
-            } else if (sparse_indices != nullptr && sparse_k > 0 && (pos_clamped + 1) > sparse_k) {
-              use_sparse = true;
-              t_count = sparse_k;
-            }
-
-            float m_val = sinks_local[hd];
-            float l_val = 1.0f;
-            float acc[32];
-#pragma unroll
-            for (int i = 0; i < 32; ++i) acc[i] = 0.0f;
-
-            for (int idx = 0; idx < t_count; ++idx) {
-              const int t = use_sparse ? sparse_indices[r * sparse_k + idx] : (t_begin + idx);
-              if (t < 0 || t > pos_clamped || t >= max_ctx) continue;
-
-              float cv[32];
-              float dot = 0.0f;
-              if (is_swa) {
-                const bf16 *kv = swa_kv_bf16 + (static_cast<size_t>(slot) * static_cast<size_t>(swa_ring_cap) +
-                                                static_cast<size_t>(t % swa_ring_cap)) * 576u;
-#pragma unroll
-                for (int c = 0; c < 4; ++c) {
-                  const sycl::vec<uint32_t, 4> kvv =
-                      *reinterpret_cast<const sycl::vec<uint32_t, 4> *>(kv + c * 128 + lane * 8);
-                  cv[c * 8 + 0] = bf16_lo(kvv[0]); cv[c * 8 + 1] = bf16_hi(kvv[0]);
-                  cv[c * 8 + 2] = bf16_lo(kvv[1]); cv[c * 8 + 3] = bf16_hi(kvv[1]);
-                  cv[c * 8 + 4] = bf16_lo(kvv[2]); cv[c * 8 + 5] = bf16_hi(kvv[2]);
-                  cv[c * 8 + 6] = bf16_lo(kvv[3]); cv[c * 8 + 7] = bf16_hi(kvv[3]);
-#pragma unroll
-                  for (int u = 0; u < 8; ++u) dot += ql[c * 8 + u] * cv[c * 8 + u];
-                }
-                const sycl::vec<uint32_t, 2> krv =
-                    *reinterpret_cast<const sycl::vec<uint32_t, 2> *>(kv + 512 + lane * 4);
-                dot += qr0 * bf16_lo(krv[0]) + qr1 * bf16_hi(krv[0]) + qr2 * bf16_lo(krv[1]) + qr3 * bf16_hi(krv[1]);
-              } else if (kv_mode == 0) {
-                const size_t row_idx = static_cast<size_t>(slot) * static_cast<size_t>(max_ctx) + static_cast<size_t>(t);
-                const float sc = dsa_kv_s_f32[row_idx];
-                const int8_t *kv = dsa_kv_i8 + row_idx * 576u;
-#pragma unroll
-                for (int c = 0; c < 4; ++c) {
-                  const sycl::vec<int8_t, 8> kv8 =
-                      *reinterpret_cast<const sycl::vec<int8_t, 8> *>(kv + c * 128 + lane * 8);
-#pragma unroll
-                  for (int u = 0; u < 8; ++u) {
-                    const float v = static_cast<float>(kv8[u]) * sc;
-                    cv[c * 8 + u] = v;
-                    dot += ql[c * 8 + u] * v;
-                  }
-                }
-                const sycl::vec<int8_t, 4> kr4 =
-                    *reinterpret_cast<const sycl::vec<int8_t, 4> *>(kv + 512 + lane * 4);
-                dot += (qr0 * static_cast<float>(kr4[0]) + qr1 * static_cast<float>(kr4[1]) +
-                        qr2 * static_cast<float>(kr4[2]) + qr3 * static_cast<float>(kr4[3])) * sc;
-              } else {
-                const size_t row_idx = static_cast<size_t>(slot) * static_cast<size_t>(max_ctx) + static_cast<size_t>(t);
-                const uint8_t *kv = dsa_kv_i4 + row_idx * 288u;
-                const uint16_t *ks = dsa_kv_i4_s + row_idx * 18u;
-#pragma unroll
-                for (int c = 0; c < 4; ++c) {
-                  const int base_ch = c * 128 + lane * 8;
-                  const float sc = sycl::bit_cast<float>(static_cast<uint32_t>(ks[base_ch >> 5]) << 16);
-                  const uint32_t pk4 = *reinterpret_cast<const uint32_t *>(kv + (base_ch >> 1));
-#pragma unroll
-                  for (int u = 0; u < 8; ++u) {
-                    const int nib = static_cast<int>((pk4 >> (u * 4)) & 0xFu) - 8;
-                    const float v = static_cast<float>(nib) * sc;
-                    cv[c * 8 + u] = v;
-                    dot += ql[c * 8 + u] * v;
-                  }
-                }
-                const int r_ch = 512 + lane * 4;
-                const float rsc = sycl::bit_cast<float>(static_cast<uint32_t>(ks[r_ch >> 5]) << 16);
-                const uint8_t b0 = kv[r_ch >> 1], b1 = kv[(r_ch >> 1) + 1];
-                dot += (qr0 * static_cast<float>(static_cast<int>(b0 & 0xFu) - 8) +
-                        qr1 * static_cast<float>(static_cast<int>((b0 >> 4) & 0xFu) - 8) +
-                        qr2 * static_cast<float>(static_cast<int>(b1 & 0xFu) - 8) +
-                        qr3 * static_cast<float>(static_cast<int>((b1 >> 4) & 0xFu) - 8)) * rsc;
-              }
-
-              const float tot_dot = sycl::reduce_over_group(sg, dot, sycl::plus<float>());
-              const float score = tot_dot * scale;
-              const float m_new = sycl::fmax(m_val, score);
-              const float alpha = sycl::exp(m_val - m_new);
-              const float p = sycl::exp(score - m_new);
-              l_val = l_val * alpha + p;
-#pragma unroll
-              for (int i = 0; i < 32; ++i) acc[i] = acc[i] * alpha + p * cv[i];
-              m_val = m_new;
-            }
-
-            const float inv_l = 1.0f / l_val;
-            bf16 *out = o_latent_512 + rh * 512u;
-#pragma unroll
-            for (int c = 0; c < 4; ++c) {
-#pragma unroll
-              for (int u = 0; u < 8; ++u) out[c * 128 + lane * 8 + u] = bf16(acc[c * 8 + u] * inv_l);
-            }
-          });
-    });
+    mla_attend(q, rows, n_heads, q_abs_576, sinks_local, slot_ids, positions,
+               MlaCache{is_swa, swa_window, swa_ring_cap, max_ctx, kv_mode, swa_kv_bf16, dsa_kv_i8, dsa_kv_s_f32, dsa_kv_i4,
+                        dsa_kv_i4_s, sparse_indices, sparse_k},
+               o_latent_512);
     return;
   }
 
