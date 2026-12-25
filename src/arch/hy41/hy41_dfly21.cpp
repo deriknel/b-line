@@ -425,6 +425,7 @@ class DflyProjVGateFastK;
 class DflyRingAppendK;
 class DflyRopeMetaK;
 class DflyAbsorbedAttnRingK;
+class DflyAbsorbedAttnMergeK;
 class DflyMtpCatNormK;
 class DflyMtpScatterK;
 class DflyLcCatNormK;
@@ -856,80 +857,126 @@ void gpu_rope_and_pack_draft_meta(sycl::queue &q, int B, int n_heads, int qk_nop
   });
 }
 
-// Graph-capturable O(1) resident Card-0 BF16 KV ring absorbed MLA attention (16 sinks + recent <= ring_cap-24)!
+// Graph-capturable O(1) resident Card-0 BF16 KV ring absorbed MLA attention (16 sinks + recent <= ring_cap-margin)!
+// Split the ring into kRingSplits parts across sub-groups with 16-byte coalesced BF16 loads, then merge [m, l, acc512].
+constexpr int kRingSplits = 16;
+constexpr size_t kRingPart = 2 + 512;
+
 void gpu_absorbed_mla_attn_ring_bf16(sycl::queue &q, int B, int n_heads, int kv_lora, int qk_rope,
                                      int layer_idx, int ring_cap, bool causal, float scale,
                                      const int32_t *d_meta, const float *q_abs, const bf16 *d_ring_all,
-                                     const float *draft_lat, const float *sinks, float *lat_out) {
-  if (kv_lora != 512) dfail("gpu_absorbed_mla_attn_ring_bf16 requires kv_lora == 512");
-  const int lat_dim = kv_lora + qk_rope;
+                                     const float *draft_lat, const float *sinks, float *d_part, float *lat_out) {
+  if (kv_lora != 512 || qk_rope != 64) dfail("gpu_absorbed_mla_attn_ring_bf16 requires kv_lora == 512, qk_rope == 64");
+  constexpr int kLat = 576;
   const int sink = Hy41Dfly21Drafter::kRingSink;
   const int win = ring_cap - sink;
   const int max_active = ring_cap - Hy41Dfly21Drafter::kRingMargin;
   constexpr int L = 16;
-  constexpr int kBhPerWg = 8;
-  constexpr size_t kWg = L * kBhPerWg;
-  const size_t n_bh = static_cast<size_t>(B) * n_heads;
-  const size_t n_wgs = (n_bh + kBhPerWg - 1) / kBhPerWg;
+  constexpr size_t kWg = L * 4;
+  const size_t n_bh = static_cast<size_t>(B) * static_cast<size_t>(n_heads);
+  if ((n_bh * kRingSplits) % 4u != 0u) dfail("gpu_absorbed_mla_attn_ring_bf16 requires (B * n_heads * kRingSplits) % 4 == 0");
   q.parallel_for<DflyAbsorbedAttnRingK>(
-      sycl::nd_range<1>(n_wgs * kWg, kWg),
+      sycl::nd_range<1>(n_bh * kRingSplits * L, kWg),
       [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-        const size_t bh = it.get_global_id(0) / L;
+        const size_t task = it.get_global_id(0) / L;
         const int lane = static_cast<int>(it.get_global_id(0)) & (L - 1);
+        const int sp = static_cast<int>(task % kRingSplits);
+        const size_t bh = task / kRingSplits;
         auto sg = it.get_sub_group();
-        if (bh >= n_bh) return;
         const int ctx_len = d_meta[1];
         const int slot = d_meta[2];
         const int n_ctx = (ctx_len <= max_active) ? ctx_len : max_active;
         const int recent_start = ctx_len - (max_active - sink);
         const bf16 *ring_layer = d_ring_all + (static_cast<size_t>(slot) * 5u + static_cast<size_t>(layer_idx)) *
-                                                  static_cast<size_t>(ring_cap) * static_cast<size_t>(lat_dim);
-
+                                                  static_cast<size_t>(ring_cap) * kLat;
         const int b = static_cast<int>(bh / static_cast<size_t>(n_heads));
         const int h = static_cast<int>(bh - static_cast<size_t>(b) * static_cast<size_t>(n_heads));
-        const float *qrow = q_abs + bh * static_cast<size_t>(lat_dim);
 
-        float m_run = sinks[h];
-        float l_run = 1.0f;
-        float acc[32];
-        for (int i = 0; i < 32; ++i) acc[i] = 0.0f;
+        // Lane k holds latent channels c*128 + k*8 + (0..7), c < 4, and rope channels 512 + k*4 + (0..3).
+        const float *qrow = q_abs + bh * kLat;
+        float ql[32], qr[4], acc[32];
+        for (int i = 0; i < 32; ++i) {
+          ql[i] = qrow[(i >> 3) * 128 + lane * 8 + (i & 7)];
+          acc[i] = 0.0f;
+        }
+        for (int i = 0; i < 4; ++i) qr[i] = qrow[512 + lane * 4 + i];
+        float m_run = (sp == 0) ? sinks[h] : -1e30f;
+        float l_run = (sp == 0) ? 1.0f : 0.0f;
 
-        const int draft_end = causal ? (b + 1) : B;
-        const int total_k = n_ctx + draft_end;
-        for (int ki = 0; ki < total_k; ++ki) {
+        const int total_k = n_ctx + (causal ? (b + 1) : B);
+        const int k1 = total_k * (sp + 1) / kRingSplits;
+        for (int ki = total_k * sp / kRingSplits; ki < k1; ++ki) {
           float dot = 0.0f;
           if (ki < n_ctx) {
             const int p = (ctx_len <= max_active || ki < sink) ? ki : (recent_start + (ki - sink));
             const int ridx = (p < sink) ? p : (sink + ((p - sink) % win));
-            const bf16 *krow = ring_layer + static_cast<size_t>(ridx) * static_cast<size_t>(lat_dim);
-            for (int d = lane; d < lat_dim; d += L) dot += qrow[d] * static_cast<float>(krow[d]);
+            const bf16 *krow = ring_layer + static_cast<size_t>(ridx) * kLat;
+            // Pack BF16 pairs in 16 uint32 registers (16 GRFs vs 32 GRFs -> zero BMG register spills, 1 load/token!)
+            uint32_t vp[16];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+              const auto w = *reinterpret_cast<const sycl::vec<uint32_t, 4> *>(krow + c * 128 + lane * 8);
+#pragma unroll
+              for (int u = 0; u < 4; ++u) {
+                const uint32_t wu = w[u];
+                vp[c * 4 + u] = wu;
+                dot += ql[c * 8 + u * 2] * sycl::bit_cast<float>(wu << 16) +
+                       ql[c * 8 + u * 2 + 1] * sycl::bit_cast<float>(wu & 0xFFFF0000u);
+              }
+            }
+            const auto wr = *reinterpret_cast<const sycl::vec<uint32_t, 2> *>(krow + 512 + lane * 4);
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+              dot += qr[u * 2] * sycl::bit_cast<float>(static_cast<uint32_t>(wr[u]) << 16) +
+                     qr[u * 2 + 1] * sycl::bit_cast<float>(static_cast<uint32_t>(wr[u]) & 0xFFFF0000u);
+            }
             const float sc = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * scale;
             const float m_new = sycl::fmax(m_run, sc);
-            const float alpha = sycl::native::exp(m_run - m_new);
-            const float pv = sycl::native::exp(sc - m_new);
+            const float alpha = sycl::exp(m_run - m_new), pv = sycl::exp(sc - m_new);
             l_run = l_run * alpha + pv;
             m_run = m_new;
-            for (int i = 0; i < 32; ++i) {
-              acc[i] = acc[i] * alpha + pv * static_cast<float>(krow[i * L + lane]);
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+              const uint32_t wu = vp[i];
+              acc[i * 2] = acc[i * 2] * alpha + pv * sycl::bit_cast<float>(wu << 16);
+              acc[i * 2 + 1] = acc[i * 2 + 1] * alpha + pv * sycl::bit_cast<float>(wu & 0xFFFF0000u);
             }
           } else {
-            const float *krow = draft_lat + static_cast<size_t>(ki - n_ctx) * static_cast<size_t>(lat_dim);
-            for (int d = lane; d < lat_dim; d += L) dot += qrow[d] * krow[d];
+            const float *krow = draft_lat + static_cast<size_t>(ki - n_ctx) * kLat;
+#pragma unroll
+            for (int i = 0; i < 32; ++i) dot += ql[i] * krow[(i >> 3) * 128 + lane * 8 + (i & 7)];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) dot += qr[i] * krow[512 + lane * 4 + i];
             const float sc = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * scale;
             const float m_new = sycl::fmax(m_run, sc);
-            const float alpha = sycl::native::exp(m_run - m_new);
-            const float pv = sycl::native::exp(sc - m_new);
+            const float alpha = sycl::exp(m_run - m_new), pv = sycl::exp(sc - m_new);
             l_run = l_run * alpha + pv;
             m_run = m_new;
-            for (int i = 0; i < 32; ++i) {
-              acc[i] = acc[i] * alpha + pv * krow[i * L + lane];
-            }
+#pragma unroll
+            for (int i = 0; i < 32; ++i) acc[i] = acc[i] * alpha + pv * krow[(i >> 3) * 128 + lane * 8 + (i & 7)];
           }
         }
-        const float inv_l = 1.0f / (l_run + 1e-30f);
-        float *orow = lat_out + bh * static_cast<size_t>(kv_lora);
-        for (int i = 0; i < 32; ++i) orow[i * L + lane] = acc[i] * inv_l;
+        float *part = d_part + task * kRingPart;
+        if (lane == 0) {
+          part[0] = m_run;
+          part[1] = l_run;
+        }
+        for (int i = 0; i < 32; ++i) part[2 + (i >> 3) * 128 + lane * 8 + (i & 7)] = acc[i];
       });
+  q.parallel_for<DflyAbsorbedAttnMergeK>(sycl::range<1>(n_bh * 512u), [=](sycl::id<1> id) {
+    const size_t bh = id[0] >> 9, d = id[0] & 511u;
+    const float *part = d_part + bh * kRingSplits * kRingPart;
+    float m = part[0];
+    for (int s = 1; s < kRingSplits; ++s) m = sycl::fmax(m, part[s * kRingPart]);
+    float l = 0.0f, a = 0.0f;
+    for (int s = 0; s < kRingSplits; ++s) {
+      const float *ps = part + s * kRingPart;
+      const float w = sycl::exp(ps[0] - m);
+      l += w * ps[1];
+      a += w * ps[2 + d];
+    }
+    lat_out[id[0]] = a / l;
+  });
 }
 
 // GPU MTP fuse012 prep: RMSNorm(anchor_emb_bf16, enorm) || RMSNorm(h_tgt_bf16, hnorm) -> cat_eh [2*H]
@@ -2108,6 +2155,7 @@ struct Hy41Dfly21Drafter::Impl {
   int ring_slots = 0;
   int ring_cap = 0;
   bf16 *d_ring_all = nullptr;
+  float *d_ring_part = nullptr;  // [block_size * num_heads * kRingSplits, kRingPart]
   int32_t *d_meta = nullptr;           // [4]: {block_pos0, ctx_len, slot, 0}
   bf16 *d_anchor_emb = nullptr;        // [H]
   bf16 *d_mask_emb = nullptr;          // [H]
@@ -2889,7 +2937,7 @@ struct Hy41Dfly21Drafter::Impl {
   }
 
   void enqueue_resident_trunk_and_lm(int lm_rows) {
-    const int B = cfg.block_size;
+    const int B = cfg.attn_causal ? lm_rows : cfg.block_size;  // causal: draft k reads rows 0..k; trailing rows are unread
     const int H = cfg.hidden_size;
     const int I = cfg.intermediate_size;
     const int nh = cfg.num_heads;
@@ -2933,7 +2981,7 @@ struct Hy41Dfly21Drafter::Impl {
 
       gpu_absorb_q_fast(*gpu_q, B, nh, qkn, qkr, kvl, d_q, L.d_wkc_t, d_q_abs);
       gpu_absorbed_mla_attn_ring_bf16(*gpu_q, B, nh, kvl, qkr, l, ring_cap, cfg.attn_causal, attn_scale,
-                                      d_meta, d_q_abs, d_ring_all, d_lat_d, L.d_sinks, d_lat_out);
+                                      d_meta, d_q_abs, d_ring_all, d_lat_d, L.d_sinks, d_ring_part, d_lat_out);
       gpu_proj_v_gate_fast(*gpu_q, B, nh, qkn, vd, kvl, d_lat_out, L.kv_b_proj.d_w, d_gate, d_attn_o);
       lin_fp8(B, L.o_proj, d_attn_o, d_o, true);
       gpu_rmsnorm(*gpu_q, d_o, L.d_post_proj_norm, B, H, cfg.rms_norm_eps, d_on);
@@ -3349,6 +3397,8 @@ void Hy41Dfly21Drafter::init_gpu_kv_ring(int slots, int ring_cap) {
   const size_t total = static_cast<size_t>(slots) * 5u * static_cast<size_t>(ring_cap) *
                        static_cast<size_t>(impl_->cfg.latent_dim());
   impl_->d_ring_all = impl_->alloc_gpu<bf16>(total);
+  impl_->d_ring_part = impl_->alloc_gpu<float>(static_cast<size_t>(impl_->cfg.block_size) * static_cast<size_t>(impl_->cfg.num_heads) *
+                                               kRingSplits * kRingPart);
   impl_->gpu_q->memset(impl_->d_ring_all, 0, total * sizeof(bf16)).wait();
 }
 
