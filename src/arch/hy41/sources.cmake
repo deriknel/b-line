@@ -19,5 +19,5 @@ xenithium_arch_sources(hy41
 )
 set_source_files_properties(
   ${CMAKE_CURRENT_LIST_DIR}/hy41_cpu_moe.cpp
-  PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma"
+  PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c"
 )

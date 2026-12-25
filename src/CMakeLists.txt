@@ -102,7 +102,7 @@ target_link_libraries(xenithium_hy41_dfly21 PUBLIC xenithium_rt xenithium_model 
 
 add_library(xenithium_hy41_cpu_moe STATIC arch/hy41/hy41_cpu_moe.cpp)
 target_include_directories(xenithium_hy41_cpu_moe PUBLIC ${PROJECT_SOURCE_DIR}/include)
-target_compile_options(xenithium_hy41_cpu_moe PRIVATE -mavx2 -mfma)
+target_compile_options(xenithium_hy41_cpu_moe PRIVATE -mavx2 -mfma -mf16c)
 target_link_libraries(xenithium_hy41_cpu_moe PUBLIC Threads::Threads)
 
 add_library(xenithium_hadamard STATIC kernels/gemm/hadamard.cpp)

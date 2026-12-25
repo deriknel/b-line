@@ -6,6 +6,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #include <stdexcept>
 #include <string>
 
@@ -73,11 +76,71 @@ inline uint16_t f32_to_bf16_rne(float f) {
 }
 }  // namespace hadamard_detail
 
+#if defined(__AVX2__)
+// In-register 8-wide FWHT stages h=1, 2, 4 on a single YMM vector (zero memory traffic).
+inline __m256 hadamard_wht8_avx2(__m256 v) {
+  const __m256 sign1 = _mm256_setr_ps(1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f);
+  v = _mm256_add_ps(_mm256_mul_ps(v, sign1), _mm256_permute_ps(v, 0xB1));
+  const __m256 sign2 = _mm256_setr_ps(1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, -1.0f, -1.0f);
+  v = _mm256_add_ps(_mm256_mul_ps(v, sign2), _mm256_permute_ps(v, 0x4E));
+  const __m256 lo = _mm256_permute2f128_ps(v, v, 0x00);
+  const __m256 hi = _mm256_permute2f128_ps(v, v, 0x11);
+  const __m256 sign4 = _mm256_setr_ps(1.0f, 1.0f, 1.0f, 1.0f, -1.0f, -1.0f, -1.0f, -1.0f);
+  return _mm256_add_ps(lo, _mm256_mul_ps(hi, sign4));
+}
+
+inline void hadamard_block128_f32_avx2(float *x, float scale) {
+  __m256 v[16];
+  for (int k = 0; k < 16; ++k) v[k] = hadamard_wht8_avx2(_mm256_loadu_ps(x + k * 8));
+  for (int k = 0; k < 16; k += 2) {
+    const __m256 a = v[k], c = v[k + 1];
+    v[k] = _mm256_add_ps(a, c);
+    v[k + 1] = _mm256_sub_ps(a, c);
+  }
+  for (int k = 0; k < 16; k += 4) {
+    for (int j = 0; j < 2; ++j) {
+      const __m256 a = v[k + j], c = v[k + j + 2];
+      v[k + j] = _mm256_add_ps(a, c);
+      v[k + j + 2] = _mm256_sub_ps(a, c);
+    }
+  }
+  for (int k = 0; k < 16; k += 8) {
+    for (int j = 0; j < 4; ++j) {
+      const __m256 a = v[k + j], c = v[k + j + 4];
+      v[k + j] = _mm256_add_ps(a, c);
+      v[k + j + 4] = _mm256_sub_ps(a, c);
+    }
+  }
+  const __m256 vs = _mm256_set1_ps(scale);
+  for (int j = 0; j < 8; ++j) {
+    const __m256 a = v[j], c = v[j + 8];
+    _mm256_storeu_ps(x + j * 8, _mm256_mul_ps(_mm256_add_ps(a, c), vs));
+    _mm256_storeu_ps(x + (j + 8) * 8, _mm256_mul_ps(_mm256_sub_ps(a, c), vs));
+  }
+}
+#endif
+
 // In-place normalized Sylvester Walsh-Hadamard transform on a single B-element block (B = 128 or 256).
 inline void hadamard_block_f32_inplace(float *x, int block_size) {
   if (block_size != 128 && block_size != 256) {
     throw std::invalid_argument("hadamard_block_f32_inplace: block_size must be 128 or 256");
   }
+#if defined(__AVX2__)
+  if (block_size == 128) {
+    hadamard_block128_f32_avx2(x, 0.08838834764831845f);
+    return;
+  }
+  hadamard_block128_f32_avx2(x, 1.0f);
+  hadamard_block128_f32_avx2(x + 128, 1.0f);
+  const __m256 vs = _mm256_set1_ps(0.0625f);
+  for (int j = 0; j < 128; j += 8) {
+    const __m256 a = _mm256_loadu_ps(x + j);
+    const __m256 c = _mm256_loadu_ps(x + 128 + j);
+    _mm256_storeu_ps(x + j, _mm256_mul_ps(_mm256_add_ps(a, c), vs));
+    _mm256_storeu_ps(x + 128 + j, _mm256_mul_ps(_mm256_sub_ps(a, c), vs));
+  }
+  return;
+#else
   for (int h = 1; h < block_size; h <<= 1) {
     for (int i = 0; i < block_size; i += 2 * h) {
       for (int j = 0; j < h; ++j) {
@@ -90,6 +153,7 @@ inline void hadamard_block_f32_inplace(float *x, int block_size) {
   }
   const float inv_sqrt = (block_size == 128) ? 0.08838834764831845f : 0.0625f;
   for (int i = 0; i < block_size; ++i) x[i] *= inv_sqrt;
+#endif
 }
 
 // Batched host FP32 block Walsh-Hadamard transform (in-place or out-of-place).
@@ -145,9 +209,34 @@ inline void hadamard_transform_bf16_host(const uint16_t *src, uint16_t *dst, int
     for (int b = 0; b < nb; ++b) {
       const uint16_t *sb = sr + b * block_size;
       uint16_t *db = dr + b * block_size;
+#if defined(__AVX2__)
+      for (int i = 0; i < block_size; i += 8) {
+        const __m128i h16 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(sb + i));
+        _mm256_storeu_ps(buf + i, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h16), 16)));
+      }
+      hadamard_block_f32_inplace(buf, block_size);
+      const __m256i v_7fff = _mm256_set1_epi32(0x7FFF);
+      const __m256i v_one = _mm256_set1_epi32(1);
+      const __m256i v_abs = _mm256_set1_epi32(0x7FFFFFFF);
+      const __m256i v_inf = _mm256_set1_epi32(0x7F800000);
+      const __m256i v_qnan = _mm256_set1_epi32(0x7FC0);
+      for (int i = 0; i < block_size; i += 16) {
+        const __m256i u0 = _mm256_castps_si256(_mm256_loadu_ps(buf + i));
+        const __m256i u1 = _mm256_castps_si256(_mm256_loadu_ps(buf + i + 8));
+        const __m256i nan0 = _mm256_cmpgt_epi32(_mm256_and_si256(u0, v_abs), v_inf);
+        const __m256i nan1 = _mm256_cmpgt_epi32(_mm256_and_si256(u1, v_abs), v_inf);
+        const __m256i r0 = _mm256_srli_epi32(_mm256_add_epi32(u0, _mm256_add_epi32(v_7fff, _mm256_and_si256(_mm256_srli_epi32(u0, 16), v_one))), 16);
+        const __m256i r1 = _mm256_srli_epi32(_mm256_add_epi32(u1, _mm256_add_epi32(v_7fff, _mm256_and_si256(_mm256_srli_epi32(u1, 16), v_one))), 16);
+        const __m256i b0 = _mm256_blendv_epi8(r0, v_qnan, nan0);
+        const __m256i b1 = _mm256_blendv_epi8(r1, v_qnan, nan1);
+        const __m256i pk = _mm256_permute4x64_epi64(_mm256_packus_epi32(b0, b1), 0xD8);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(db + i), pk);
+      }
+#else
       for (int i = 0; i < block_size; ++i) buf[i] = hadamard_detail::bf16_to_f32(sb[i]);
       hadamard_block_f32_inplace(buf, block_size);
       for (int i = 0; i < block_size; ++i) db[i] = hadamard_detail::f32_to_bf16_rne(buf[i]);
+#endif
     }
   }
 }

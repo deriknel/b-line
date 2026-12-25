@@ -42,52 +42,65 @@ template <typename T, int B>
 sycl::event launch_wht_esimd(sycl::queue &q, const T *src, T *dst, int rows, int dim,
                              int ld_src, int ld_dst, const sycl::event *dep) {
   static_assert(B == 128 || B == 256, "B must be 128 or 256");
-  constexpr int kItems = B / 64;                          // 2 for B=128, 4 for B=256
-  constexpr uint32_t kSlmBytes = (B == 128) ? 512u : 2048u;  // ping-pong SLM for B=256 (2 barriers total)
   const int nb = dim / B;
   const size_t total_blocks = static_cast<size_t>(rows) * static_cast<size_t>(nb);
   const HadamardArgs<T> a{src, dst, rows, dim, ld_src, ld_dst, nb};
 
-  return q.submit([&](sycl::handler &h) {
-    if (dep && !q.is_in_order()) h.depends_on(*dep);
-    h.parallel_for<HadamardWhtK<T, B>>(
-        sycl::nd_range<1>(sycl::range<1>(total_blocks * static_cast<size_t>(kItems)),
-                          sycl::range<1>(static_cast<size_t>(kItems))),
-        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-          esimd::slm_init(kSlmBytes);
-          const size_t blk_id = it.get_group(0);
-          const uint32_t t = static_cast<uint32_t>(it.get_local_id(0));
-          const size_t r = blk_id / static_cast<size_t>(a.nb);
-          const size_t b = blk_id - r * static_cast<size_t>(a.nb);
-
-          const T *sp = a.src + r * static_cast<size_t>(a.ld_src) + b * static_cast<size_t>(B) + static_cast<size_t>(t) * 64u;
-          esimd::simd<float, 64> v = esimd::block_load<T, 64>(sp);
-
-          // Stages h = 1, 2, 4, 8, 16, 32 in registers (~8 GRF peak)
-          wht_stage_64<1>(v);
-
-          // Stage h = 64 (and h = 128 for B=256) in SLM; guarantees race-free in-place (src == dst)
-          esimd::slm_block_store<float, 64>(t * 256u, v);
-          esimd::barrier();
-
-          if constexpr (B == 128) {
-            const esimd::simd<float, 64> p = esimd::slm_block_load<float, 64>((t ^ 1u) * 256u);
-            v = (t == 0u) ? (v + p) : (p - v);
-            v *= 0.08838834764831845f;  // 1 / sqrt(128)
-          } else {
+  if constexpr (B == 128) {
+    // 1-thread pure-register H128: ZERO SLM, ZERO barriers, ~16 GRF on BMG 128-GRF, race-free in-place!
+    constexpr size_t kWg = 16u;
+    const size_t g_sz = ((total_blocks + kWg - 1u) / kWg) * kWg;
+    return q.submit([&](sycl::handler &h) {
+      if (dep && !q.is_in_order()) h.depends_on(*dep);
+      h.parallel_for<HadamardWhtK<T, 128>>(
+          sycl::nd_range<1>(sycl::range<1>(g_sz), sycl::range<1>(kWg)),
+          [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            const size_t blk_id = it.get_global_id(0);
+            const size_t total = static_cast<size_t>(a.rows) * static_cast<size_t>(a.nb);
+            if (blk_id >= total) return;
+            const size_t r = blk_id / static_cast<size_t>(a.nb);
+            const size_t b = blk_id - r * static_cast<size_t>(a.nb);
+            const T *sp = a.src + r * static_cast<size_t>(a.ld_src) + b * 128u;
+            esimd::simd<float, 64> v0 = esimd::block_load<T, 64>(sp);
+            esimd::simd<float, 64> v1 = esimd::block_load<T, 64>(sp + 64u);
+            wht_stage_64<1>(v0);
+            wht_stage_64<1>(v1);
+            T *dp = a.dst + r * static_cast<size_t>(a.ld_dst) + b * 128u;
+            esimd::block_store<T, 64>(dp, esimd::simd<T, 64>((v0 + v1) * 0.08838834764831845f));
+            esimd::block_store<T, 64>(dp + 64u, esimd::simd<T, 64>((v0 - v1) * 0.08838834764831845f));
+          });
+    });
+  } else {
+    constexpr int kItems = 4;
+    constexpr uint32_t kSlmBytes = 2048u;
+    return q.submit([&](sycl::handler &h) {
+      if (dep && !q.is_in_order()) h.depends_on(*dep);
+      h.parallel_for<HadamardWhtK<T, 256>>(
+          sycl::nd_range<1>(sycl::range<1>(total_blocks * static_cast<size_t>(kItems)),
+                            sycl::range<1>(static_cast<size_t>(kItems))),
+          [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            esimd::slm_init(kSlmBytes);
+            const size_t blk_id = it.get_group(0);
+            const uint32_t t = static_cast<uint32_t>(it.get_local_id(0));
+            const size_t r = blk_id / static_cast<size_t>(a.nb);
+            const size_t b = blk_id - r * static_cast<size_t>(a.nb);
+            const T *sp = a.src + r * static_cast<size_t>(a.ld_src) + b * 256u + static_cast<size_t>(t) * 64u;
+            esimd::simd<float, 64> v = esimd::block_load<T, 64>(sp);
+            wht_stage_64<1>(v);
+            esimd::slm_block_store<float, 64>(t * 256u, v);
+            esimd::barrier();
             const esimd::simd<float, 64> p1 = esimd::slm_block_load<float, 64>((t ^ 1u) * 256u);
             v = ((t & 1u) == 0u) ? (v + p1) : (p1 - v);
             esimd::slm_block_store<float, 64>(1024u + t * 256u, v);
             esimd::barrier();
             const esimd::simd<float, 64> p2 = esimd::slm_block_load<float, 64>(1024u + (t ^ 2u) * 256u);
             v = ((t & 2u) == 0u) ? (v + p2) : (p2 - v);
-            v *= 0.0625f;  // 1 / sqrt(256) = 1/16 exact
-          }
-
-          T *dp = a.dst + r * static_cast<size_t>(a.ld_dst) + b * static_cast<size_t>(B) + static_cast<size_t>(t) * 64u;
-          esimd::block_store<T, 64>(dp, esimd::simd<T, 64>(v));
-        });
-  });
+            v *= 0.0625f;
+            T *dp = a.dst + r * static_cast<size_t>(a.ld_dst) + b * 256u + static_cast<size_t>(t) * 64u;
+            esimd::block_store<T, 64>(dp, esimd::simd<T, 64>(v));
+          });
+    });
+  }
 }
 
 template <typename T>

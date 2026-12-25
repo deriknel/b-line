@@ -139,19 +139,11 @@ int auto_hot_experts_per_layer(const Config &cfg, int tp, int slots, int max_ctx
   const size_t base_dense_iq = use_dense_i8 ? static_cast<size_t>(1.30e9 + 6.00e9 / tp)
                                             : static_cast<size_t>(2.85e9 + 7.10e9 / tp);
   const size_t dense_est = (base_dense_iq > dq_save_est) ? (base_dense_iq - dq_save_est) : base_dense_iq;
-  // Keep base_res_iq >= 550 MiB (covers mr=512 scratch + 72 MiB moe_act/part + 16 MiB mla_split + logits_rows);
-  // on TP=1 with large prefill chunks (mr >= 512), reserve 896 MiB NEO L0 residency headroom (prevents CSR::makeResident OOM)
-  // while keeping TP > 1 at 384 MiB so 2x B60 pure-VRAM auto-fit stays untouched.
-  const size_t base_res_iq = size_t{550} * 1024 * 1024;
-  const size_t scratch_res = base_res_iq + extra_mr_scratch;
-  const size_t non_exp_est = dense_est + dsa_kv + swa_kv + extra_res + scratch_res;
-  const size_t neo_headroom = (tp == 1) ? (size_t{896} * 1024 * 1024) : (size_t{384} * 1024 * 1024);
-  const size_t usable =
-      (card_vram_bytes > size_t{2} * 1024 * 1024 * 1024) ? (card_vram_bytes - neo_headroom) : card_vram_bytes;
-  if (usable <= non_exp_est || bytes_per_e_all_layers == 0) return 0;
-  const size_t avail_for_exp = usable - non_exp_est;
-  const int fit = static_cast<int>(avail_for_exp / bytes_per_e_all_layers);
-  return std::clamp(fit, 0, e_local);
+  return hy41_compute_iq_hot_experts(
+      tp, e_local, slots, max_ctx, model::hy41_dsa_kernel_kv_mode(kv_mode),
+      cfg.n_dsa_layers(), cfg.n_swa_layers(), max_h,
+      cfg.kv_lora_rank, cfg.qk_rope_head_dim, swa_ring_cap,
+      mr_batch, card_vram_bytes, extra_reserve_gib, dense_est, bytes_per_e_all_layers);
 }
 
 std::string resolve_dfly_dir(const std::string &model_dir, const std::string &explicit_dir) {
@@ -550,6 +542,9 @@ struct Model::Impl {
   std::vector<Hy41Int4PrefillJob> pf16_jobs_buf;
   std::vector<Hy41Int4Prefill32Job> pf32_jobs_buf;
   std::vector<Hy41IqPrefill32Job> pf_iq32_jobs_buf;
+  std::vector<Hy41CpuExpertJob> pf_cpu_jobs_buf;
+  std::vector<Hy41IqBatchedJob> pf_iq_jobs_buf;
+  std::vector<Hy41Int4BatchedJob> pf_i4_jobs_buf;
 
   int logits_rows = 32;
   int last_rows = 0;
@@ -644,8 +639,13 @@ struct Model::Impl {
     }
     const bool dfly_gpu = !dfly_path.empty() && !opt.drafter_cpu && !env_flag_on("XEN_HY41_DFLY_CPU", false);
     const double dfly_gib = dfly_gpu ? (opt.drafter_int4 ? 0.95 : 1.35) : 0.0;  // card 0; vision tower lives on last card
+    const char *v2_env_plan = std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2");
+    const bool is_l0_v1_plan = (v2_env_plan != nullptr && std::string_view(v2_env_plan) == "0");
+    const bool plan_tp1_graphs = (tp == 1) && opt.graphs && !is_l0_v1_plan && env_flag_on("XEN_HY41_GRAPHS", true);
+    const double graphs_gib = hy41_tp1_graphs_reserve_gib(tp, plan_tp1_graphs, dfly_gpu);
     const double total_reserve_gib =
-        opt.reserve_vram_gib + (tp > 1 ? std::max(dfly_gib, opt.vision_vram_gib) : dfly_gib + opt.vision_vram_gib);
+        opt.reserve_vram_gib + graphs_gib +
+        (tp > 1 ? std::max(dfly_gib, opt.vision_vram_gib) : dfly_gib + opt.vision_vram_gib);
 
     // Open checkpoint index first so we know whether this is Wave 1 INT4-Main or Wave 2 pure-VRAM IQ!
     const auto ck = model::Checkpoint::open(opt.model_dir);
@@ -1299,10 +1299,10 @@ struct Model::Impl {
     const size_t dn_sc_e = static_cast<size_t>(cfg.moe_hidden) * static_cast<size_t>(cfg.moe_intermediate / 128);
 
     const bool use_pf_pcie_stream = pf_pcie_stream_active && (rows >= pf_stream_min_rows);
-    // 1) Collect ALL cold-expert CPU jobs across all ranks (skipped when BCS PCIe prefill streaming handles cold experts!)
-    std::vector<Hy41CpuExpertJob> cpu_jobs;
+    // 1) Collect ALL cold-expert CPU jobs across all ranks (zero per-layer heap allocs!)
+    auto &cpu_jobs = pf_cpu_jobs_buf;
+    cpu_jobs.clear();
     if (cpu_moe && !use_pf_pcie_stream) {
-      cpu_jobs.reserve(64);
       for (int rank = 0; rank < tp; ++rank) {
         const auto &lw = cw[static_cast<size_t>(rank)].layers[static_cast<size_t>(lid)];
         for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
@@ -1548,10 +1548,10 @@ struct Model::Impl {
           }
           continue;
         }
-        std::vector<Hy41IqBatchedJob> iq_jobs;
-        std::vector<Hy41Int4BatchedJob> i4_jobs;
-        iq_jobs.reserve(64);
-        if (need_int4) i4_jobs.reserve(64);
+        auto &iq_jobs = pf_iq_jobs_buf;
+        auto &i4_jobs = pf_i4_jobs_buf;
+        iq_jobs.clear();
+        if (need_int4) i4_jobs.clear();
         for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
           const int slot = lw.local_to_slot[static_cast<size_t>(loc_e)];
           if (slot >= lw.hot_experts) continue;

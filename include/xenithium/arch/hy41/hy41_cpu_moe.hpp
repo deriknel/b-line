@@ -40,7 +40,7 @@ struct Hy41CpuExpertJob {
   // Optional Wave 2 raw GGML IQ pointers (active when gu_fmt/dn_fmt != 0/int4; matches Hy41MatrixFmt uint8_t values!)
   const uint8_t *gu_iq_raw = nullptr;
   const uint8_t *dn_iq_raw = nullptr;
-  uint8_t gu_fmt = 0;  // 0=int4, 1=iq2xxs, 3=iq2s, 4=iq3s
+  uint8_t gu_fmt = 0;  // 0=int4, 1=iq2xxs, 2=iq1s, 3=iq2s, 4=iq3s, 5=iq1m
   uint8_t dn_fmt = 0;
 };
 

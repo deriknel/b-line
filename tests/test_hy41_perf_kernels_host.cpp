@@ -744,8 +744,9 @@ void test_cpu_moe_iq_parity() {
       cj.gu_fmt = static_cast<uint8_t>(gf); cj.dn_fmt = static_cast<uint8_t>(df);
       cj.tok_pos = pos; cj.tok_w = wt; cj.n_tok = k;
 
-      std::vector<float> ref(R * H, 0.0f), got(R * H, 0.0f);
+      std::vector<float> ref(R * H, 0.0f), got(R * H, 0.0f), got_m1(R * H, 0.0f);
       hy41_moe_mixed_host_ref(R, H, I, 10.0f, gf, df, lat_in.data(), &rj, 1, ref.data(), true);
+      setenv("XEN_HY41_CPU_IQ_Q8", "0", 1);
       pool.execute(R, H, I, 10.0f, lat_in.data(), &cj, 1, got.data(), true);
       float max_err = 0.0f, max_ref = 1.0f;
       for (size_t i = 0; i < ref.size(); ++i) {
@@ -753,10 +754,40 @@ void test_cpu_moe_iq_parity() {
         max_ref = std::max(max_ref, std::fabs(ref[i]));
       }
       const float rel_err = max_err / max_ref;
-      char msg[160];
-      std::snprintf(msg, sizeof(msg), "CPU IQ(%s/%s) k=%d parity (abs=%.2e rel=%.2e)",
+      char msg[180];
+      std::snprintf(msg, sizeof(msg), "CPU IQ-FP32(%s/%s) k=%d parity (abs=%.2e rel=%.2e)",
                     hy41_matrix_fmt_name(gf), hy41_matrix_fmt_name(df), k, max_err, rel_err);
       check(rel_err < 1e-5f, msg);
+      for (const char *mode_s : {"1", "2"}) {
+        setenv("XEN_HY41_CPU_IQ_Q8", mode_s, 1);
+        pool.execute(R, H, I, 10.0f, lat_in.data(), &cj, 1, got.data(), true);
+        double dot = 0.0, nr = 0.0, ng = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+          dot += double(ref[i]) * double(got[i]);
+          nr += double(ref[i]) * double(ref[i]);
+          ng += double(got[i]) * double(got[i]);
+        }
+        const double cos_v = (nr > 0.0 && ng > 0.0) ? (dot / std::sqrt(nr * ng)) : 1.0;
+        std::snprintf(msg, sizeof(msg), "CPU IQ-Q8(m=%s %s/%s) k=%d cos=%.7f",
+                      mode_s, hy41_matrix_fmt_name(gf), hy41_matrix_fmt_name(df), k, cos_v);
+        check(cos_v > 0.9995, msg);
+        if (k == 4) {
+          std::fill(got_m1.begin(), got_m1.end(), 0.0f);
+          for (int ti = 0; ti < k; ++ti) {
+            Hy41CpuExpertJob cj1 = cj;
+            cj1.tok_pos = &pos[ti];
+            cj1.tok_w = &wt[ti];
+            cj1.n_tok = 1;
+            pool.execute(R, H, I, 10.0f, lat_in.data(), &cj1, 1, got_m1.data(), false);
+          }
+          float m1_diff = 0.0f;
+          for (size_t i = 0; i < got.size(); ++i) m1_diff = std::max(m1_diff, std::fabs(got[i] - got_m1[i]));
+          std::snprintf(msg, sizeof(msg), "CPU IQ-Q8(m=%s %s/%s) M=1==M=4 bit-exact (diff=%.2e)",
+                        mode_s, hy41_matrix_fmt_name(gf), hy41_matrix_fmt_name(df), m1_diff);
+          check(m1_diff == 0.0f, msg);
+        }
+      }
+      unsetenv("XEN_HY41_CPU_IQ_Q8");
     }
   }
   std::printf("[PASS] CPU AVX2 Wave 2 IQ3_S / IQ2_S / IQ2_XXS / Mixed parity verified (10/10)\n");
@@ -799,6 +830,53 @@ int main() {
   test_cpu_moe_iq_parity();
   bench_epyc_cold_moe();
   maybe_run_gpu_parity();
+    // 64-thread mixed-active-wave barrier stress test (alternates n_jobs=1..6 across all 3 Q8 modes!)
+  {
+    const int nt_stress = std::min<int>(64, std::max<int>(4, static_cast<int>(std::thread::hardware_concurrency() / 2u)));
+    Hy41CpuMoePool stress_pool(nt_stress);
+    const int H = 256, I = 256;
+    std::vector<uint8_t> gu_raw(static_cast<size_t>(2 * I) * 66u, 0u);
+    std::vector<uint8_t> dn_raw(static_cast<size_t>(H) * 66u, 0u);
+    for (size_t i = 0; i < gu_raw.size(); i += 66u) { gu_raw[i] = 0x00; gu_raw[i + 1] = 0x38; gu_raw[i + 2] = 0x55; }
+    for (size_t i = 0; i < dn_raw.size(); i += 66u) { dn_raw[i] = 0x00; dn_raw[i + 1] = 0x38; dn_raw[i + 2] = 0x33; }
+    std::vector<uint16_t> x_in(static_cast<size_t>(8 * H), 0x3F80u);
+    std::vector<float> y_ref(static_cast<size_t>(8 * H), 0.0f);
+    std::vector<float> y_cur(static_cast<size_t>(8 * H), 0.0f);
+    Hy41CpuExpertJob base_job{};
+    base_job.gu_iq_raw = gu_raw.data();
+    base_job.dn_iq_raw = dn_raw.data();
+    base_job.gu_fmt = 1;
+    base_job.dn_fmt = 1;
+    base_job.n_tok = 4;
+    const int32_t s_pos[4] = {0, 1, 2, 3};
+    const float s_w[4] = {0.25f, 0.25f, 0.25f, 0.25f};
+    base_job.tok_pos = s_pos;
+    base_job.tok_w = s_w;
+    bool stress_ok = true;
+    for (int mode = 0; mode <= 2; ++mode) {
+      char mbuf[4];
+      std::snprintf(mbuf, sizeof(mbuf), "%d", mode);
+      setenv("XEN_HY41_CPU_IQ_Q8", mbuf, 1);
+      stress_pool.execute(8, H, I, 0.0f, x_in.data(), &base_job, 1, y_ref.data(), true);
+      for (int iter = 0; iter < 40; ++iter) {
+        const int nj = 1 + (iter % 6);
+        std::vector<Hy41CpuExpertJob> js(static_cast<size_t>(nj), base_job);
+        stress_pool.execute(8, H, I, 0.0f, x_in.data(), js.data(), nj, y_cur.data(), true);
+        for (int c = 0; c < H; ++c) {
+          if (std::fabs(y_cur[static_cast<size_t>(c)] - static_cast<float>(nj) * y_ref[static_cast<size_t>(c)]) > 1e-3f) {
+            stress_ok = false;
+            break;
+          }
+        }
+        if (!stress_ok) break;
+      }
+      if (!stress_ok) break;
+    }
+    unsetenv("XEN_HY41_CPU_IQ_Q8");
+    check(stress_ok, "64-thread mixed-wave barrier stress test across Q8 modes 0/1/2 (120 waves)");
+    if (stress_ok) std::printf("[PASS] 64-thread mixed-wave barrier stress test (120 waves across Q8 modes 0/1/2)\n");
+  }
+
   std::printf("hy41_perf_kernels_host: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

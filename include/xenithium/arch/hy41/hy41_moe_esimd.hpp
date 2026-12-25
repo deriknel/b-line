@@ -133,15 +133,19 @@ void k_hy41_moe_int4_soa16_prefill32_xmx(sycl::queue &q, int total_rows, int n_j
 // ---------------------------------------------------------------------------
 enum class Hy41IqFmt : uint8_t {
   iq2xxs = 1,  // 66 B / 256 weights
+  iq1s = 2,    // 50 B / 256 weights
   iq2s = 3,    // 82 B / 256 weights
   iq3s = 4,    // 110 B / 256 weights
+  iq1m = 5,    // 56 B / 256 weights
 };
 
 inline constexpr size_t hy41_iq_block_bytes(Hy41IqFmt fmt) {
   switch (fmt) {
     case Hy41IqFmt::iq2xxs: return 66;
+    case Hy41IqFmt::iq1s: return 50;
     case Hy41IqFmt::iq2s: return 82;
     case Hy41IqFmt::iq3s: return 110;
+    case Hy41IqFmt::iq1m: return 56;
   }
   return 0;
 }
@@ -176,9 +180,12 @@ struct Hy41IqTablesDev {
   uint64_t *iq2s_bf16 = nullptr;    // [2048]  (16 KB: 2 u64 = 8 BF16 per entry)
   uint64_t *iq2xxs_bf16 = nullptr;  // [512]   (4 KB: 2 u64 = 8 BF16 per entry)
   uint8_t *ksigns_128 = nullptr;    // [256]   (256 B zero-padded)
-  uint32_t *iq3s_u32 = nullptr;     // [512]   (2 KB: 4 u8 magnitudes per u32 for SLM s8x8 XMX)
-  uint64_t *iq2xxs_u64 = nullptr;   // [256]   (2 KB: 8 u8 magnitudes per u64 for SLM s8x8 XMX)
-  uint32_t *ksigns_u32 = nullptr;   // [128]   (512 B: 8-bit sign mask widened to u32 for 4B slm_gather)
+  uint32_t *iq3s_u32 = nullptr;       // [512]   (2 KB: 4 u8 magnitudes per u32 for SLM s8x8 XMX)
+  uint64_t *iq2xxs_u64 = nullptr;     // [256]   (2 KB: 8 u8 magnitudes per u64 for SLM s8x8 XMX)
+  uint32_t *ksigns_u32 = nullptr;     // [128]   (512 B: 8-bit sign mask widened to u32 for 4B slm_gather)
+  uint64_t *iq1s_bf16_delta = nullptr;// [8192]  (64 KB: 4096 entries x 2 u64 = 8 exact BF16 (grid +- 0.125) for IQ1_S/IQ1_M decode)
+  uint64_t *iq1s_u64_x8 = nullptr;    // [2048]  (16 KB: 8x int8 in {-8, 0, +8} for IQ1_S SLM s8x8 XMX)
+  uint64_t *iq1s_u64_s8 = nullptr;    // [2048]  (16 KB: 8x int8 in {-1, 0, +1} for IQ1_M SLM s8x8 XMX)
 };
 
 Hy41IqTablesDev upload_hy41_iq_tables(sycl::queue &q);
@@ -214,8 +221,10 @@ void k_hy41_moe_iq_batched_esimd(sycl::queue &q, int total_rows, int n_jobs, int
 enum class Hy41MatrixFmt : uint8_t {
   int4 = 0,    // Wave 1 official INT4-g128 offset-8 (132 B / 256 weights incl. BF16 scales)
   iq2xxs = 1,  // GGML IQ2_XXS (66 B / 256)
+  iq1s = 2,    // GGML IQ1_S   (50 B / 256)
   iq2s = 3,    // GGML IQ2_S   (82 B / 256)
   iq3s = 4,    // GGML IQ3_S   (110 B / 256)
+  iq1m = 5,    // GGML IQ1_M   (56 B / 256)
 };
 
 inline constexpr bool hy41_fmt_is_iq(Hy41MatrixFmt f) { return f != Hy41MatrixFmt::int4; }
@@ -223,8 +232,10 @@ inline constexpr bool hy41_fmt_is_iq(Hy41MatrixFmt f) { return f != Hy41MatrixFm
 inline constexpr Hy41IqFmt hy41_to_iq_fmt(Hy41MatrixFmt f) {
   switch (f) {
     case Hy41MatrixFmt::iq2xxs: return Hy41IqFmt::iq2xxs;
+    case Hy41MatrixFmt::iq1s: return Hy41IqFmt::iq1s;
     case Hy41MatrixFmt::iq2s: return Hy41IqFmt::iq2s;
     case Hy41MatrixFmt::iq3s: return Hy41IqFmt::iq3s;
+    case Hy41MatrixFmt::iq1m: return Hy41IqFmt::iq1m;
     default: return Hy41IqFmt::iq3s;
   }
 }
@@ -235,6 +246,8 @@ inline constexpr const char *hy41_matrix_fmt_name(Hy41MatrixFmt f) {
     case Hy41MatrixFmt::iq3s: return "iq3_s";
     case Hy41MatrixFmt::iq2s: return "iq2_s";
     case Hy41MatrixFmt::iq2xxs: return "iq2_xxs";
+    case Hy41MatrixFmt::iq1s: return "iq1_s";
+    case Hy41MatrixFmt::iq1m: return "iq1_m";
   }
   return "unknown";
 }
