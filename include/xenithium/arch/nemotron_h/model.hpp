@@ -34,6 +34,7 @@ struct ModelOptions {
   bool drafter_int4 = false;
   int drafter_depth = 0;     // 0 = auto (default 7, clamped 1..15)
   double drafter_cut = 0.05;
+  double prefix_cache_gib = 0;  // host RAM for prefix-cache snapshots (Mamba-2 states + drafter rings; 0 GPU VRAM), 0 = off
   // Wave-2 performance toggles (overridable via XEN_CASCADE3_* env vars)
   bool wire_i8 = true;
   bool bcs_prefill = true;
@@ -88,6 +89,34 @@ class Model final : public core::StepModel {
   bool device_sample() const override;
   bool sample_gpu(int rows, const GpuSampleReq *reqs, int32_t *out) override;
   bool prefill_sample_gpu(const GpuSampleReq &req, int32_t &out) override { return sample_gpu(1, &req, &out); }
+
+  // Prefix cache. The 6 attention layers' KV stays in place below pos; a snapshot holds what is overwritten as the
+  // sequence grows: the 23 Mamba-2 layers' conv + SSM states and the drafter's context rings. Off with vision (the
+  // post-decoder graft's per-slot image state is not in a snapshot).
+  int snap_capacity() const override;
+  int snap_save(int slot) override;
+  void snap_restore(int slot, int id) override;
+  void snap_fork(int dst, int src, int id) override;
+  void snap_free(int id) override;
+  bool snap_live(int slot) const override;
+  void resume(int slot) override;
+  int snap_align() const override { return 64; }
+  size_t snapshot_card_bytes(int c) const;
+  int64_t kv_fill_tokens() const override;  // the slots' positions: the context they hold
+
+  // Tier-2 spill (--kv-spill-dir): one record per conversation, its snapshot's bytes and then its KV rows, so a
+  // conversation pushed off its slot (or kept over a restart) is read back instead of prefilled again. Off with an
+  // Engram graft (its slot history is not in a record).
+  bool spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err);
+  size_t spill_record_bytes(int64_t tokens) const;
+  bool spill_on() const override;
+  uint64_t spill_model_tag() const override;
+  uint64_t snap_spill(int slot, int id) override;
+  bool snap_restore_disk(int slot, uint64_t key) override;
+  void spill_drop(uint64_t kv_key, uint64_t snap_key) override;
+  bool spill_has(uint64_t key) const override;
+  uint64_t spill_disk_bytes() const override;
+  uint64_t spill_evictions() const override;
 
  private:
   struct Impl;

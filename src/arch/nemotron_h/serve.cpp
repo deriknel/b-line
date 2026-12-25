@@ -33,6 +33,10 @@ void check_options(const serve::Options &o) {
     throw serve::OptionError("nemotron_h supports --kv int8 or --kv int4");
   if (o.slots < 1 || o.slots > 16)
     throw serve::OptionError("nemotron_h supports --slots 1..16");
+  if (o.kv_spill_dir == "ram" || o.kv_spill_dir == "memory" || o.kv_spill_dir == "host")
+    throw serve::OptionError("nemotron_h --kv-spill-dir takes a directory on disk");
+  if (!o.kv_spill_dir.empty() && !o.engram_graft.empty())
+    std::fprintf(stderr, "server: nemotron_h: --kv-spill-dir is off with --engram-graft\n");
   if (o.context < 2 || o.context > 1048576)
     throw serve::OptionError("nemotron_h context must be 2..1048576");
   if (o.drafter != 0 && !o.drafter_model.empty()) {
@@ -112,6 +116,7 @@ ModelOptions make_opts(const serve::Options &o) {
   mo.tp = o.tp;
   mo.graphs = (o.graphs != 0);
   mo.card = o.card;
+  mo.prefix_cache_gib = o.prefix_cache ? o.prefix_cache_gib : 0.0;
   mo.reserve_gib = std::max(0.5, o.reserve_gib) + engram_graft_gib(o) + vision_gib(o);
   if (o.drafter != 0 && !o.drafter_model.empty()) {
     mo.drafter_dir = o.drafter_model;
@@ -127,6 +132,13 @@ ModelOptions make_opts(const serve::Options &o) {
 class Backend final : public serve::Backend {
  public:
   explicit Backend(const serve::Options &o) : model_(make_opts(o)) {
+    if (!o.kv_spill_dir.empty()) {
+      std::string err;
+      if (!model_.spill_init(o.kv_spill_dir, o.kv_spill_gib > 0 ? static_cast<uint64_t>(o.kv_spill_gib * 1073741824.0) : 0, &err))
+        throw serve::OptionError("nemotron_h --kv-spill-dir failed: " + err);
+      std::fprintf(stderr, "server: nemotron_h Tier-2 KV spill (NVMe): %s (cap %.1f GiB, %.1f MiB for a full context)\n",
+                   o.kv_spill_dir.c_str(), o.kv_spill_gib, static_cast<double>(model_.spill_record_bytes(o.context)) / 1048576.0);
+    }
 #if XEN_CASCADE3_HAS_INKLING2_VISION
     if (o.vision != 0 || o.vision_cpu != 0) {
       const auto vdec = serve::decide_vision_cpu_fallback(
@@ -171,7 +183,7 @@ class Backend final : public serve::Backend {
           /*max_rows=*/64, /*hc_streams=*/1,
           static_cast<float>(o.engram_graft_alpha), /*tau_override=*/-1.0f,
           engram_graft::StreamLayout::Planar, std::move(donor_tok));
-      engram_layer_->init_slots(model_.slots(), /*snap_capacity=*/0);
+      engram_layer_->init_slots(model_.slots(), model_.snap_capacity());
       model_.set_engram_graft(engram_layer_.get());
       std::fprintf(stderr,
                    "server: nemotron_h Layer-%d Engram graft loaded (%s, sha256=%.12s, alpha=%.3f, tau=%.4f, tp=%d, GPU %.1f MiB, %s)\n",
@@ -179,6 +191,10 @@ class Backend final : public serve::Backend {
                    o.engram_graft_alpha, ad.meta.tau, static_cast<int>(model_.queues().size()),
                    static_cast<double>(engram_layer_->device_bytes()) / 1048576.0, store_desc.c_str());
     }
+  }
+  void log_cache(const serve::Options &o) const {
+    serve::log_prefix_cache(model_.snap_capacity(), static_cast<double>(model_.snapshot_card_bytes(0)),
+                            static_cast<double>(model_.snapshot_card_bytes(1)), o, /*first_use=*/true);
   }
   ~Backend() override {
     model_.set_vision_store(nullptr);
@@ -225,7 +241,9 @@ std::string plan_fn(const serve::Options &o, const model::ModelConfig &, std::st
 
 std::unique_ptr<serve::Backend> open_fn(const serve::Options &o, const model::ModelConfig &, std::string_view) {
   check_options(o);
-  return std::make_unique<Backend>(o);
+  auto b = std::make_unique<Backend>(o);
+  b->log_cache(o);
+  return b;
 }
 
 }  // namespace
