@@ -834,10 +834,11 @@ struct Model::Impl {
       s.moe_post_in = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.moe_hidden + cfg.moe_intermediate / tp));
       s.pf_i4_jobs_dev = s.alloc_dev<Hy41Int4PrefillJob>(256u);
       s.pf_i4_jobs_host = s.alloc_host<Hy41Int4PrefillJob>(256u);
-      s.pf_i4_jobs32_dev = s.alloc_dev<Hy41Int4Prefill32Job>(256u);
-      s.pf_i4_jobs32_host = s.alloc_host<Hy41Int4Prefill32Job>(256u);
-      s.pf_iq_jobs32_dev = s.alloc_dev<Hy41IqPrefill32Job>(256u);
-      s.pf_iq_jobs32_host = s.alloc_host<Hy41IqPrefill32Job>(256u);
+      // 2048-entry staging (~1.1 MiB) uploads all chunk<=4096 hot jobs in ONE DMA with ZERO inter-wave q.wait() stalls!
+      s.pf_i4_jobs32_dev = s.alloc_dev<Hy41Int4Prefill32Job>(2048u);
+      s.pf_i4_jobs32_host = s.alloc_host<Hy41Int4Prefill32Job>(2048u);
+      s.pf_iq_jobs32_dev = s.alloc_dev<Hy41IqPrefill32Job>(2048u);
+      s.pf_iq_jobs32_host = s.alloc_host<Hy41IqPrefill32Job>(2048u);
       s.mlp_out = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.hidden));
       s.router_lg = s.alloc_dev<float>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.n_routed_experts));
       s.topk_idx = s.alloc_dev<int32_t>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.topk));
@@ -1525,21 +1526,24 @@ struct Model::Impl {
           } else if (pf_iq32_jobs_buf.empty()) {
             q.memset(s.lat_out_f32, 0, static_cast<size_t>(rows) * static_cast<size_t>(cfg.moe_hidden) * 4);
           } else {
-            for (size_t w0 = 0; w0 < pf_iq32_jobs_buf.size(); w0 += 256u) {
-              const int nj = static_cast<int>(std::min<size_t>(256u, pf_iq32_jobs_buf.size() - w0));
-              std::memcpy(s.pf_iq_jobs32_host, pf_iq32_jobs_buf.data() + w0, static_cast<size_t>(nj) * sizeof(Hy41IqPrefill32Job));
-              q.memcpy(s.pf_iq_jobs32_dev, s.pf_iq_jobs32_host, static_cast<size_t>(nj) * sizeof(Hy41IqPrefill32Job));
+            for (size_t b0 = 0; b0 < pf_iq32_jobs_buf.size(); b0 += 2048u) {
+              const size_t bn = std::min<size_t>(2048u, pf_iq32_jobs_buf.size() - b0);
+              std::memcpy(s.pf_iq_jobs32_host, pf_iq32_jobs_buf.data() + b0, bn * sizeof(Hy41IqPrefill32Job));
+              q.memcpy(s.pf_iq_jobs32_dev, s.pf_iq_jobs32_host, bn * sizeof(Hy41IqPrefill32Job));
               if (need_int4) {
-                std::memcpy(s.pf_i4_jobs32_host, pf32_jobs_buf.data() + w0, static_cast<size_t>(nj) * sizeof(Hy41Int4Prefill32Job));
-                q.memcpy(s.pf_i4_jobs32_dev, s.pf_i4_jobs32_host, static_cast<size_t>(nj) * sizeof(Hy41Int4Prefill32Job));
+                std::memcpy(s.pf_i4_jobs32_host, pf32_jobs_buf.data() + b0, bn * sizeof(Hy41Int4Prefill32Job));
+                q.memcpy(s.pf_i4_jobs32_dev, s.pf_i4_jobs32_host, bn * sizeof(Hy41Int4Prefill32Job));
               }
-              k_hy41_moe_mixed_prefill32_xmx(
-                  q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
-                  lw.gu_fmt, lw.dn_fmt, &wcard.iq_tables, lat_in_moe,
-                  need_int4 ? s.pf_i4_jobs32_dev : nullptr, s.pf_iq_jobs32_dev,
-                  cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.lat_out_f32,
-                  /*zero_out=*/(w0 == 0), nullptr, 0, cfg.hadamard_block);
-              if (w0 + static_cast<size_t>(nj) < pf_iq32_jobs_buf.size()) q.wait();
+              for (size_t w0 = 0; w0 < bn; w0 += 256u) {
+                const int nj = static_cast<int>(std::min<size_t>(256u, bn - w0));
+                k_hy41_moe_mixed_prefill32_xmx(
+                    q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
+                    lw.gu_fmt, lw.dn_fmt, &wcard.iq_tables, lat_in_moe,
+                    need_int4 ? (s.pf_i4_jobs32_dev + w0) : nullptr, s.pf_iq_jobs32_dev + w0,
+                    cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.lat_out_f32,
+                    /*zero_out=*/(b0 == 0 && w0 == 0), nullptr, 0, cfg.hadamard_block);
+              }
+              if (b0 + bn < pf_iq32_jobs_buf.size()) q.wait();
             }
           }
           continue;
@@ -1646,16 +1650,19 @@ struct Model::Impl {
         } else if (pf32_jobs_buf.empty()) {
           q.memset(s.lat_out_f32, 0, static_cast<size_t>(rows) * static_cast<size_t>(cfg.moe_hidden) * 4);
         } else {
-          for (size_t w0 = 0; w0 < pf32_jobs_buf.size(); w0 += 256u) {
-            const int nj = static_cast<int>(std::min<size_t>(256u, pf32_jobs_buf.size() - w0));
-            std::memcpy(s.pf_i4_jobs32_host, pf32_jobs_buf.data() + w0, static_cast<size_t>(nj) * sizeof(Hy41Int4Prefill32Job));
-            q.memcpy(s.pf_i4_jobs32_dev, s.pf_i4_jobs32_host, static_cast<size_t>(nj) * sizeof(Hy41Int4Prefill32Job));
-            k_hy41_moe_int4_soa16_prefill32_xmx(
-                q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
-                lat_in_moe, s.pf_i4_jobs32_dev, cfg.swiglu_limit,
-                s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/(w0 == 0),
-                nullptr, 0, cfg.hadamard_block);
-            if (w0 + static_cast<size_t>(nj) < pf32_jobs_buf.size()) q.wait();
+          for (size_t b0 = 0; b0 < pf32_jobs_buf.size(); b0 += 2048u) {
+            const size_t bn = std::min<size_t>(2048u, pf32_jobs_buf.size() - b0);
+            std::memcpy(s.pf_i4_jobs32_host, pf32_jobs_buf.data() + b0, bn * sizeof(Hy41Int4Prefill32Job));
+            q.memcpy(s.pf_i4_jobs32_dev, s.pf_i4_jobs32_host, bn * sizeof(Hy41Int4Prefill32Job));
+            for (size_t w0 = 0; w0 < bn; w0 += 256u) {
+              const int nj = static_cast<int>(std::min<size_t>(256u, bn - w0));
+              k_hy41_moe_int4_soa16_prefill32_xmx(
+                  q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
+                  lat_in_moe, s.pf_i4_jobs32_dev + w0, cfg.swiglu_limit,
+                  s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/(b0 == 0 && w0 == 0),
+                  nullptr, 0, cfg.hadamard_block);
+            }
+            if (b0 + bn < pf32_jobs_buf.size()) q.wait();
           }
         }
         continue;

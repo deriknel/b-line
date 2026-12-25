@@ -762,7 +762,37 @@ void test_cpu_moe_iq_parity() {
   std::printf("[PASS] CPU AVX2 Wave 2 IQ3_S / IQ2_S / IQ2_XXS / Mixed parity verified (10/10)\n");
 }
 
+
+static void test_iq_s8_sign_pack_and_grids() {
+  // Exact host mirror of ESIMD sign_pack4_s8: verify 0 cross-byte carry across all 16 sign combos incl. mag=0 & 43 & 127.
+  auto sign_pack4_s8_ref = [](uint32_t g32, uint32_t sg, int bit0) -> uint32_t {
+    uint32_t c0 = (g32 >> 0) & 0xFFu, c1 = (g32 >> 8) & 0xFFu, c2 = (g32 >> 16) & 0xFFu, c3 = (g32 >> 24) & 0xFFu;
+    uint32_t m0 = 0u - ((sg >> (bit0 + 0)) & 1u), m1 = 0u - ((sg >> (bit0 + 1)) & 1u);
+    uint32_t m2 = 0u - ((sg >> (bit0 + 2)) & 1u), m3 = 0u - ((sg >> (bit0 + 3)) & 1u);
+    uint32_t r0 = ((c0 ^ m0) - m0) & 0xFFu, r1 = ((c1 ^ m1) - m1) & 0xFFu;
+    uint32_t r2 = ((c2 ^ m2) - m2) & 0xFFu, r3 = ((c3 ^ m3) - m3) & 0xFFu;
+    return r0 | (r1 << 8) | (r2 << 16) | (r3 << 24);
+  };
+  const uint8_t mags[6] = {0, 1, 7, 15, 43, 127};
+  bool ok = true;
+  for (uint8_t a : mags) for (uint8_t b : mags) for (uint8_t c : mags) for (uint8_t d : mags) {
+    const uint32_t g32 = uint32_t(a) | (uint32_t(b) << 8) | (uint32_t(c) << 16) | (uint32_t(d) << 24);
+    for (uint32_t sg = 0; sg < 16u; ++sg) {
+      const uint32_t got = sign_pack4_s8_ref(g32, sg << 4, 4);
+      const int8_t e0 = (sg & 1u) ? -int8_t(a) : int8_t(a);
+      const int8_t e1 = (sg & 2u) ? -int8_t(b) : int8_t(b);
+      const int8_t e2 = (sg & 4u) ? -int8_t(c) : int8_t(c);
+      const int8_t e3 = (sg & 8u) ? -int8_t(d) : int8_t(d);
+      const uint32_t exp = uint32_t(uint8_t(e0)) | (uint32_t(uint8_t(e1)) << 8) |
+                           (uint32_t(uint8_t(e2)) << 16) | (uint32_t(uint8_t(e3)) << 24);
+      if (got != exp) ok = false;
+    }
+  }
+  check(ok, "sign_pack4_s8 zero-carry bit-exact across 6^4 x 16 sign combinations (incl. mag=0,43,127)");
+}
+
 int main() {
+  test_iq_s8_sign_pack_and_grids();
   test_cpu_moe_parity_and_async();
   test_hot_ranker();
   test_iq_soa16_and_dequant();

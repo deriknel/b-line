@@ -176,6 +176,9 @@ struct Hy41IqTablesDev {
   uint64_t *iq2s_bf16 = nullptr;    // [2048]  (16 KB: 2 u64 = 8 BF16 per entry)
   uint64_t *iq2xxs_bf16 = nullptr;  // [512]   (4 KB: 2 u64 = 8 BF16 per entry)
   uint8_t *ksigns_128 = nullptr;    // [256]   (256 B zero-padded)
+  uint32_t *iq3s_u32 = nullptr;     // [512]   (2 KB: 4 u8 magnitudes per u32 for SLM s8x8 XMX)
+  uint64_t *iq2xxs_u64 = nullptr;   // [256]   (2 KB: 8 u8 magnitudes per u64 for SLM s8x8 XMX)
+  uint32_t *ksigns_u32 = nullptr;   // [128]   (512 B: 8-bit sign mask widened to u32 for 4B slm_gather)
 };
 
 Hy41IqTablesDev upload_hy41_iq_tables(sycl::queue &q);
