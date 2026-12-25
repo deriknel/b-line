@@ -79,10 +79,25 @@ int auto_hot_experts_per_layer(const Config &cfg, int tp, int slots, int max_ctx
   const size_t swa_kv = static_cast<size_t>(cfg.n_swa_layers()) * static_cast<size_t>(slots) *
                         static_cast<size_t>(swa_ring_cap) * 576u * 2u + idx_kv;
   const size_t extra_res = static_cast<size_t>(std::max(0.0, extra_reserve_gib) * 1073741824.0);
+  const Hy41DenseQuantMode dq_mode = use_dense_i8 ? parse_hy41_dense_quant_mode() : Hy41DenseQuantMode::q8;
+  // Conservative (90%) LinearW dense VRAM savings so 1x/2x/3x auto-pack extra hot MoE experts safely!
+  size_t dq_save_est = 0;
+  if (dq_mode == Hy41DenseQuantMode::q6) {
+    dq_save_est = static_cast<size_t>(0.90 * (0.21e9 + 0.90e9 / tp));
+  } else if (dq_mode == Hy41DenseQuantMode::a) {
+    dq_save_est = static_cast<size_t>(0.90 * (0.33e9 + 1.15e9 / tp));
+  } else if (dq_mode == Hy41DenseQuantMode::b1) {
+    dq_save_est = static_cast<size_t>(0.90 * (0.33e9 + 1.39e9 / tp));
+  } else if (dq_mode == Hy41DenseQuantMode::c) {
+    dq_save_est = static_cast<size_t>(0.90 * (0.35e9 + 1.92e9 / tp));
+  } else if (dq_mode == Hy41DenseQuantMode::d_fq) {
+    dq_save_est = static_cast<size_t>(0.90 * (0.31e9 + 0.30e9 / tp));
+  }
   if (!pack_fmts.has_any_iq) {
-    // Exact Wave 1E INT4-Main formula (unchanged!)
-    const size_t dense_est = use_dense_i8 ? static_cast<size_t>(1.55e9 + 6.30e9 / tp)
-                                          : static_cast<size_t>(2.85e9 + 7.10e9 / tp);
+    // Exact Wave 1E INT4-Main formula (adjusted for on-load dense quant savings when enabled!)
+    const size_t base_dense = use_dense_i8 ? static_cast<size_t>(1.55e9 + 6.30e9 / tp)
+                                           : static_cast<size_t>(2.85e9 + 7.10e9 / tp);
+    const size_t dense_est = (base_dense > dq_save_est) ? (base_dense - dq_save_est) : base_dense;
     const size_t non_exp_est = dense_est + dsa_kv + swa_kv + extra_res + size_t{1792} * 1024 * 1024;
     const size_t usable =
         (card_vram_bytes > size_t{2} * 1024 * 1024 * 1024) ? (card_vram_bytes - size_t{1280} * 1024 * 1024) : card_vram_bytes;
@@ -101,8 +116,9 @@ int auto_hot_experts_per_layer(const Config &cfg, int tp, int slots, int max_ctx
     bytes_per_e_all_layers += matrix_expert_bytes(lf.gu_fmt, 2 * cfg.moe_intermediate, cfg.moe_hidden, cfg.moe_int4_group);
     bytes_per_e_all_layers += matrix_expert_bytes(lf.dn_fmt, cfg.moe_hidden, cfg.moe_intermediate, cfg.moe_int4_group);
   }
-  const size_t dense_est = use_dense_i8 ? static_cast<size_t>(1.30e9 + 6.00e9 / tp)
-                                        : static_cast<size_t>(2.85e9 + 7.10e9 / tp);
+  const size_t base_dense_iq = use_dense_i8 ? static_cast<size_t>(1.30e9 + 6.00e9 / tp)
+                                            : static_cast<size_t>(2.85e9 + 7.10e9 / tp);
+  const size_t dense_est = (base_dense_iq > dq_save_est) ? (base_dense_iq - dq_save_est) : base_dense_iq;
   const size_t scratch_res = size_t{550} * 1024 * 1024;
   const size_t non_exp_est = dense_est + dsa_kv + swa_kv + extra_res + scratch_res;
   const size_t usable =
@@ -969,7 +985,7 @@ struct Model::Impl {
                  tp, cw[0].layers[1].e_local, cw[0].layers[1].hot_experts,
                  cw[0].layers[1].e_local - cw[0].layers[1].hot_experts,
                  cw[0].used_hot_ranker ? "hy41.xrc" : "seq", cw[0].avg_hot_hit_rate * 100.0,
-                 use_dense_i8 ? "Q8_G32-VNNI-XMX" : "BF16",
+                 cw[0].dense_quant_label.c_str(),
                  cw[0].has_any_iq_experts ? "Wave2-IQ-XMX" : "INT4-g128",
                  cpu_moe ? (cpu_moe->using_avx2() ? "EPYC-AVX2" : "CPU-scalar") : "off",
                  use_p2p_ar ? (use_wire_i8 ? "L0-P2P-WIRE_I8" : "L0-P2P-BF16") : "host-pinned",
@@ -1876,11 +1892,19 @@ struct Model::Impl {
         k_ihc_pre_rmsnorm(q, rows, H, s.streams, lw.hc_mlp_fn, lw.hc_mlp_base, lw.hc_mlp_scale,
                           cfg.hc_magnitude, cfg.hc_eps, cfg.rms_eps, lw.post_attn_ln, s.hc_post, s.h_norm, s.ihc_part);
       }
-      if (use_route_moe_v2 && rows <= 16 && lw.route_moe_in_proj.vnni && lw.route_moe_in_proj.i8_w &&
+      const bool route_fused_q8 = (lw.route_moe_in_proj.vnni && lw.route_moe_in_proj.i8_w != nullptr);
+      const bool route_fused_mix = (lw.route_moe_in_proj.fmt == DenseFmt::row_banded && lw.route_moe_in_proj.n_bands >= 2);
+      if (use_route_moe_v2 && rows <= 16 && (route_fused_q8 || route_fused_mix) &&
           (cfg.n_routed_experts % 16) == 0 && (cfg.moe_hidden % 16) == 0 && (si % 16) == 0 && (H % 32) == 0) {
-        k_hy41_route_moe_in_q8(q, rows, cfg.n_routed_experts, cfg.moe_hidden, si, H,
-                               s.h_norm, lw.route_moe_in_proj, lw.router_w, lw.moe_in_proj,
-                               s.router_lg, (rows > 1) ? s.lat_in : nullptr, s.moe_in_out);
+        if (route_fused_mix) {
+          k_hy41_route_moe_in_mixed(q, rows, cfg.n_routed_experts, cfg.moe_hidden, si, H,
+                                    s.h_norm, lw.route_moe_in_proj,
+                                    s.router_lg, (rows > 1) ? s.lat_in : nullptr, s.moe_in_out);
+        } else {
+          k_hy41_route_moe_in_q8(q, rows, cfg.n_routed_experts, cfg.moe_hidden, si, H,
+                                 s.h_norm, lw.route_moe_in_proj, lw.router_w, lw.moe_in_proj,
+                                 s.router_lg, (rows > 1) ? s.lat_in : nullptr, s.moe_in_out);
+        }
         k_hy41_route_bin_silu_fused(
             q, rows, cfg.topk, lw.e_begin, lw.hot_experts, max_jobs,
             s.router_lg, lw.router_bias, cfg.norm_topk_prob, cfg.routed_scaling_factor,

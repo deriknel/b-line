@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <stdexcept>
 #include <sycl/sycl.hpp>
 
 #include "xenithium/arch/hy41/hy41_moe_esimd.hpp"
@@ -23,14 +24,30 @@ void k_q8_vnni_linear(sycl::queue &q, int rows, int N, int K,
                       const bf16 *X, const int8_t *W_i8_vnni, const bf16 *W_sc_vnni, const bf16 *bias,
                       bf16 *out_bf16, float *out_f32, bool stream_l2, bool add_to_out = false);
 
-// Unified dispatch for runtime Q8_G32 VNNI-2 XMX or BF16 LinearW!
+// 1c) SOA-16 I4_G32 / Q6_G32 / tile-banded dense linear projection (zero-mul K-loop, uc|stuc cache A/B):
+void k_hy41_dense_mixed_linear(sycl::queue &q, int rows, int N, int K,
+                               const bf16 *X, const LinearW &W, const bf16 *bias,
+                               bf16 *out_bf16, float *out_f32 = nullptr, bool add_to_out = false);
+
+// 1d) Fused single-launch tile-banded [router_w (Q8) ; routed_down (I4) ; shared_gu (Q6/I4)]:
+void k_hy41_route_moe_in_mixed(sycl::queue &q, int rows, int n_router, int moe_hidden, int si, int K,
+                               const bf16 *X, const LinearW &W_fused,
+                               float *router_lg_f32, bf16 *lat_in_bf16, bf16 *moe_in_out_bf16);
+
+// Unified dispatch for runtime Q8_G32 / I4_G32 / Q6_G32 / row-banded / K-banded / BF16 LinearW!
 inline void k_linear(sycl::queue &q, int rows, int N, int K,
                      const bf16 *X, const LinearW &W, const bf16 *bias,
                      bf16 *out_bf16, float *out_f32 = nullptr, bool add_to_out = false) {
-  if (W.vnni && W.i8_w) {
+  if (W.fmt == DenseFmt::i4_g32 || W.fmt == DenseFmt::q6_g32 ||
+      W.fmt == DenseFmt::row_banded || W.fmt == DenseFmt::k_banded) {
+    k_hy41_dense_mixed_linear(q, rows, N, K, X, W, bias, out_bf16, out_f32, add_to_out);
+  } else if (W.vnni && W.i8_w) {
     k_q8_vnni_linear(q, rows, N, K, X, W.i8_w, W.i8_sc, bias, out_bf16, out_f32, W.stream_l2, add_to_out);
-  } else {
+  } else if (W.bf16_w != nullptr) {
+    // Note: fmt is intentionally checked before vnni/bf16_w (zero-copy row_banded views leave bf16_w == nullptr).
     k_bf16_linear(q, rows, N, K, X, W.bf16_w, bias, out_bf16, out_f32);
+  } else {
+    throw std::invalid_argument("hy41::k_linear: null weight pointer for non-mixed LinearW");
   }
 }
 

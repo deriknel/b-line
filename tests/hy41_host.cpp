@@ -11,6 +11,7 @@
 #include "xenithium/arch/hy41/arch.hpp"
 #include "xenithium/arch/hy41/config.hpp"
 #include "xenithium/arch/hy41/engram.hpp"
+#include "xenithium/arch/hy41/dense_quant.hpp"
 #include "xenithium/arch/hy41/host_ops.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/config.hpp"
@@ -312,10 +313,133 @@ void test_quant_and_ihc_ops() {
 
 }  // namespace
 
+void test_dense_quant_and_banding() {
+  // 1) Synthetic Gaussian + 100x outlier test matrix [64, 128]
+  const int N = 64, K = 128;
+  std::vector<uint16_t> w_gauss(N * K), w_out(N * K);
+  uint32_t rng = 0x12345678u;
+  auto next_f = [&]() -> float {
+    rng = rng * 1664525u + 1013904223u;
+    float u1 = (static_cast<float>((rng >> 8) & 0xFFFFFFu) + 0.5f) / 16777216.0f;
+    rng = rng * 1664525u + 1013904223u;
+    float u2 = (static_cast<float>((rng >> 8) & 0xFFFFFFu) + 0.5f) / 16777216.0f;
+    return std::sqrt(-2.0f * std::log(u1)) * std::cos(6.2831853f * u2) * 0.05f;
+  };
+  for (int i = 0; i < N * K; ++i) {
+    const uint16_t b = dq_f32_to_bf16_rne(next_f());
+    w_gauss[static_cast<size_t>(i)] = b;
+    w_out[static_cast<size_t>(i)] = b;
+  }
+  // Inject a 100x weight spike at (row=7, col=19)
+  w_out[7 * K + 19] = dq_f32_to_bf16_rne(5.0f);
+  CHECK(compute_bf16_w_outlier(w_gauss.data(), w_gauss.size()) < 10.0f, "Gaussian w_out < 10x");
+  CHECK(compute_bf16_w_outlier(w_out.data(), w_out.size()) > 60.0f, "Spiky w_out > 60x");
+
+  auto calc_snr = [](const std::vector<uint16_t> &ref, const std::vector<float> &dq) -> double {
+    double s2 = 0.0, e2 = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      const double r = dq_bf16_to_f32(ref[i]);
+      const double d = r - static_cast<double>(dq[i]);
+      s2 += r * r;
+      e2 += d * d;
+    }
+    return -10.0 * std::log10(std::max(e2 / std::max(s2, 1e-30), 1e-30));
+  };
+
+  // I4_G32 roundtrip & SNR on Gaussian
+  std::vector<uint32_t> i4_lo;
+  std::vector<uint16_t> i4_sc;
+  std::vector<float> i4_dq;
+  pack_dense_i4_g32_soa16(w_gauss.data(), N, K, i4_lo, i4_sc);
+  CHECK(i4_lo.size() == static_cast<size_t>((N / 16) * (K / 32) * 64), "I4_G32 lo size");
+  CHECK(i4_sc.size() == static_cast<size_t>((N / 16) * (K / 32) * 16), "I4_G32 sc size");
+  dequant_dense_i4_g32_soa16(i4_lo.data(), i4_sc.data(), N, K, i4_dq);
+  CHECK(calc_snr(w_gauss, i4_dq) > 19.5, "I4_G32 Gaussian SNR > 19.5 dB");
+
+  // Q6_G32 roundtrip & SNR on BOTH Gaussian and 100x outlier!
+  std::vector<uint32_t> q6_lo, q6_hi;
+  std::vector<uint16_t> q6_sc;
+  std::vector<float> q6_dq;
+  pack_dense_q6_g32_soa16(w_out.data(), N, K, q6_lo, q6_hi, q6_sc);
+  CHECK(q6_lo.size() == static_cast<size_t>((N / 16) * (K / 32) * 64), "Q6_G32 lo size");
+  CHECK(q6_hi.size() == static_cast<size_t>((N / 16) * (K / 32) * 32), "Q6_G32 hi size");
+  CHECK(q6_sc.size() == static_cast<size_t>((N / 16) * (K / 32) * 16), "Q6_G32 sc size");
+  dequant_dense_q6_g32_soa16(q6_lo.data(), q6_hi.data(), q6_sc.data(), N, K, q6_dq);
+  std::printf("  [diag] I4_gauss=%.2f dB | Q6_out=%.2f dB\n", calc_snr(w_gauss, i4_dq), calc_snr(w_out, q6_dq));
+  CHECK(calc_snr(w_out, q6_dq) > 27.0, "Q6_G32 100x outlier SNR > 27 dB");
+  pack_dense_q6_g32_soa16(w_gauss.data(), N, K, q6_lo, q6_hi, q6_sc);
+  dequant_dense_q6_g32_soa16(q6_lo.data(), q6_hi.data(), q6_sc.data(), N, K, q6_dq);
+  std::printf("  [diag] Q6_gauss=%.2f dB\n", calc_snr(w_gauss, q6_dq));
+  CHECK(calc_snr(w_gauss, q6_dq) > 32.0, "Q6_G32 Gaussian SNR > 32 dB");
+
+  // NVFP4_G16 fake-quant on 100x outlier holds > 19.5 dB!
+  std::vector<uint16_t> w_fp4 = w_out;
+  fake_quant_nvfp4_g16_bf16(w_fp4, N, K);
+  std::vector<float> fp4_f(N * K);
+  for (size_t i = 0; i < w_fp4.size(); ++i) fp4_f[i] = dq_bf16_to_f32(w_fp4[i]);
+  CHECK(calc_snr(w_out, fp4_f) > 19.5, "NVFP4_G16 100x outlier SNR > 19.5 dB");
+
+  // Exact ESIMD unpack shift-formula verification against dequant_dense_q6_g32_soa16 & dequant_dense_i4_g32_soa16!
+  {
+    const size_t blk = 1 * (K / 32) + 2; // tile=1, g=2
+    for (int lane = 0; lane < 16; ++lane) {
+      const int row = 16 + lane;
+      const float sc_q6 = dq_bf16_to_f32(q6_sc[blk * 16 + lane]);
+      const float sc_i4 = dq_bf16_to_f32(i4_sc[blk * 16 + lane]);
+      for (int h = 0; h < 2; ++h) {
+        const uint32_t w_a = q6_lo[blk * 64 + h * 32 + 0 + lane];
+        const uint32_t w_b = q6_lo[blk * 64 + h * 32 + 16 + lane];
+        const uint32_t h32 = q6_hi[blk * 32 + h * 16 + lane];
+        const uint32_t i4_a = i4_lo[blk * 64 + h * 32 + 0 + lane];
+        const uint32_t i4_b = i4_lo[blk * 64 + h * 32 + 16 + lane];
+        for (int qi = 0; qi < 4; ++qi) {
+          const int k0 = 2 * 32 + h * 16 + qi * 2;
+          const float q6_e = (static_cast<float>(((w_a >> (8 * qi)) & 0xFu) | (((h32 >> (4 * qi)) & 0x3u) << 4)) - 32.0f) * sc_q6;
+          const float q6_o = (static_cast<float>(((w_a >> (8 * qi + 4)) & 0xFu) | (((h32 >> (4 * qi + 2)) & 0x3u) << 4)) - 32.0f) * sc_q6;
+          CHECK(std::fabs(q6_e - q6_dq[row * K + k0]) < 1e-6f, "Q6 ESIMD lo-half even bit match");
+          CHECK(std::fabs(q6_o - q6_dq[row * K + k0 + 1]) < 1e-6f, "Q6 ESIMD lo-half odd bit match");
+          const float i4_e = (static_cast<float>((i4_a >> (8 * qi)) & 0xFu) - 8.0f) * sc_i4;
+          const float i4_o = (static_cast<float>((i4_a >> (8 * qi + 4)) & 0xFu) - 8.0f) * sc_i4;
+          CHECK(std::fabs(i4_e - i4_dq[row * K + k0]) < 1e-6f, "I4 ESIMD lo-half even bit match");
+          CHECK(std::fabs(i4_o - i4_dq[row * K + k0 + 1]) < 1e-6f, "I4 ESIMD lo-half odd bit match");
+          const int k1 = 2 * 32 + h * 16 + 8 + qi * 2;
+          const float q6_e2 = (static_cast<float>(((w_b >> (8 * qi)) & 0xFu) | (((h32 >> (16 + 4 * qi)) & 0x3u) << 4)) - 32.0f) * sc_q6;
+          const float q6_o2 = (static_cast<float>(((w_b >> (8 * qi + 4)) & 0xFu) | (((h32 >> (16 + 4 * qi + 2)) & 0x3u) << 4)) - 32.0f) * sc_q6;
+          CHECK(std::fabs(q6_e2 - q6_dq[row * K + k1]) < 1e-6f, "Q6 ESIMD hi-half even bit match");
+          CHECK(std::fabs(q6_o2 - q6_dq[row * K + k1 + 1]) < 1e-6f, "Q6 ESIMD hi-half odd bit match");
+          const float i4_e2 = (static_cast<float>((i4_b >> (8 * qi)) & 0xFu) - 8.0f) * sc_i4;
+          const float i4_o2 = (static_cast<float>((i4_b >> (8 * qi + 4)) & 0xFu) - 8.0f) * sc_i4;
+          CHECK(std::fabs(i4_e2 - i4_dq[row * K + k1]) < 1e-6f, "I4 ESIMD hi-half even bit match");
+          CHECK(std::fabs(i4_o2 - i4_dq[row * K + k1 + 1]) < 1e-6f, "I4 ESIMD hi-half odd bit match");
+        }
+      }
+    }
+  }
+
+  // 2) TP=1, 2, 3, 4 exact tile-band & K-band divisibility oracle!
+  Config cfg;
+  for (int tp = 1; tp <= 4; ++tp) {
+    const int si = cfg.moe_intermediate / tp;
+    CHECK(cfg.moe_intermediate % tp == 0 && (si % 32) == 0 && (si % 16) == 0, "TP shared_inter_local % 32 == 0");
+    CHECK((cfg.n_routed_experts % 16) == 0 && (cfg.moe_hidden % 32) == 0 && (cfg.hidden % 32) == 0, "MoE band % 16/32");
+    for (int rank = 0; rank < tp; ++rank) {
+      for (int lid : {0, 1, 2, 3}) {
+        const ShardRange hr = cfg.head_range(lid, rank, tp);
+        const int n_lg = hr.count * cfg.v_head_dim;
+        const int n_qb = hr.count * cfg.qk_head_dim();
+        CHECK((n_lg % 16) == 0 && (n_lg % 32) == 0, "linear_gate & o_proj K % 32 == 0");
+        CHECK((n_qb % 16) == 0 && (cfg.q_lora_rank % 32) == 0, "q_b_proj % 16/32");
+        CHECK((cfg.q_lora_rank % 16) == 0 && (576 % 16) == 0 && (128 % 16) == 0, "qkvg_proj bands % 16");
+      }
+    }
+  }
+}
+
 int main() {
   test_config_and_sharding();
   test_engram_fp8_and_store();
   test_quant_and_ihc_ops();
+  test_dense_quant_and_banding();
   if (g_fail == 0) {
     std::printf("hy41-host: ALL CHECKS PASSED!\n");
     return 0;

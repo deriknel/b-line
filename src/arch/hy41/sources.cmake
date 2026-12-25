@@ -8,6 +8,7 @@ xenithium_arch_sources(hy41
   DEVICE
     weights.cpp
     kernels.cpp
+    dense_quant_kernels.cpp
     hy41_moe_esimd.cpp
     hy41_iq_loader.cpp
     hy41_dfly21.cpp

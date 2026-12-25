@@ -9,6 +9,7 @@
 #include <sycl/sycl.hpp>
 
 #include "xenithium/arch/hy41/config.hpp"
+#include "xenithium/arch/hy41/dense_quant.hpp"
 #include "xenithium/arch/hy41/hy41_iq_loader.hpp"
 #include "xenithium/arch/hy41/hy41_cpu_moe.hpp"
 #include "xenithium/model/checkpoint.hpp"
@@ -17,11 +18,26 @@ namespace xenithium::arch::hy41 {
 
 using bf16 = sycl::ext::oneapi::bfloat16;
 
-// Runtime dense linear weight: Q8_G32 VNNI-2 hardware XMX DPAS (1.0625 B/param, default!) or BF16 fallback (XEN_HY41_DENSE_I8=0).
+struct DenseBand {
+  DenseFmt fmt = DenseFmt::q8_g32;
+  int start = 0;  // tile_start (row_banded) or g_start (k_banded)
+  int end = 0;    // tile_end   (row_banded) or g_end   (k_banded)
+  const void *w_lo = nullptr;
+  const void *w_hi = nullptr;
+  const bf16 *w_sc = nullptr;
+};
+
+// Runtime dense linear weight: Q8_G32 VNNI-2 (default), SOA-16 I4_G32 / Q6_G32, or tile-homogeneous row/K banded!
 struct LinearW {
   bf16 *bf16_w = nullptr;   // [N, K] when XEN_HY41_DENSE_I8=0
-  int8_t *i8_w = nullptr;   // [K/32, N/16, 2, 16, 16] VNNI-2 when XEN_HY41_DENSE_I8=1
-  bf16 *i8_sc = nullptr;    // [K/32, N/16, 16] per-32-col BF16 scale
+  int8_t *i8_w = nullptr;   // [N/16, K/32] * 512B int8 VNNI-2 when fmt == q8_g32
+  bf16 *i8_sc = nullptr;    // [N/16, K/32] * 16 BF16 scales when fmt == q8_g32
+  uint32_t *w_lo = nullptr; // [N/16, K/32] * 64 u32 (256B) for i4_g32 / q6_g32
+  uint32_t *w_hi = nullptr; // [N/16, K/32] * 32 u32 (128B) for q6_g32
+  bf16 *w_sc = nullptr;     // [N/16, K/32] * 16 BF16 scales for i4_g32 / q6_g32
+  DenseFmt fmt = DenseFmt::bf16;
+  int n_bands = 0;
+  DenseBand bands[4];
   bool vnni = false;
   bool stream_l2 = true;
 };
@@ -157,6 +173,7 @@ struct CardWeights {
   uint32_t *bounce_dn_packed = nullptr;   // [1536, 192]
   bf16 *bounce_dn_scale = nullptr;        // [1536, 12]
 
+  std::string dense_quant_label = "Q8_G32-VNNI-XMX";
   std::vector<LayerWeights> layers;
 
   ~CardWeights();
