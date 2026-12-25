@@ -1203,8 +1203,9 @@ void dispatch_route_mixed_m(sycl::queue &q, const Hy41RouteMoeInMixedArgs &a, bo
   dispatch_route_mixed_ks<8, CACHE_MODE>(q, a);
 }
 
-inline int resolve_cache_mode(const sycl::queue &, bool stream_l2) {
+inline int resolve_cache_mode(const sycl::queue &q, bool stream_l2) {
   if (!stream_l2) return 0;
+  if (q.get_device().has(sycl::aspect::ext_oneapi_is_integrated_gpu)) return 0;
   static const int cm = parse_hy41_dense_cache_mode();
   return cm;
 }

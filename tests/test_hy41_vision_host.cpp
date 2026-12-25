@@ -164,6 +164,13 @@ static int test_grid_and_math() {
     fs::remove_all(tmp, ec);
   }
 
+  // Explicit --vision 0 must win over --vision-cpu 1 / XEN_VISION_CPU=1
+  if (hy41_vision_enabled(0, /*vision_explicit=*/true, /*vision_cpu=*/1)) return 1;
+  if (hy41_vision_enabled(0, /*vision_explicit=*/true, /*vision_cpu=*/0)) return 1;
+  if (hy41_vision_enabled(0, /*vision_explicit=*/false, /*vision_cpu=*/0)) return 1;
+  if (!hy41_vision_enabled(0, /*vision_explicit=*/false, /*vision_cpu=*/1)) return 1;
+  if (!hy41_vision_enabled(1, /*vision_explicit=*/true, /*vision_cpu=*/0)) return 1;
+  if (!hy41_vision_enabled(1, /*vision_explicit=*/true, /*vision_cpu=*/1)) return 1;
   std::printf("[PASS] test_grid_and_math\n");
   return 0;
 }

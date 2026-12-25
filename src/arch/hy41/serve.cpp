@@ -47,7 +47,7 @@ int64_t hy41_vision_pixels(const serve::Options &o) {
 // in host RAM (MediaEmbLruCache), so peak GPU scratch is strictly single-image regardless of vision_images.
 // check_options() validates resolve_hy41_vision_dir() before Backend construction.
 double hy41_vision_vram_gib(const serve::Options &o) {
-  if (o.vision == 0 || o.vision_cpu != 0) return 0.0;
+  if (!vision::hy41_vision_enabled(o.vision, o.vision_explicit, o.vision_cpu) || o.vision_cpu != 0) return 0.0;
   namespace fs = std::filesystem;
   const fs::path vp(resolve_hy41_vision_dir(o.model_dir, o.vision_model));
   const vision::Hy41VisionConfig vcfg = vision::load_hy41_vision_config_from_path(vp.string());
@@ -252,7 +252,7 @@ void check_options(const serve::Options &o) {
   if (o.context < 2 || o.context > 1048576) {
     throw serve::OptionError("hy41 --context must be 2..1048576");
   }
-  if (o.vision != 0 || o.vision_cpu != 0) {
+  if (vision::hy41_vision_enabled(o.vision, o.vision_explicit, o.vision_cpu)) {
     (void)resolve_hy41_vision_dir(o.model_dir, o.vision_model);
   }
   // Issue #76 pre-load drafter validation: fail fast before loading target weights onto GPUs
@@ -308,7 +308,7 @@ double resolve_dfly_cut(int /*tp*/, double cut_opt, bool cut_explicit) {
 class Backend final : public serve::Backend {
  public:
   explicit Backend(const serve::Options &o) : model_(make_opts(o)) {
-    if (o.vision != 0 || o.vision_cpu != 0) {
+    if (vision::hy41_vision_enabled(o.vision, o.vision_explicit, o.vision_cpu)) {
       const double need_gib = std::max(0.85, hy41_vision_vram_gib(o));
       const auto vdec = serve::decide_vision_cpu_fallback(
           o.vision_cpu, o.vision_cpu_explicit, serve::card0_vram_free_gib(o.tp == 1 ? o.card : 0), need_gib);
@@ -385,7 +385,7 @@ class Backend final : public serve::Backend {
     mo.kv_mode = (o.kv_explicit && o.kv == "int8") ? 0 : 1;  // default int4-g32 (3.80 GiB @ 1M!)
     if (o.hot > 0) mo.hot_experts_override = static_cast<int>(o.hot);
     if (o.reserve_explicit) mo.reserve_vram_gib = std::max(0.0, o.reserve_gib);
-    if (o.vision != 0 && o.vision_cpu == 0) mo.reserve_vram_gib += hy41_vision_vram_gib(o);
+    if (vision::hy41_vision_enabled(o.vision, o.vision_explicit, o.vision_cpu) && o.vision_cpu == 0) mo.reserve_vram_gib += hy41_vision_vram_gib(o);
 
     // DFly2.1 speculative drafter: enabled when --drafter-model is passed OR when --drafter 1 (default) and ../DFly2.1 exists
     // (explicit --drafter 0 always disables it!)

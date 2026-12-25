@@ -349,7 +349,8 @@ class Backend final : public serve::Backend {
           static_cast<float>(o.engram_graft_alpha), /*tau_override=*/-1.0f,
           engram_graft::StreamLayout::Planar, std::move(donor_tok));
       graft_->init_slots(model_.slots(), model_.snap_capacity());
-      model_.set_engram_graft(graft_.get(), ad.meta.insertion_layer);
+      model_.set_engram_graft(graft_.get(), ad.meta.insertion_layer,
+                              ad.meta.adapter_sha256, static_cast<float>(o.engram_graft_alpha), ad.meta.tau);
       std::fprintf(stderr, "server: dory2 Layer-%d DeepSeek Engram graft loaded (%s, alpha=%.3f, tau=%.4f)\n",
                    ad.meta.insertion_layer, o.engram_graft.c_str(), o.engram_graft_alpha, ad.meta.tau);
     }

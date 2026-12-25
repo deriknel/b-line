@@ -65,7 +65,8 @@ class Model final : public core::StepModel {
   sycl::queue *queue() const;
   std::string drafter_name() const;
 
-  void set_engram_graft(engram_graft::GraftLayer *graft, int insertion_layer = 1);
+  void set_engram_graft(engram_graft::GraftLayer *graft, int insertion_layer = 1,
+                        std::string_view adapter_sha256 = {}, float alpha = 0.0f, float tau = 0.0f);
   void set_post_vision_hook(const PostVisionHook *hook);
 
   // core::StepModel interface

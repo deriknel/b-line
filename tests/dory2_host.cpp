@@ -23,6 +23,7 @@
 
 #include "xenithium/arch/dory2/arch.hpp"
 #include "xenithium/arch/dory2/config.hpp"
+#include "arch/dory2/spill_tag.hpp"
 #include "xenithium/arch/dory2/host_model.hpp"
 #include "xenithium/arch/nemotron_h/vision_bridge.hpp"
 #include "xenithium/model/arch.hpp"
@@ -909,9 +910,33 @@ int test_pr90_vram_fit_and_kv_budget() {
   return 0;
 }
 
+int test_spill_tag_engram_graft_invalidation() {
+  const uint64_t base = 0x123456789abcdef0ull;
+  const std::string sha_a(64, 'a');
+  const std::string sha_b(64, 'b');
+  // 1. Ungrafted or alpha==0 preserves base_tag identically
+  CHECK(compute_dory2_spill_tag(base, "", 1.0f, 0.5f, 1) == base);
+  CHECK(compute_dory2_spill_tag(base, sha_a, 0.0f, 0.5f, 1) == base);
+  // 2. Grafted tag differs from ungrafted and is non-zero & deterministic
+  const uint64_t t_l1 = compute_dory2_spill_tag(base, sha_a, 1.0f, 0.5f, 1);
+  const uint64_t t_l38 = compute_dory2_spill_tag(base, sha_a, 1.0f, 0.5f, 38);
+  CHECK(t_l1 != 0 && t_l1 != base);
+  CHECK(t_l38 != 0 && t_l38 != base);
+  CHECK(t_l1 == compute_dory2_spill_tag(base, sha_a, 1.0f, 0.5f, 1));
+  // 3. Different insertion_layer (Prelude L1 vs Post-Loop Coda L38) invalidates spill_tag
+  CHECK(t_l1 != t_l38);
+  // 4. Different adapter SHA, alpha, or tau invalidates spill_tag
+  CHECK(t_l1 != compute_dory2_spill_tag(base, sha_b, 1.0f, 0.5f, 1));
+  CHECK(t_l1 != compute_dory2_spill_tag(base, sha_a, 0.75f, 0.5f, 1));
+  CHECK(t_l1 != compute_dory2_spill_tag(base, sha_a, 1.0f, 0.35f, 1));
+  std::printf("[PASS] test_spill_tag_engram_graft_invalidation\n");
+  return 0;
+}
+
 int main() {
   if (test_config_and_arch() != 0) return 1;
   if (test_pr90_vram_fit_and_kv_budget() != 0) return 1;
+  if (test_spill_tag_engram_graft_invalidation() != 0) return 1;
   if (test_math_primitives() != 0) return 1;
   if (test_exact_numerics_and_bounds() != 0) return 1;
   if (test_vnni2_dpas_pack_parity() != 0) return 1;

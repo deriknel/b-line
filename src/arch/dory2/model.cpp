@@ -31,6 +31,7 @@
 #include "kernels.hpp"
 #include "xenithium/arch/common/gpu_sample.hpp"
 #include "xenithium/arch/dory2/host_model.hpp"
+#include "arch/dory2/spill_tag.hpp"
 #include "xenithium/engram_graft/graft_layer.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
@@ -338,6 +339,7 @@ struct Model::Impl {
   model::KvSpill spill_;
   bool spill_enabled = false;
   bool spill_ram_mode = false;
+  uint64_t base_spill_tag = 0;
   uint64_t spill_tag = 0;
   uint64_t ram_cap = 0;
   uint64_t ram_bytes = 0;
@@ -885,7 +887,8 @@ struct Model::Impl {
       mix(static_cast<uint64_t>(opt.max_ctx));
       mix(static_cast<uint64_t>(draft_enabled ? 1 : 0));
       for (unsigned char ch : opt.model_dir) mix(ch);
-      spill_tag = h;
+      base_spill_tag = h ? h : 1ULL;
+      spill_tag = base_spill_tag;
     }
     std::vector<sycl::queue *> qs = {q};
     sampler.init(qs, std::max(opt.slots, kMaxSpecDepth + 1));
@@ -1383,9 +1386,15 @@ std::vector<server::Device> Model::devices() const { return {m_->dev_info}; }
 sycl::queue *Model::queue() const { return m_->q; }
 std::string Model::drafter_name() const { return m_->draft_enabled ? "loop_draft" : "none"; }
 
-void Model::set_engram_graft(engram_graft::GraftLayer *graft, int insertion_layer) {
+void Model::set_engram_graft(engram_graft::GraftLayer *graft, int insertion_layer,
+                             std::string_view adapter_sha256, float alpha, float tau) {
   m_->graft = graft;
   m_->graft_layer_idx = insertion_layer;
+  if (graft && !adapter_sha256.empty() && alpha != 0.0f) {
+    m_->spill_tag = compute_dory2_spill_tag(m_->base_spill_tag, adapter_sha256, alpha, tau, insertion_layer);
+  } else {
+    m_->spill_tag = m_->base_spill_tag;
+  }
   m_->step_graphs.clear();
   m_->verify_graphs.clear();
 }

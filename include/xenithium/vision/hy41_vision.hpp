@@ -91,6 +91,11 @@ void unfold_hy41_merge_f32(const float *in_vit, int grid_h, int grid_w, int hidd
 // Resolve a Hy4.1 standalone vision pack directory or direct .safetensors file path.
 // Accepts explicit --vision-model (file or directory) or auto-discovers sibling
 // Vision-Hy41/, Vision-SigLIP2-Q8/, Vision/, Vision-Q8/, Vision-BF16/, or vision/ beside model_dir.
+// Explicit `--vision 0` always disables vision even when `--vision-cpu 1` / `XEN_VISION_CPU=1` is set.
+inline bool hy41_vision_enabled(int vision, bool vision_explicit, int vision_cpu) {
+  return vision != 0 || (!vision_explicit && vision_cpu != 0);
+}
+
 std::string resolve_hy41_vision_path(const std::string &model_dir, const std::string &vision_opt);
 
 // Load Hy4.1 vision config from a pack directory or direct .safetensors path (supports flat vision_config.json /
