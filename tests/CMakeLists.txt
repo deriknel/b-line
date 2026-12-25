@@ -351,6 +351,7 @@ target_include_directories(xenithium-test-dory2-host PRIVATE ${PROJECT_SOURCE_DI
 
 xenithium_test(hy41-host SOURCE hy41_host.cpp LIBS xenithium_model xenithium_util)
 xenithium_test(ling33-host SOURCE test_ling33_host.cpp LIBS xenithium_model xenithium_util Threads::Threads)
+xenithium_test(ling33-pack-host SOURCE test_ling33_pack_host.cpp LIBS xenithium_model xenithium_util Threads::Threads)
 target_include_directories(xenithium-test-hy41-host PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 
 xenithium_test(suffix-drafter-v5-host SOURCE test_suffix_drafter_v5_host.cpp LIBS xenithium_serve xenithium_util)

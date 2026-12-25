@@ -3,4 +3,10 @@ xenithium_arch_sources(ling33
     config.cpp
     host_ops.cpp
     arch.cpp
+    pack_loader.cpp
+  DEVICE
+    kernels_esimd.cpp
+    engine_gpu.cpp
+  SERVE
+    serve.cpp
 )
