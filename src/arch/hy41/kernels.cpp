@@ -2293,6 +2293,89 @@ void k_mla_qa_norm_and_kv_store(sycl::queue &q, int rows, int q_lora_rank, int k
   });
 }
 
+template <bool STREAM>
+class Hy41MlaAbsorbQ8M1FmaK;
+
+// 32-WG (2 WGs/head x 16 threads) Direct int8->f32 SIMD-16 FMA MLA Q-absorption + GLM RoPE for rows==1!
+// 2x Xe-core occupancy on 4x B70 (32 WGs vs 16 WGs = 100% of 32 Xe-cores on 70.2 MiB/tok kv_b_uk_i8) + 0 DPAS overhead!
+template <bool STREAM>
+static void launch_mla_absorb_q_q8_m1_fma(sycl::queue &q, const Hy41MlaAbsorbQ8Args &a) {
+  const size_t total_wgs = static_cast<size_t>(a.n_heads) * 2u;
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41MlaAbsorbQ8M1FmaK<STREAM>>(
+        sycl::nd_range<1>(total_wgs * 16u, 16u),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          const size_t wg = it.get_group(0);
+          const int hd = static_cast<int>(wg >> 1);
+          const int half = static_cast<int>(wg & 1u);
+          const int t_loc = static_cast<int>(it.get_local_id(0));  // 0..15
+          const int tile = half * 16 + t_loc;                       // 0..31 -> 512 cols
+
+          const int8_t *wd_h = a.wdata + static_cast<size_t>(hd) * (6u * 32u * 512u);
+          const bf16 *ws_h = a.wscale + static_cast<size_t>(hd) * (6u * 32u * 16u);
+          const bf16 *qh = a.q_full + static_cast<size_t>(hd) * 256u;
+
+          esimd::simd<float, 16> acc(0.0f);
+          for (int g = 0; g < 6; ++g) {
+            const size_t blk = static_cast<size_t>(tile) * 6u + static_cast<size_t>(g);
+            const int8_t *wp = wd_h + blk * 512u;
+            esimd::simd<int8_t, 256> q0, q1;
+            if constexpr (STREAM) {
+              q0 = esimd::block_load<int8_t, 256>(wp, kPastL2);
+              q1 = esimd::block_load<int8_t, 256>(wp + 256, kPastL2);
+            } else {
+              q0 = esimd::block_load<int8_t, 256>(wp);
+              q1 = esimd::block_load<int8_t, 256>(wp + 256);
+            }
+            const esimd::simd<float, 32> xf = esimd::block_load<bf16, 32>(qh + g * 32);
+            const esimd::simd<float, 16> sc = esimd::block_load<bf16, 16>(ws_h + blk * 16u);
+            esimd::simd<float, 16> gsum(0.0f);
+#pragma unroll
+            for (int kp = 0; kp < 8; ++kp) {
+              const float x0 = xf[kp * 2 + 0];
+              const float x1 = xf[kp * 2 + 1];
+              const esimd::simd<float, 16> w0 = q0.template select<16, 2>(kp * 32 + 0);
+              const esimd::simd<float, 16> w1 = q0.template select<16, 2>(kp * 32 + 1);
+              gsum += w0 * x0 + w1 * x1;
+            }
+#pragma unroll
+            for (int kp = 0; kp < 8; ++kp) {
+              const float x0 = xf[16 + kp * 2 + 0];
+              const float x1 = xf[16 + kp * 2 + 1];
+              const esimd::simd<float, 16> w0 = q1.template select<16, 2>(kp * 32 + 0);
+              const esimd::simd<float, 16> w1 = q1.template select<16, 2>(kp * 32 + 1);
+              gsum += w0 * x0 + w1 * x1;
+            }
+            acc += gsum * sc;
+          }
+
+          bf16 *dst = a.q_abs + static_cast<size_t>(hd) * 576u;
+          esimd::block_store<bf16, 16>(dst + tile * 16, esimd::simd<bf16, 16>(acc));
+
+          if (tile < 2) {
+            esimd::simd<bf16, 32> qr = esimd::block_load<bf16, 32>(qh + 192 + tile * 32);
+            if (a.positions && a.rope_theta > 0.0f) {
+              esimd::simd<float, 16> p_exp;
+#pragma unroll
+              for (int u = 0; u < 16; ++u) p_exp[u] = static_cast<float>(2 * (tile * 16 + u)) / 64.0f;
+              const esimd::simd<float, 16> inv_f = 1.0f / esimd::pow(esimd::simd<float, 16>(a.rope_theta), p_exp);
+              const float pos = static_cast<float>(a.positions[0]);
+              esimd::simd<float, 16> sn, cs;
+              esimd_rope_sincos16(pos * inv_f, sn, cs);
+              esimd::simd<float, 32> qrf = qr;
+              const esimd::simd<float, 16> x0 = qrf.template select<16, 2>(0);
+              const esimd::simd<float, 16> x1 = qrf.template select<16, 2>(1);
+              qrf.template select<16, 2>(0) = x0 * cs - x1 * sn;
+              qrf.template select<16, 2>(1) = x1 * cs + x0 * sn;
+              esimd::block_store<bf16, 32>(dst + 512 + tile * 32, esimd::simd<bf16, 32>(qrf));
+            } else {
+              esimd::block_store<bf16, 32>(dst + 512 + tile * 32, qr);
+            }
+          }
+        });
+  });
+}
+
 void k_mla_absorb_q_q8(sycl::queue &q, int rows, int n_heads,
                        const bf16 *q_full, const int8_t *kv_b_uk_i8, const bf16 *kv_b_uk_sc,
                        bf16 *q_abs_576, const int32_t *positions, float rope_theta) {
@@ -2300,8 +2383,14 @@ void k_mla_absorb_q_q8(sycl::queue &q, int rows, int n_heads,
   const Hy41MlaAbsorbQ8Args a{q_full, kv_b_uk_i8, kv_b_uk_sc, q_abs_576, positions, rope_theta, rows, n_heads};
   const bool stream = !hy41_q_is_igpu(q) && (rows <= 8);
   if (rows == 1) {
-    if (stream) launch_mla_absorb_q_q8<1, true>(q, a);
-    else launch_mla_absorb_q_q8<1, false>(q, a);
+    static const bool use_m1_fma = env_flag_on("XEN_HY41_Q8_M1_FMA", true);
+    if (use_m1_fma) {
+      if (stream) launch_mla_absorb_q_q8_m1_fma<true>(q, a);
+      else launch_mla_absorb_q_q8_m1_fma<false>(q, a);
+    } else {
+      if (stream) launch_mla_absorb_q_q8<1, true>(q, a);
+      else launch_mla_absorb_q_q8<1, false>(q, a);
+    }
   } else if (rows <= 4) {
     if (stream) launch_mla_absorb_q_q8<4, true>(q, a);
     else launch_mla_absorb_q_q8<4, false>(q, a);

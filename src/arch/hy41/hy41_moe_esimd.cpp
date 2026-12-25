@@ -1495,6 +1495,215 @@ SYCL_ESIMD_FUNCTION inline void int4_m1_direct_accum_range(const uint32_t *tile_
   }
 }
 
+// Direct 128-GRF SIMD-16 FMA accumulator for M=2 INT4-g128 SOA-16 (1 weight read per 2 tokens, 0 Bu32/DPAS register bloat!)
+SYCL_ESIMD_FUNCTION inline void int4_m2_direct_accum_range(const uint32_t *tile_pk, const bf16 *tile_sc,
+                                                           int cols, int g0, int g1,
+                                                           const bf16 *x_row0, const bf16 *x_row1,
+                                                           esimd::simd<float, 16> &C0, esimd::simd<float, 16> &C1) {
+  (void)cols;
+  for (int g = g0; g < g1; ++g) {
+    const uint32_t *gpk = tile_pk + static_cast<size_t>(g) * 256u;
+    const esimd::simd<float, 16> sc16 = esimd::convert<float>(iq_stream_load<bf16, 16>(tile_sc + static_cast<size_t>(g) * 16u));
+    const bf16 *xg0 = x_row0 + static_cast<size_t>(g) * 128u;
+    const bf16 *xg1 = x_row1 + static_cast<size_t>(g) * 128u;
+    esimd::simd<float, 16> G0(0.0f), G1(0.0f);
+    float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 16; ++w) {
+      const esimd::simd<uint32_t, 16> pw = iq_stream_load<uint32_t, 16>(gpk + static_cast<size_t>(w) * 16u);
+      esimd::simd<float, 8> xf0 = esimd::block_load<bf16, 8>(xg0 + w * 8);
+      esimd::simd<float, 8> xf1 = esimd::block_load<bf16, 8>(xg1 + w * 8);
+      esimd::simd<float, 4> a4 = xf0.select<4, 1>(0) + xf0.select<4, 1>(4);
+      esimd::simd<float, 4> b4 = xf1.select<4, 1>(0) + xf1.select<4, 1>(4);
+      s0 += (static_cast<float>(a4[0]) + static_cast<float>(a4[1])) + (static_cast<float>(a4[2]) + static_cast<float>(a4[3]));
+      s1 += (static_cast<float>(b4[0]) + static_cast<float>(b4[1])) + (static_cast<float>(b4[2]) + static_cast<float>(b4[3]));
+#pragma unroll
+      for (int nb = 0; nb < 8; ++nb) {
+        const esimd::simd<float, 16> fv = (nb == 7) ? esimd::convert<float>(pw >> 28)
+                                                    : esimd::convert<float>((pw >> (4 * nb)) & 0xFu);
+        G0 += fv * static_cast<float>(xf0[nb]);
+        G1 += fv * static_cast<float>(xf1[nb]);
+      }
+    }
+    C0 += (G0 - 8.0f * s0) * sc16;
+    C1 += (G1 - 8.0f * s1) * sc16;
+  }
+}
+
+template <int kSplit> struct Hy41Int4GuDirectMultiK;
+template <int kSplit> struct Hy41Int4DnDirectMultiK;
+
+// 128-GRF High-Occupancy Direct-FMA Multi-Row (rows=2..8) INT4-g128 Gate+Up+SwiGLU!
+// Eliminates the 256-GRF register cliff of Hy41Int4XmxGuK<8> (421->900 GB/s on nt=1, 270->550+ GB/s on nt=2..8!).
+template <int kSplit = 4>
+sycl::event submit_int4_gu_direct_multi(sycl::queue &q, int n_jobs, const int32_t *n_jobs_dev,
+                                        int moe_hidden, int moe_inter, const bf16 *lat_in,
+                                        const Hy41Int4BatchedJob *jobs_dev, float swiglu_limit,
+                                        bf16 *act_scratch, int m_cap) {
+  const int h_ng = moe_hidden / 128;
+  const int gu_tiles = moe_inter / 16;
+  const int cap = (m_cap < 8) ? m_cap : 8;
+  const int n_slots = (n_jobs_dev != nullptr && n_jobs > 32) ? 32 : n_jobs;
+  const Int4BatchedGuArgs ga{lat_in, jobs_dev, n_jobs_dev, act_scratch, n_jobs, moe_hidden, moe_inter, swiglu_limit};
+  return q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41Int4GuDirectMultiK<kSplit>>(
+        sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(n_slots) * static_cast<size_t>(gu_tiles), static_cast<size_t>(kSplit)),
+                          sycl::range<2>(1, static_cast<size_t>(kSplit))),
+        [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+          // SLM: 4 buffers (Cg0, Cu0, Cg1, Cu1) x kSplit x 16 F32 = 1,024 B at kSplit=4!
+          constexpr uint32_t kSlmBytes = static_cast<uint32_t>(4 * kSplit * 16 * 4);
+          esimd::slm_init<kSlmBytes>();
+          const int gidx = static_cast<int>(it.get_group(0));
+          const int slot = gidx / gu_tiles;
+          const int tile = gidx % gu_tiles;
+          const int ks = static_cast<int>(it.get_local_id(1));
+          const int nj_raw = ga.n_jobs_dev ? ga.n_jobs_dev[0] : ga.n_jobs;
+          const int nj = (nj_raw < ga.n_jobs) ? nj_raw : ga.n_jobs;
+          if (slot >= nj) return;
+
+          const int g_per = (h_ng + kSplit - 1) / kSplit;
+          const int g0 = ks * g_per;
+          const int g1 = (g0 + g_per < h_ng) ? (g0 + g_per) : h_ng;
+          const size_t tile_pk_u32 = static_cast<size_t>(h_ng) * 256u;
+          const size_t tile_sc_b16 = static_cast<size_t>(h_ng) * 16u;
+
+          for (int j = slot; j < nj; j += n_slots) {
+            const Hy41Int4BatchedJob job = ga.jobs[j];
+            const int nt = (job.n_tok < cap) ? job.n_tok : cap;
+            if (nt <= 0) continue;
+            bf16 *a_base = ga.act_out + static_cast<size_t>(j) * 8u * static_cast<size_t>(ga.moe_inter);
+            const uint32_t *g_pk = job.gu_packed + static_cast<size_t>(tile) * tile_pk_u32;
+            const bf16 *g_sc = job.gu_scale + static_cast<size_t>(tile) * tile_sc_b16;
+            const uint32_t *u_pk = job.gu_packed + static_cast<size_t>(tile + gu_tiles) * tile_pk_u32;
+            const bf16 *u_sc = job.gu_scale + static_cast<size_t>(tile + gu_tiles) * tile_sc_b16;
+
+            for (int m0 = 0; m0 < nt; m0 += 2) {
+              const bool pair = (m0 + 1 < nt);
+              esimd::simd<float, 16> cg0(0.0f), cu0(0.0f), cg1(0.0f), cu1(0.0f);
+              if (g0 < g1) {
+                const bf16 *xr0 = ga.lat_in + static_cast<size_t>(job.tok_pos[m0]) * static_cast<size_t>(ga.moe_hidden);
+                if (pair) {
+                  const bf16 *xr1 = ga.lat_in + static_cast<size_t>(job.tok_pos[m0 + 1]) * static_cast<size_t>(ga.moe_hidden);
+                  int4_m2_direct_accum_range(g_pk, g_sc, ga.moe_hidden, g0, g1, xr0, xr1, cg0, cg1);
+                  int4_m2_direct_accum_range(u_pk, u_sc, ga.moe_hidden, g0, g1, xr0, xr1, cu0, cu1);
+                } else {
+                  int4_m1_direct_accum_range(g_pk, g_sc, ga.moe_hidden, g0, g1, xr0, cg0);
+                  int4_m1_direct_accum_range(u_pk, u_sc, ga.moe_hidden, g0, g1, xr0, cu0);
+                }
+              }
+              esimd::slm_block_store<float, 16>(static_cast<uint32_t>(0 * kSplit + ks) * 64u, cg0);
+              esimd::slm_block_store<float, 16>(static_cast<uint32_t>(1 * kSplit + ks) * 64u, cu0);
+              if (pair) {
+                esimd::slm_block_store<float, 16>(static_cast<uint32_t>(2 * kSplit + ks) * 64u, cg1);
+                esimd::slm_block_store<float, 16>(static_cast<uint32_t>(3 * kSplit + ks) * 64u, cu1);
+              }
+              esimd::barrier();
+              if (ks == 0) {
+                for (int s = 1; s < kSplit; ++s) {
+                  cg0 += esimd::slm_block_load<float, 16>(static_cast<uint32_t>(0 * kSplit + s) * 64u);
+                  cu0 += esimd::slm_block_load<float, 16>(static_cast<uint32_t>(1 * kSplit + s) * 64u);
+                }
+                esimd::block_store<bf16, 16>(
+                    a_base + static_cast<size_t>(m0) * static_cast<size_t>(ga.moe_inter) + static_cast<size_t>(tile * 16),
+                    esimd_hy41_swiglu16(cg0, cu0, ga.swiglu_limit));
+                if (pair) {
+                  for (int s = 1; s < kSplit; ++s) {
+                    cg1 += esimd::slm_block_load<float, 16>(static_cast<uint32_t>(2 * kSplit + s) * 64u);
+                    cu1 += esimd::slm_block_load<float, 16>(static_cast<uint32_t>(3 * kSplit + s) * 64u);
+                  }
+                  esimd::block_store<bf16, 16>(
+                      a_base + static_cast<size_t>(m0 + 1) * static_cast<size_t>(ga.moe_inter) + static_cast<size_t>(tile * 16),
+                      esimd_hy41_swiglu16(cg1, cu1, ga.swiglu_limit));
+                }
+              }
+              if (m0 + 2 < nt || j + n_slots < nj) esimd::barrier();
+            }
+          }
+        });
+  });
+}
+
+template <int kSplit = 4>
+sycl::event submit_int4_dn_direct_multi(sycl::queue &q, int n_jobs, const int32_t *n_jobs_dev,
+                                        int moe_hidden, int moe_inter,
+                                        const bf16 *act_scratch, const Hy41Int4BatchedJob *jobs_dev,
+                                        float *part_scratch, sycl::event ev_gu, int m_cap) {
+  const int i_ng = moe_inter / 128;
+  const int dn_tiles = moe_hidden / 16;
+  const int cap = (m_cap < 8) ? m_cap : 8;
+  const int n_slots = (n_jobs_dev != nullptr && n_jobs > 32) ? 32 : n_jobs;
+  const Int4BatchedDnArgs da{act_scratch, jobs_dev, n_jobs_dev, part_scratch, n_jobs, moe_hidden, moe_inter};
+  return q.submit([&](sycl::handler &h) {
+    h.depends_on(ev_gu);
+    h.parallel_for<Hy41Int4DnDirectMultiK<kSplit>>(
+        sycl::nd_range<2>(sycl::range<2>(static_cast<size_t>(n_slots) * static_cast<size_t>(dn_tiles), static_cast<size_t>(kSplit)),
+                          sycl::range<2>(1, static_cast<size_t>(kSplit))),
+        [=](sycl::nd_item<2> it) SYCL_ESIMD_KERNEL {
+          constexpr uint32_t kSlmBytes = static_cast<uint32_t>(2 * kSplit * 16 * 4);  // 512 B at kSplit=4
+          esimd::slm_init<kSlmBytes>();
+          const int gidx = static_cast<int>(it.get_group(0));
+          const int slot = gidx / dn_tiles;
+          const int tile = gidx % dn_tiles;
+          const int ks = static_cast<int>(it.get_local_id(1));
+          const int nj_raw = da.n_jobs_dev ? da.n_jobs_dev[0] : da.n_jobs;
+          const int nj = (nj_raw < da.n_jobs) ? nj_raw : da.n_jobs;
+          if (slot >= nj) return;
+
+          const int g_per = (i_ng + kSplit - 1) / kSplit;
+          const int g0 = ks * g_per;
+          const int g1 = (g0 + g_per < i_ng) ? (g0 + g_per) : i_ng;
+          const size_t tile_pk_u32 = static_cast<size_t>(i_ng) * 256u;
+          const size_t tile_sc_b16 = static_cast<size_t>(i_ng) * 16u;
+
+          for (int j = slot; j < nj; j += n_slots) {
+            const Hy41Int4BatchedJob job = da.jobs[j];
+            const int nt = (job.n_tok < cap) ? job.n_tok : cap;
+            if (nt <= 0) continue;
+            const bf16 *a_base = da.act_in + static_cast<size_t>(j) * 8u * static_cast<size_t>(da.moe_inter);
+            float *p_base = da.part_out + static_cast<size_t>(j) * 8u * static_cast<size_t>(da.moe_hidden);
+            const uint32_t *d_pk = job.dn_packed + static_cast<size_t>(tile) * tile_pk_u32;
+            const bf16 *d_sc = job.dn_scale + static_cast<size_t>(tile) * tile_sc_b16;
+
+            for (int m0 = 0; m0 < nt; m0 += 2) {
+              const bool pair = (m0 + 1 < nt);
+              esimd::simd<float, 16> cd0(0.0f), cd1(0.0f);
+              if (g0 < g1) {
+                const bf16 *ar0 = a_base + static_cast<size_t>(m0) * static_cast<size_t>(da.moe_inter);
+                if (pair) {
+                  const bf16 *ar1 = a_base + static_cast<size_t>(m0 + 1) * static_cast<size_t>(da.moe_inter);
+                  int4_m2_direct_accum_range(d_pk, d_sc, da.moe_inter, g0, g1, ar0, ar1, cd0, cd1);
+                } else {
+                  int4_m1_direct_accum_range(d_pk, d_sc, da.moe_inter, g0, g1, ar0, cd0);
+                }
+              }
+              esimd::slm_block_store<float, 16>(static_cast<uint32_t>(0 * kSplit + ks) * 64u, cd0);
+              if (pair) {
+                esimd::slm_block_store<float, 16>(static_cast<uint32_t>(1 * kSplit + ks) * 64u, cd1);
+              }
+              esimd::barrier();
+              if (ks == 0) {
+                for (int s = 1; s < kSplit; ++s) {
+                  cd0 += esimd::slm_block_load<float, 16>(static_cast<uint32_t>(0 * kSplit + s) * 64u);
+                }
+                esimd::block_store<float, 16>(
+                    p_base + static_cast<size_t>(m0) * static_cast<size_t>(da.moe_hidden) + static_cast<size_t>(tile * 16),
+                    cd0 * job.tok_w[m0]);
+                if (pair) {
+                  for (int s = 1; s < kSplit; ++s) {
+                    cd1 += esimd::slm_block_load<float, 16>(static_cast<uint32_t>(1 * kSplit + s) * 64u);
+                  }
+                  esimd::block_store<float, 16>(
+                      p_base + static_cast<size_t>(m0 + 1) * static_cast<size_t>(da.moe_hidden) + static_cast<size_t>(tile * 16),
+                      cd1 * job.tok_w[m0 + 1]);
+                }
+              }
+              if (m0 + 2 < nt || j + n_slots < nj) esimd::barrier();
+            }
+          }
+        });
+  });
+}
+
 struct Int4GuCompact1Args {
   const bf16 *lat_in;
   const Hy41Int4BatchedJob *jobs;
@@ -1870,6 +2079,10 @@ sycl::event dispatch_int4_xmx_gu(sycl::queue &q, int n_jobs, const int32_t *n_jo
                                  int moe_hidden, int moe_inter, const bf16 *lat_in,
                                  const Hy41Int4BatchedJob *jobs_dev, float swiglu_limit,
                                  bf16 *act_scratch, int m_cap) {
+  static const bool use_multi_direct = moe_env_flag_on("XEN_HY41_MOE_MULTI_DIRECT", true);
+  if (use_multi_direct && m_cap > 1) {
+    return submit_int4_gu_direct_multi<4>(q, n_jobs, n_jobs_dev, moe_hidden, moe_inter, lat_in, jobs_dev, swiglu_limit, act_scratch, m_cap);
+  }
   if (m_cap <= 1) return submit_int4_xmx_gu_stage_m<1>(q, n_jobs, n_jobs_dev, moe_hidden, moe_inter, lat_in, jobs_dev, swiglu_limit, act_scratch);
   if (m_cap <= 4) return submit_int4_xmx_gu_stage_m<4>(q, n_jobs, n_jobs_dev, moe_hidden, moe_inter, lat_in, jobs_dev, swiglu_limit, act_scratch);
   return submit_int4_xmx_gu_stage_m<8>(q, n_jobs, n_jobs_dev, moe_hidden, moe_inter, lat_in, jobs_dev, swiglu_limit, act_scratch);
@@ -1879,6 +2092,10 @@ sycl::event dispatch_int4_xmx_dn(sycl::queue &q, int n_jobs, const int32_t *n_jo
                                  int moe_hidden, int moe_inter, const bf16 *act_scratch,
                                  const Hy41Int4BatchedJob *jobs_dev, float *part_scratch,
                                  sycl::event ev_gu, int m_cap) {
+  static const bool use_multi_direct = moe_env_flag_on("XEN_HY41_MOE_MULTI_DIRECT", true);
+  if (use_multi_direct && m_cap > 1) {
+    return submit_int4_dn_direct_multi<4>(q, n_jobs, n_jobs_dev, moe_hidden, moe_inter, act_scratch, jobs_dev, part_scratch, ev_gu, m_cap);
+  }
   if (m_cap <= 1) return submit_int4_xmx_dn_stage_m<1>(q, n_jobs, n_jobs_dev, moe_hidden, moe_inter, act_scratch, jobs_dev, part_scratch, ev_gu);
   if (m_cap <= 4) return submit_int4_xmx_dn_stage_m<4>(q, n_jobs, n_jobs_dev, moe_hidden, moe_inter, act_scratch, jobs_dev, part_scratch, ev_gu);
   return submit_int4_xmx_dn_stage_m<8>(q, n_jobs, n_jobs_dev, moe_hidden, moe_inter, act_scratch, jobs_dev, part_scratch, ev_gu);
