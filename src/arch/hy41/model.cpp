@@ -79,7 +79,8 @@ int auto_hot_experts_per_layer(const Config &cfg, int tp, int slots, int max_ctx
                                const Hy41PackSummary &pack_fmts, int swa_ring_cap, int mr_batch = 512) {
   // logits_f32 is capped to logits_rows (32..128) rather than mr_batch, reclaiming 221-1873 MiB on TP=1!
   const int max_h = std::max(cfg.dsa_head_range(0, tp).count, cfg.swa_head_range(0, tp).count);
-  const size_t per_row_scratch = size_t{240} * 1024u + static_cast<size_t>(max_h) * 4352u;
+  // Exact CardScratch per-row upper bound (incl. idx_q/idx_topk_out/mlp_gate/mlp_up/eng_kv_out).
+  const size_t per_row_scratch = size_t{336} * 1024u + static_cast<size_t>(max_h) * 4352u;
   const size_t extra_mr_scratch =
       (mr_batch > 512) ? static_cast<size_t>(mr_batch - 512) * per_row_scratch : 0u;
   const int logits_rows_est = std::min(std::max({mr_batch, slots, kMaxP2pRows}), std::max({32, slots * 8, kMaxP2pRows}));
@@ -138,11 +139,15 @@ int auto_hot_experts_per_layer(const Config &cfg, int tp, int slots, int max_ctx
   const size_t base_dense_iq = use_dense_i8 ? static_cast<size_t>(1.30e9 + 6.00e9 / tp)
                                             : static_cast<size_t>(2.85e9 + 7.10e9 / tp);
   const size_t dense_est = (base_dense_iq > dq_save_est) ? (base_dense_iq - dq_save_est) : base_dense_iq;
-  const size_t base_res_iq = (size_t{550} * 1024 * 1024 > logits_save_512 + size_t{320} * 1024 * 1024) ? (size_t{550} * 1024 * 1024 - logits_save_512) : size_t{320} * 1024 * 1024;
+  // Keep base_res_iq >= 550 MiB (covers mr=512 scratch + 72 MiB moe_act/part + 16 MiB mla_split + logits_rows);
+  // on TP=1 with large prefill chunks (mr >= 512), reserve 896 MiB NEO L0 residency headroom (prevents CSR::makeResident OOM)
+  // while keeping TP > 1 at 384 MiB so 2x B60 pure-VRAM auto-fit stays untouched.
+  const size_t base_res_iq = size_t{550} * 1024 * 1024;
   const size_t scratch_res = base_res_iq + extra_mr_scratch;
   const size_t non_exp_est = dense_est + dsa_kv + swa_kv + extra_res + scratch_res;
+  const size_t neo_headroom = (tp == 1) ? (size_t{896} * 1024 * 1024) : (size_t{384} * 1024 * 1024);
   const size_t usable =
-      (card_vram_bytes > size_t{2} * 1024 * 1024 * 1024) ? (card_vram_bytes - size_t{384} * 1024 * 1024) : card_vram_bytes;
+      (card_vram_bytes > size_t{2} * 1024 * 1024 * 1024) ? (card_vram_bytes - neo_headroom) : card_vram_bytes;
   if (usable <= non_exp_est || bytes_per_e_all_layers == 0) return 0;
   const size_t avail_for_exp = usable - non_exp_est;
   const int fit = static_cast<int>(avail_for_exp / bytes_per_e_all_layers);
