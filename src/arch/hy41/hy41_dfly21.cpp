@@ -2661,7 +2661,7 @@ struct Hy41Dfly21Drafter::Impl {
                         const uint16_t *d_embed_bf16 = nullptr) {
     const int H = cfg.hidden_size;
     const int V = cfg.vocab_size;
-    const int n_steps = std::clamp(max_steps, 1, std::min(cfg.lc_num_slots, 7));
+    const int n_steps = std::clamp(max_steps, 1, std::max(1, std::min(cfg.lc_num_slots, 7)));
 
     if (!mask_emb_uploaded) {
       const int mid = std::clamp(cfg.mask_token_id, 0, vocab_size - 1);

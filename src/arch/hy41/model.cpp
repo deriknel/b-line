@@ -2635,7 +2635,7 @@ struct Model::Impl {
           cs[0].slot_h_norm_bf16 + static_cast<size_t>(slot) * static_cast<size_t>(H));
       ok = dfly21->draft_block_resident_gpu(
           slot, anchor_tok, ctx_len, ctx_len, d_h_tgt,
-          cw[0].embed_host_bf16.data(), cfg.vocab, dfly_steps, static_cast<float>(opt.drafter_cut),
+          cw[0].embed_host_bf16.data(), std::min<int>(cfg.vocab, static_cast<int>(cw[0].embed_host_bf16.size() / static_cast<size_t>(H))), dfly_steps, static_cast<float>(opt.drafter_cut),
           use_graphs, dout, dms, err, cs[0].embed_usm_host);
     } else {
       Dfly21ContextView ctx;
