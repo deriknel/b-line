@@ -53,6 +53,8 @@ struct ModelOptions {
   bool drafter_depth_explicit = false;
   int drafter_depth = 5;                      // 1..7 drafted tokens per verify pass
   double drafter_cut = 0.02;                  // confidence probability cutoff (0 = disabled)
+  double drafter_adaptive_cut = 0.0;          // cumulative confidence verify trim (0 = off, default)
+  bool release_weight_page_cache = false;     // release OS page cache for weight shards right after VRAM upload
   bool graphs = true;                         // persistent multi-card SYCL command_graph capture/replay (L0 v2)
   bool copy_lookup = false;                   // lossless context copy-lookup (--copy-lookup 1, 0.00 GiB VRAM)
   bool ze_tree = true;                        // exact T=1.0 16-node adaptive ZE tree (--spec-mode ze|exact)

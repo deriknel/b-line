@@ -369,3 +369,9 @@ xenithium_test(vit-cpu-fallback-host SOURCE test_vit_cpu_fallback_host.cpp LIBS 
 
 xenithium_test(dspine2-host SOURCE test_dspine2_host.cpp LIBS xenithium_model xenithium_util)
 target_include_directories(xenithium-test-dspine2-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
+
+xenithium_test(page-cache-host SOURCE test_page_cache_host.cpp LIBS xenithium_util)
+target_include_directories(xenithium-test-page-cache-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
+
+xenithium_test(hy41-adaptive-verify-host SOURCE test_hy41_adaptive_verify_host.cpp LIBS xenithium_util)
+target_include_directories(xenithium-test-hy41-adaptive-verify-host PRIVATE ${PROJECT_SOURCE_DIR}/include)

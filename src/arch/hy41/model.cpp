@@ -31,6 +31,8 @@
 #include "xenithium/arch/common/gpu_sample.hpp"
 #include "xenithium/arch/hy41/hy41_cpu_moe.hpp"
 #include "xenithium/arch/hy41/hy41_dfly21.hpp"
+#include "xenithium/arch/hy41/adaptive_verify.hpp"
+#include "xenithium/util/page_cache.hpp"
 #include "xenithium/arch/hy41/hy41_moe_esimd.hpp"
 #include "xenithium/arch/hy41/weights.hpp"
 #include "xenithium/model/checkpoint.hpp"
@@ -612,6 +614,24 @@ struct Model::Impl {
       for (auto &t : ths) t.join();
       if (err) std::rethrow_exception(err);
     }
+    if (opt.release_weight_page_cache) {
+      std::vector<std::string> shard_paths;
+      shard_paths.reserve(ck.shards().size());
+      for (const auto &sh : ck.shards()) {
+        if (sh.path.size() >= 12 && sh.path.compare(sh.path.size() - 12, 12, ".safetensors") == 0)
+          shard_paths.push_back(sh.path);
+      }
+      util::PageCacheReleaseOptions pco;
+      if (!ed.empty()) pco.exclude_paths.push_back(ed);
+      pco.skip_mmap_backed = true;
+      pco.skip_open_fds = true;
+      const auto pst = util::release_weight_files_page_cache(shard_paths, pco);
+      std::fprintf(stderr,
+                   "hy41: released OS weight page cache (%zu/%zu shards, %.2f GiB; skipped mmap=%zu open=%zu excl=%zu)\n",
+                   pst.files_released, shard_paths.size(),
+                   static_cast<double>(pst.bytes_released) / 1073741824.0,
+                   pst.files_skipped_mmap, pst.files_skipped_open_fd, pst.files_skipped_excluded);
+    }
 
     // Start EPYC AVX2+FMA CPU cold-expert pool whenever ANY cold experts live in host RAM!
     any_cold = false;
@@ -934,10 +954,10 @@ struct Model::Impl {
       }
       const auto &dst = dfly21->stats();
       std::fprintf(stderr,
-                   "hy41: DFly2.1 drafter loaded (%s, mode=%s, ring=%d, depth=%d, cut=%.3f, GPU=%.2f GiB, host=%.2f GiB, %.2fs)\n",
+                   "hy41: DFly2.1 drafter loaded (%s, mode=%s, ring=%d, depth=%d, cut=%.3f, adaptive_cut=%.3f, GPU=%.2f GiB, host=%.2f GiB, %.2fs)\n",
                    dfly_path.c_str(), dst.cpu_mode ? "CPU (0 VRAM)" : "GPU XMX-Q8+INT4+Ring",
                    dfly21->gpu_kv_ring_cap(),
-                   opt.drafter_depth, opt.drafter_cut,
+                   opt.drafter_depth, opt.drafter_cut, opt.drafter_adaptive_cut,
                    static_cast<double>(dst.gpu_bytes) / 1073741824.0,
                    static_cast<double>(dst.host_bytes) / 1073741824.0, dst.load_seconds);
     }
@@ -2729,15 +2749,14 @@ struct Model::Impl {
     if (prof.enabled) prof.dfly_ms += dms;
     if (!ok || dout.draft_tokens.empty()) return {};
 
-    int n_conf = 0;
     const int n_out = std::min<int>(dfly_steps, static_cast<int>(dout.draft_tokens.size()));
-    for (int i = 0; i < n_out; ++i) {
-      if (i > 0 && opt.drafter_cut > 0.0 && i < static_cast<int>(dout.conf_probs.size()) &&
-          static_cast<double>(dout.conf_probs[static_cast<size_t>(i)]) < opt.drafter_cut) {
-        break;
-      }
-      ++n_conf;
-    }
+    AdaptiveVerifyConfig av_cfg;
+    av_cfg.per_step_cut = opt.drafter_cut;
+    av_cfg.adaptive_cum_cut = opt.drafter_adaptive_cut;
+    av_cfg.min_k = 1;
+    av_cfg.max_k = dfly_steps;
+    const auto av = select_adaptive_verify_k(dout.conf_probs.data(), dout.conf_probs.size(), n_out, av_cfg);
+    const int n_conf = av.k;
     if (n_conf <= 0) return {};
 
     if (want_ze_tree && static_cast<int>(dout.top4_cands.size()) >= n_conf) {

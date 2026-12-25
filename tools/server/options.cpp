@@ -408,6 +408,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--drafter-depth", "N", i32(o.drafter_depth)},
       {"--drafter-defer", "N", i32(o.drafter_defer)},
       {"--drafter-cut", "P", f64(o.drafter_cut)},
+      {"--drafter-adaptive-cut", "P", f64(o.drafter_adaptive_cut)},
       {"--drafter-tree", "N", i32(o.drafter_tree)},
       {"--drafter-tree-seqs", "N", i32(o.drafter_tree_seqs)},
       {"--drafter-tree-noise", "auto|on|off", str(o.drafter_tree_noise)},
@@ -493,6 +494,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--markup-guard", "0|1", [&](const std::string &v) { o.markup_guard = v == "1" ? 1 : v == "0" ? 0 : -2; }},
       // serving loop
       {"--warmup", "0|1", on(o.warmup)},
+      {"--release-weight-page-cache", "0|1", i32(o.release_weight_page_cache)},
       {"--sample-threads", "N", i32(o.sample_threads)},
       {"--max-queue", "N", i32(o.max_queue)},
       {"--max-body-bytes", "N", i64(o.max_body_bytes)},
@@ -609,6 +611,10 @@ int validate(const serve::Options &o) {
     return bad("--engram-graft-alpha takes a finite value >= 0.0 (0.0 = bit-exact bypass, 1.0 = default)");
   if (o.drafter_depth < 0 || o.drafter_depth > 15) return bad("--drafter-depth takes 0..15");
   if (o.drafter_int4 != 0 && o.drafter_int4 != 1) return bad("--drafter-int4 takes 0 or 1");
+  if (!std::isfinite(o.drafter_adaptive_cut) || o.drafter_adaptive_cut < 0.0 || o.drafter_adaptive_cut >= 1.0)
+    return bad("--drafter-adaptive-cut takes a probability in [0, 1)");
+  if (o.release_weight_page_cache != 0 && o.release_weight_page_cache != 1)
+    return bad("--release-weight-page-cache takes 0 or 1");
   if (o.dory_loops != 0 && (o.dory_loops < 1 || o.dory_loops > 4)) return bad("--dory-loops takes 1..4");
   if (!o.dory_kv_mode.empty() && o.dory_kv_mode != "last_loop" && o.dory_kv_mode != "per_loop") return bad("--dory-kv-mode takes last_loop or per_loop");
   if (o.dory_loop_draft != -1 && o.dory_loop_draft != 0 && o.dory_loop_draft != 1) return bad("--dory-loop-draft takes 0 or 1");
@@ -843,6 +849,20 @@ int parse(int argc, char **argv, serve::Options &o) {
         const double x = std::strtod(v, &end);
         o.drafter_cut = (errno == 0 && end != v && *end == '\0' && std::isfinite(x)) ? x : -1.0;
         o.drafter_cut_explicit = true;
+      }
+    if (!given("--drafter-adaptive-cut"))
+      if (const char *v = std::getenv("XEN_DRAFTER_ADAPTIVE_CUT"); v && v[0] != '\0') {
+        char *end = nullptr;
+        errno = 0;
+        const double x = std::strtod(v, &end);
+        o.drafter_adaptive_cut = (errno == 0 && end != v && *end == '\0' && std::isfinite(x)) ? x : -1.0;
+      }
+    if (!given("--release-weight-page-cache"))
+      if (const char *v = std::getenv("XEN_RELEASE_WEIGHT_PAGE_CACHE"); v && v[0] != '\0') {
+        char *end = nullptr;
+        errno = 0;
+        const long x = std::strtol(v, &end, 10);
+        o.release_weight_page_cache = (errno == 0 && end != v && *end == '\0' && (x == 0 || x == 1)) ? static_cast<int>(x) : -1;
       }
     if (!given("--sample-threads"))
       if (const char *v = std::getenv("XEN_SAMPLE_THREADS"); v && v[0] != '\0') {

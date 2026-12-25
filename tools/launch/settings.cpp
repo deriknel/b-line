@@ -357,6 +357,14 @@ const char *brief_of(std::string_view key) {
        "Gives: + decode speed at one stream.\n"
        "Takes: - nothing.\n"
        "Output: the same."},
+      {"XEN_DRAFTER_ADAPTIVE_CUT",
+       "Hy4.1 DFly2.1 / DBlaze confidence-guided adaptive verification: dynamically trims verify length once cumulative confidence `prod(conf_probs)` falls below this threshold, skipping low-yield MoE verify rows on high-entropy turns.\n"
+       "\n"
+       "`0`  off (the default)\n"
+       "\n"
+       "Gives: + decode speed on high-entropy turns.\n"
+       "Takes: - nothing.\n"
+       "Output: identical (exact rejection sampling)."},
       {"XEN_DRAFTER_TREE",
        "With a block drafter: guess a small tree of alternatives (up to this many guesses) instead of one line, and keep the longest branch the model agrees with. Greedy and sampled requests.\n"
        "\n"
@@ -1109,6 +1117,15 @@ const char *brief_of(std::string_view key) {
        "Gives: + time to first token of the first real request.\n"
        "Takes: - the server is ready a moment later. Leaves no trace in the stats.\n"
        "KV context (qwen35 / llama / flint): without it the auto pool keeps 1.5 GiB more per card free for the kernels' first use, so it holds fewer tokens."},
+      {"XEN_RELEASE_WEIGHT_PAGE_CACHE",
+       "After GPU-resident weight shards finish uploading to VRAM, advise Linux (`posix_fadvise POSIX_FADV_DONTNEED`) to release their duplicate clean OS page-cache pages, while keeping mmap-backed and open-fd runtime tables (Engram, PLE, cold offload) hot in RAM.\n"
+       "\n"
+       "`0`  off (the default)\n"
+       "`1`  release clean shard page cache after load\n"
+       "\n"
+       "Gives (1): + free host RAM on 64 GB machines running large models.\n"
+       "Takes (1): - restarting the same model reads weights from NVMe again.\n"
+       "Output: identical."},
       {"XEN_LOG_INTERVAL",
        "Seconds between the server's status lines in the log while it is busy: step time, prefill speed, KV pool, prefix cache, host RAM.\n"
        "\n"
@@ -1942,6 +1959,13 @@ std::vector<Spec> schema() {
     s.names = {{"0", "off"}};
   }
   {
+    auto &s = add("XEN_DRAFTER_ADAPTIVE_CUT", "Adaptive verify confidence cut", spec, Kind::Float);
+    s.lo = 0;
+    s.hi = 0.99;
+    s.choices = {"0", "0.1", "0.2", "0.35"};
+    s.names = {{"0", "off"}};
+  }
+  {
     auto &s = add("XEN_DRAFTER_TREE", "DFlash draft tree", spec, Kind::Int);
     s.scope = Scope::Qwen35;
     s.lo = 0;
@@ -2534,6 +2558,7 @@ std::vector<Spec> schema() {
     s.unit = "threads";
   }
   add("XEN_WARMUP", "Warm-up", rt, Kind::Bool);
+  add("XEN_RELEASE_WEIGHT_PAGE_CACHE", "Release weight page cache", rt, Kind::Bool);
   {
     auto &s = add("XEN_LOG_INTERVAL", "Status log interval", rt, Kind::Float);
     s.lo = 0;
