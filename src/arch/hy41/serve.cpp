@@ -371,9 +371,10 @@ std::string plan_fn(const serve::Options &o, const model::ModelConfig &mc, std::
   const int tp = o.tp > 0 ? o.tp : 4;
   const int64_t ctx = o.context > 0 ? o.context : 32768;
   const int slots = o.slots > 0 ? o.slots : 8;
+  const int chunk = o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 1024) : 512;
   const bool i4 = !(o.kv_explicit && o.kv == "int8");
   const double kv_gib = (static_cast<double>(c.n_dsa_layers()) * slots * ctx * 576.0 * (i4 ? 0.5625 : 1.0625) +
-                         static_cast<double>(c.n_swa_layers()) * slots * (c.sliding_window + 16) * 576.0 * 2.0) /
+                         static_cast<double>(c.n_swa_layers()) * slots * (c.sliding_window + std::max(16, chunk)) * 576.0 * 2.0) /
                         1073741824.0;
   const double exp_gib = 71.35 / static_cast<double>(tp);
   std::ostringstream ss;
