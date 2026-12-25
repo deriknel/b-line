@@ -32,6 +32,7 @@
 #include "xenithium/arch/hy41/hy41_cpu_moe.hpp"
 #include "xenithium/arch/hy41/hy41_dfly21.hpp"
 #include "xenithium/arch/hy41/adaptive_verify.hpp"
+#include "xenithium/arch/hy41/sparse_verify_reuse.hpp"
 #include "xenithium/util/page_cache.hpp"
 #include "xenithium/arch/hy41/hy41_moe_esimd.hpp"
 #include "xenithium/arch/hy41/weights.hpp"
@@ -287,6 +288,7 @@ struct CardScratch {
   int idx_q_tile = 8;
   float *idx_scores = nullptr;           // [idx_q_tile, max_groups] (<= 8 MiB @ 128K..1M!)
   int32_t *idx_topk_out = nullptr;       // [max_rows, 2048] (4 MiB)
+  int32_t *idx_anchor_2048 = nullptr;    // [2048] read-only anchor scratch for --drafter-sparse-reuse (8 KiB)
 
   ~CardScratch() { free_all(); }
   void free_all() {
@@ -940,6 +942,7 @@ struct Model::Impl {
         s.idx_q_tile = (max_groups <= 32768) ? 128 : 16;
         s.idx_scores = s.alloc_dev<float>(static_cast<size_t>(s.idx_q_tile) * static_cast<size_t>(max_groups));
         s.idx_topk_out = s.alloc_dev<int32_t>(static_cast<size_t>(mr) * 2048u);
+        s.idx_anchor_2048 = s.alloc_dev<int32_t>(2048u);
       }
     }
 
@@ -1628,7 +1631,7 @@ struct Model::Impl {
   }
 
   void enqueue_attn_compute(int lid, int rows, bool skip_idx_select = false, bool is_tree = false,
-                            bool ihc_pre_done = false) {
+                            bool ihc_pre_done = false, bool reuse_idx = false) {
     const int H = cfg.hidden;
     const bool is_swa = cfg.is_swa_layer(lid);
     const float rope_theta = is_swa ? cfg.swa_rope_theta : cfg.dsa_rope_theta;
@@ -1755,13 +1758,26 @@ struct Model::Impl {
               s.idx_group_keys[static_cast<size_t>(cache_slot)]);
         }
         if (!skip_idx_select) {
-          lin(q, s, rows, 2048, cfg.q_lora_rank, qa_ptr, lw.idx_wq_b, nullptr, s.idx_q);
-          k_idx_rope_q_tail64(q, rows, s.idx_q, rope_pos_ptr, rope_theta);
-          lin(q, s, rows, 16, H, s.h_norm, lw.idx_head_w_proj, nullptr, nullptr, s.idx_hw);
-          k_idx_score_and_select(
-              q, rows, opt.max_ctx, max_groups, s.idx_q, s.idx_hw,
-              s.idx_group_keys[static_cast<size_t>(cache_slot)],
-              s.d_slots, is_tree ? s.d_idx_hist_pos : s.d_pos, s.idx_scores, s.idx_topk_out, s.idx_q_tile);
+          if (reuse_idx && rows > 1 && s.idx_anchor_2048 != nullptr) {
+            lin(q, s, 1, 2048, cfg.q_lora_rank, qa_ptr, lw.idx_wq_b, nullptr, s.idx_q);
+            k_idx_rope_q_tail64(q, 1, s.idx_q, rope_pos_ptr, rope_theta);
+            lin(q, s, 1, 16, H, s.h_norm, lw.idx_head_w_proj, nullptr, nullptr, s.idx_hw);
+            k_idx_score_and_select(
+                q, 1, opt.max_ctx, max_groups, s.idx_q, s.idx_hw,
+                s.idx_group_keys[static_cast<size_t>(cache_slot)],
+                s.d_slots, is_tree ? s.d_idx_hist_pos : s.d_pos, s.idx_scores, s.idx_anchor_2048, s.idx_q_tile);
+            k_idx_broadcast_verify_reuse(
+                q, rows, opt.max_ctx, is_tree, s.d_pos, is_tree ? s.d_idx_hist_pos : nullptr,
+                s.idx_anchor_2048, s.idx_topk_out, kSparseReuseLocalTail);
+          } else {
+            lin(q, s, rows, 2048, cfg.q_lora_rank, qa_ptr, lw.idx_wq_b, nullptr, s.idx_q);
+            k_idx_rope_q_tail64(q, rows, s.idx_q, rope_pos_ptr, rope_theta);
+            lin(q, s, rows, 16, H, s.h_norm, lw.idx_head_w_proj, nullptr, nullptr, s.idx_hw);
+            k_idx_score_and_select(
+                q, rows, opt.max_ctx, max_groups, s.idx_q, s.idx_hw,
+                s.idx_group_keys[static_cast<size_t>(cache_slot)],
+                s.d_slots, is_tree ? s.d_idx_hist_pos : s.d_pos, s.idx_scores, s.idx_topk_out, s.idx_q_tile);
+          }
           sparse_ptr = s.idx_topk_out;
           sparse_k = 2048;
         }
@@ -1988,14 +2004,14 @@ struct Model::Impl {
   }
 
   void enqueue_full_layer_range(int l_begin, int l_end, int rows, int max_jobs,
-                                bool skip_idx_select = false, bool is_tree = false) {
+                                bool skip_idx_select = false, bool is_tree = false, bool reuse_idx = false) {
     bool next_attn_pre_done = false;
     for (int lid = l_begin; lid < l_end; ++lid) {
       const bool can_fuse_next_attn = (lid + 1 < l_end) && (cfg.engram_slot(lid + 1) < 0);
       const NextIhcSpec mlp_next{lid, /*is_mlp=*/true};
       const NextIhcSpec attn_next{lid + 1, /*is_mlp=*/false};
       if (!cfg.is_moe_layer(lid)) {
-        enqueue_attn_compute(lid, rows, skip_idx_select, is_tree, next_attn_pre_done);
+        enqueue_attn_compute(lid, rows, skip_idx_select, is_tree, next_attn_pre_done, reuse_idx);
         const bool mlp_pre_done = enqueue_attn_ar_res(lid, rows, &mlp_next);
         next_attn_pre_done = enqueue_l0_dense(rows, mlp_pre_done, can_fuse_next_attn ? &attn_next : nullptr);
       } else {
@@ -2003,7 +2019,7 @@ struct Model::Impl {
         if (eslot >= 0) {
           next_attn_pre_done = enqueue_engram_gpu(lid, eslot, rows);
         }
-        enqueue_attn_compute(lid, rows, skip_idx_select, is_tree, next_attn_pre_done);
+        enqueue_attn_compute(lid, rows, skip_idx_select, is_tree, next_attn_pre_done, reuse_idx);
         const bool mlp_pre_done = enqueue_attn_ar_res(lid, rows, &mlp_next);
         enqueue_moe_fused_route(lid, rows, max_jobs, mlp_pre_done);
         enqueue_moe_gpu_fast(lid, rows, max_jobs);
@@ -2014,8 +2030,8 @@ struct Model::Impl {
   }
 
   FullStepGraphs *ensure_full_stage_graphs(int rows, bool compute_logits_all,
-                                           bool skip_idx_select = false, bool is_tree = false) {
-    const int gkey = rows + (is_tree ? 1000 : 0) + (skip_idx_select ? 2000 : 0);
+                                           bool skip_idx_select = false, bool is_tree = false, bool reuse_idx = false) {
+    const int gkey = rows + (is_tree ? 1000 : 0) + (skip_idx_select ? 2000 : 0) + (reuse_idx ? 4000 : 0);
     auto &entry = full_graphs[gkey];
     auto &s2 = compute_logits_all ? entry.stage2_all : entry.stage2_last;
     if (!entry.stage0.empty() && !entry.stage1.empty() && !s2.empty()) return &entry;
@@ -2047,14 +2063,14 @@ struct Model::Impl {
 
     try {
       if (entry.stage0.empty()) {
-        entry.stage0 = rec_stage([&]() { enqueue_full_layer_range(0, split1, rows, max_jobs, skip_idx_select, is_tree); });
+        entry.stage0 = rec_stage([&]() { enqueue_full_layer_range(0, split1, rows, max_jobs, skip_idx_select, is_tree, reuse_idx); });
       }
       if (entry.stage1.empty()) {
-        entry.stage1 = rec_stage([&]() { enqueue_full_layer_range(split1, split2, rows, max_jobs, skip_idx_select, is_tree); });
+        entry.stage1 = rec_stage([&]() { enqueue_full_layer_range(split1, split2, rows, max_jobs, skip_idx_select, is_tree, reuse_idx); });
       }
       if (s2.empty()) {
         s2 = rec_stage([&]() {
-          enqueue_full_layer_range(split2, cfg.layers, rows, max_jobs, skip_idx_select, is_tree);
+          enqueue_full_layer_range(split2, cfg.layers, rows, max_jobs, skip_idx_select, is_tree, reuse_idx);
           enqueue_final_head(rows, compute_logits_all);
         });
       }
@@ -2078,8 +2094,8 @@ struct Model::Impl {
   }
 
   // Ensure per-layer persistent graphs exist for hybrid tiers (1x/2x B70 with CPU cold experts, incl. ZE-8 tree!)
-  HybridRowGraphs *ensure_hybrid_graphs(int rows, bool skip_idx_select = false, bool is_tree = false) {
-    const int gkey = rows + (is_tree ? 1000 : 0) + (skip_idx_select ? 2000 : 0);
+  HybridRowGraphs *ensure_hybrid_graphs(int rows, bool skip_idx_select = false, bool is_tree = false, bool reuse_idx = false) {
+    const int gkey = rows + (is_tree ? 1000 : 0) + (skip_idx_select ? 2000 : 0) + (reuse_idx ? 4000 : 0);
     auto it = hybrid_graphs.find(gkey);
     if (it != hybrid_graphs.end()) return &it->second;
     namespace sx = sycl::ext::oneapi::experimental;
@@ -2121,7 +2137,7 @@ struct Model::Impl {
 
     try {
       hg.l0 = rec_all([&]() {
-        enqueue_attn_compute(0, rows, skip_idx_select, is_tree);
+        enqueue_attn_compute(0, rows, skip_idx_select, is_tree, false, reuse_idx);
         const NextIhcSpec mlp_next{0, /*is_mlp=*/true};
         const bool mlp_done = enqueue_attn_ar_res(0, rows, &mlp_next);
         enqueue_l0_dense(rows, mlp_done, nullptr);
@@ -2131,7 +2147,7 @@ struct Model::Impl {
         hg.pre[static_cast<size_t>(lid)] = rec_all([&]() {
           bool eng_ihc_done = false;
           if (eslot >= 0) eng_ihc_done = enqueue_engram_gpu(lid, eslot, rows);
-          enqueue_attn_compute(lid, rows, skip_idx_select, is_tree, eng_ihc_done);
+          enqueue_attn_compute(lid, rows, skip_idx_select, is_tree, eng_ihc_done, reuse_idx);
           const NextIhcSpec mlp_next{lid, /*is_mlp=*/true};
           const bool mlp_done = enqueue_attn_ar_res(lid, rows, &mlp_next);
           enqueue_moe_pre(lid, rows, /*route_all_ranks=*/false, /*copy_route_d2h=*/false, mlp_done);
@@ -2372,11 +2388,12 @@ struct Model::Impl {
       if (p_chk > max_pos_batch) max_pos_batch = p_chk;
     }
     const bool skip_idx_sel = (max_pos_batch < 2048);
+    const bool reuse_idx = !skip_idx_sel && can_reuse_verify_sparse_indices(opt.drafter_sparse_reuse, rows, is_tree, slots_h, pos_h.data());
 
     // Fast Path A: Pure-VRAM (TP=3/4) 3-STAGE PERSISTENT SYCL GRAPHS (0 GPU waits + overlapped Engram + ZE-16!)
     bool ran_full_graph = false;
     if (use_graphs && !do_prof && dump_taps_path.empty() && !any_cold && use_gpu_route && rows <= 16) {
-      if (FullStepGraphs *fg = ensure_full_stage_graphs(rows, compute_logits_all, skip_idx_sel, is_tree)) {
+      if (FullStepGraphs *fg = ensure_full_stage_graphs(rows, compute_logits_all, skip_idx_sel, is_tree, reuse_idx)) {
         for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(fg->stage0[static_cast<size_t>(r)]);
         flush_l1_and_prefetch_rest();
         for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(fg->stage1[static_cast<size_t>(r)]);
@@ -2389,7 +2406,7 @@ struct Model::Impl {
 
     // Fast Path B: Hybrid (TP=1/2 with CPU cold experts) PER-LAYER PERSISTENT SYCL GRAPHS (incl. ZE-8 tree!)
     if (!ran_full_graph && use_graphs && !do_prof && dump_taps_path.empty() && rows <= 16) {
-      if (HybridRowGraphs *hg = ensure_hybrid_graphs(rows, skip_idx_sel, is_tree)) {
+      if (HybridRowGraphs *hg = ensure_hybrid_graphs(rows, skip_idx_sel, is_tree, reuse_idx)) {
         for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(hg->l0[static_cast<size_t>(r)]);
         flush_l1_and_prefetch_rest();
         const bool copy_lat_d2h = (cpu_moe != nullptr && s0.cpu_lat_in_host != nullptr);
@@ -2467,7 +2484,7 @@ struct Model::Impl {
         const NextIhcSpec attn_next{lid + 1, /*is_mlp=*/false};
 
         const double ta0 = do_prof ? now_ms() : 0.0;
-        enqueue_attn_compute(lid, rows, /*skip_idx_select=*/skip_idx_sel, /*is_tree=*/is_tree, next_attn_pre_done);
+        enqueue_attn_compute(lid, rows, /*skip_idx_select=*/skip_idx_sel, /*is_tree=*/is_tree, next_attn_pre_done, reuse_idx);
         sync_if_prof();
         const double ta1 = do_prof ? now_ms() : 0.0;
         if (do_prof) prof.attn_ms += ta1 - ta0;

@@ -274,6 +274,16 @@ void k_idx_score_and_select(
     float *scores_tile_scratch, int32_t *out_indices_2048,
     int q_tile = 8);
 
+// 11d) Opt-in verify-block sparse index reuse (--drafter-sparse-reuse 1):
+//      Broadcasts anchor row-0 sorted historical top-K indices to rows 0..rows-1, unioning each
+//      row with its exact local causal tail [max(0, limit_r - local_tail + 1) .. limit_r].
+//      Strictly read-only on anchor_2048 (0 race), handles the 2047->2048 seam safely in-kernel.
+void k_idx_broadcast_verify_reuse(
+    sycl::queue &q, int rows, int max_ctx, bool is_tree,
+    const int32_t *positions, const int32_t *idx_hist_pos,
+    const int32_t *anchor_2048, int32_t *out_indices_2048,
+    int local_tail = 32);
+
 // 12) Sigmoid Top-K Router (512 experts, top-16, bias + norm_topk_prob * 3.998)
 void k_moe_route_sigmoid(sycl::queue &q, int rows, int n_experts, int topk,
                          const float *router_logits, const float *e_bias,

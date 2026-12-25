@@ -367,6 +367,15 @@ const char *brief_of(std::string_view key) {
        "Gives: + decode speed on high-entropy turns.\n"
        "Takes: - nothing.\n"
        "Output: identical (exact rejection sampling)."},
+      {"XEN_HY41_SPARSE_VERIFY_REUSE",
+       "Hy4.1 long-context speculative verify optimization: runs the compressed sparse indexer once for the anchor token of a single-slot verify block (`M=2..16`), unions with the guaranteed local causal tail window, and reuses the historical top-K list across remaining verify rows.\n"
+       "\n"
+       "`0`  off (the default)\n"
+       "`1`  reuse sparse indexer across verify rows\n"
+       "\n"
+       "Gives (1): + long-context speculative decode speed.\n"
+       "Takes (1): - small approximate change to historical block picks on draft rows `1..M-1`.\n"
+       "Output: strictly causal (zero future leak)."},
       {"XEN_DRAFTER_TREE",
        "With a block drafter: guess a small tree of alternatives (up to this many guesses) instead of one line, and keep the longest branch the model agrees with. Greedy and sampled requests.\n"
        "\n"
@@ -1967,6 +1976,7 @@ std::vector<Spec> schema() {
     s.choices = {"0", "0.1", "0.2", "0.35"};
     s.names = {{"0", "off"}};
   }
+  add("XEN_HY41_SPARSE_VERIFY_REUSE", "Hy4.1 verify sparse-index reuse", spec, Kind::Bool);
   {
     auto &s = add("XEN_DRAFTER_TREE", "DFlash draft tree", spec, Kind::Int);
     s.scope = Scope::Qwen35;

@@ -6951,6 +6951,78 @@ void k_idx_score_and_select(
   }
 }
 
+struct Hy41IdxBroadcastReuseK;
+void k_idx_broadcast_verify_reuse(
+    sycl::queue &q, int rows, int max_ctx, bool is_tree,
+    const int32_t *positions, const int32_t *idx_hist_pos,
+    const int32_t *anchor_2048, int32_t *out_indices_2048,
+    int local_tail) {
+  if (rows <= 0 || max_ctx <= 0) return;
+  constexpr int kTopK = 2048;
+  constexpr int kWg = 256;
+  const int eff_tail = std::clamp(local_tail, 1, 256);
+  const int is_tree_i = is_tree ? 1 : 0;
+  q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<int32_t, 1> slm_in(sycl::range<1>(kTopK), h);
+    sycl::local_accessor<int32_t, 1> slm_out(sycl::range<1>(kTopK), h);
+    h.parallel_for<Hy41IdxBroadcastReuseK>(
+        sycl::nd_range<1>(static_cast<size_t>(rows) * static_cast<size_t>(kWg), static_cast<size_t>(kWg)),
+        [=](sycl::nd_item<1> it) {
+          const int r = static_cast<int>(it.get_group(0));
+          const int tid = static_cast<int>(it.get_local_id(0));
+          int32_t *out_row = out_indices_2048 + static_cast<size_t>(r) * static_cast<size_t>(kTopK);
+
+          const int base_raw = positions[0];
+          const int pos_raw = positions[r];
+          const int base_clamped = (base_raw < 0) ? 0 : ((base_raw >= max_ctx) ? (max_ctx - 1) : base_raw);
+          const int pos_clamped = (pos_raw < 0) ? 0 : ((pos_raw >= max_ctx) ? (max_ctx - 1) : pos_raw);
+          const int limit_r = is_tree_i ? (base_clamped - 1) : pos_clamped;
+          if (limit_r < 0) {
+            for (int i = tid; i < kTopK; i += kWg) out_row[i] = -1;
+            return;
+          }
+
+          const int anch_raw = (is_tree_i && idx_hist_pos != nullptr) ? idx_hist_pos[0] : base_raw;
+          const int anch_clamped = (anch_raw < 0) ? 0 : ((anch_raw >= max_ctx) ? (max_ctx - 1) : anch_raw);
+          if ((anch_clamped >> 2) < 512) {
+            const int lo = (limit_r >= (kTopK - 1)) ? (limit_r - (kTopK - 1)) : 0;
+            const int cnt = limit_r - lo + 1;
+            for (int i = tid; i < kTopK; i += kWg) {
+              out_row[i] = (i < cnt) ? (lo + i) : -1;
+            }
+            return;
+          }
+
+          const int tail_lo = (limit_r >= (eff_tail - 1)) ? (limit_r - (eff_tail - 1)) : 0;
+          const int tail_len = limit_r - tail_lo + 1;
+          const int max_hist = kTopK - tail_len;
+
+          // Coalesced 256-thread load from read-only anchor_2048 into SLM
+          for (int i = tid; i < kTopK; i += kWg) slm_in[i] = anchor_2048[i];
+          sycl::group_barrier(it.get_group());
+
+          // Exact line-for-line match to build_reused_verify_indices_row (strictly monotonic t > last_valid + max_hist cap)
+          if (tid == 0) {
+            int hist_cnt = 0;
+            int32_t last_valid = -1;
+            for (int i = 0; i < kTopK && hist_cnt < max_hist; ++i) {
+              const int32_t t = slm_in[i];
+              if (t >= 0 && t < tail_lo && t > last_valid) {
+                slm_out[hist_cnt++] = t;
+                last_valid = t;
+              }
+            }
+            for (int u = 0; u < tail_len; ++u) slm_out[hist_cnt + u] = tail_lo + u;
+            for (int i = hist_cnt + tail_len; i < kTopK; ++i) slm_out[i] = -1;
+          }
+          sycl::group_barrier(it.get_group());
+
+          // Coalesced 256-thread write back to out_row
+          for (int i = tid; i < kTopK; i += kWg) out_row[i] = slm_out[i];
+        });
+  });
+}
+
 // ---------------------------------------------------------------------------
 // 12) Parallel Sigmoid Top-16 Router (256 threads/row, subgroup-16 parallel argmax -> ~30x faster!)
 // ---------------------------------------------------------------------------

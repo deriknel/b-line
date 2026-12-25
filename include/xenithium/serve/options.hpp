@@ -123,6 +123,7 @@ struct Options {
   int drafter_defer = 64;
   double drafter_cut = 0.02;
   double drafter_adaptive_cut = 0.0;  // Hy4.1 DFly2.1/DBlaze cumulative confidence cutoff (0 = off, default)
+  int drafter_sparse_reuse = 0;       // Hy4.1 verify-block sparse indexer reuse (0 = off default, 1 = on)
   int drafter_tree = 7;  // DDTree: qwen35's DFlash 2 tree nodes per pass, one greedy stream (0 = the chain)
   int drafter_tree_seqs = 2;  // trees in steps of up to this many sequences (1 = one stream only)
   // auto | on | off: a sampled request's DSpine tree scores carry its draws (DFlashOptions::tree_noise: by_temperature,
