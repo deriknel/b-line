@@ -52,6 +52,40 @@ struct Hy41TailV4WeightsHost {
   TailLinearHost innov_up;        // [H, D_sp]
 };
 
+enum class TailLmKind : int32_t {
+  kBf16 = 0,
+  kQ8Vnni = 1,
+  kInt4Soa16 = 2,
+  kFp8Block128 = 3,
+};
+
+// Compact 32-byte zero-extra-VRAM view into Hy41Dfly21Drafter's existing lm_head storage.
+struct Hy41TailLmHeadView {
+  const void *w = nullptr;       // bf16*, int8_t*, uint32_t*, or uint8_t*
+  const uint16_t *sc = nullptr;  // bf16 scales (unused for kBf16)
+  const float *lut = nullptr;    // 256-entry FP8 LUT (only for kFp8Block128)
+  TailLmKind kind = TailLmKind::kBf16;
+  int vocab_size = 0;
+};
+static_assert(sizeof(Hy41TailLmHeadView) == 32);
+
+// Stable device/pinned-host structs for persistent single-graph SYCL replay (0 stack pointers in graph).
+struct Hy41TailGraphIn {
+  int32_t anchor_tok = 0;
+  int32_t pad0 = 0;
+  uint64_t key = 0;
+  uint64_t pos0 = 0;
+  float inv_t = 0.0f;
+  float pad1 = 0.0f;
+};
+
+struct Hy41TailGraphOut {
+  int32_t tokens[8]{};
+  int32_t top4_ids[32]{};
+  float top4_vals[32]{};
+  float cprobs[8]{};
+};
+
 struct Hy41TailV4Noise {
   uint64_t key = 0;
   uint64_t pos0 = 0;
@@ -76,6 +110,8 @@ struct Hy41TailV4Stats {
 };
 
 void hy41_tail_v4_vocab_topk_ref(const float *logits, int vocab_size, int k_cand, int32_t *out_ids);
+
+void hy41_tail_v4_decode_lm_row_ref(const Hy41TailLmHeadView &lm, int32_t tok_id, int H, float *out_f32);
 
 void hy41_tail_v4_forward_ref(
     const Hy41TailV4WeightsHost &w,
@@ -129,6 +165,18 @@ class Hy41CausalTailV4 {
       int32_t *d_out_tokens,
       int32_t *d_out_top4_ids,
       float *d_out_top4_vals);
+
+  // Persistent-graph-safe GPU forward reading d_hfinal (f32) and existing quantized/BF16 lm_head directly
+  // (0 extra BF16 lm_head VRAM, 0 stack pointers inside recorded SYCL graph, emits top-256 calibrated cprobs).
+  void forward_gpu_graphed(
+      sycl::queue &q,
+      const Hy41TailGraphIn *d_in,
+      int steps,
+      const float *d_h_raw_f32,
+      const int32_t *d_cand_ids,
+      const uint16_t *d_embed_bf16,
+      const Hy41TailLmHeadView &lm_view,
+      Hy41TailGraphOut *d_out);
 
   static void launch_vocab_topk_gpu(
       sycl::queue &q,

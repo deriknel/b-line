@@ -252,7 +252,63 @@ static_assert(sizeof(TailPfxQkvArgs) <= 160);
 static_assert(sizeof(TailPfxAttnOutArgs) <= 160);
 static_assert(sizeof(TailGatherSampleArgs) <= 160);
 
+struct TailTripleNormViewArgs {
+  const float *h_base_f32;
+  const bf16 *embed_tbl;
+  Hy41TailLmHeadView lm;
+  const float *h_norm;
+  const float *e_norm;
+  const float *l_norm;
+  const Hy41TailGraphIn *in_ptr;
+  const int32_t *cur_tok;
+  float *cat_out;
+  int H;
+  int step;
+  float eps;
+};
+
+struct TailDownNormF32Args {
+  const float *mid_in;
+  const uint32_t *d_pk;
+  const bf16 *d_sc;
+  const float *h_base_f32;
+  const float *pfx_norm;
+  float *m_out;
+  float *pfx_in_out;
+  int H;
+  int I_t;
+  float eps;
+};
+
+struct TailGatherViewArgs {
+  const bf16 *h_final;
+  Hy41TailLmHeadView lm;
+  const int32_t *cand_ids;
+  float *scores_out;
+  int H;
+  int k_cand;
+};
+
+struct TailPickTop4GraphArgs {
+  const int32_t *cand_ids;
+  const float *scores_in;
+  const Hy41TailGraphIn *in_ptr;
+  int32_t *cur_tok;
+  Hy41TailGraphOut *out_ptr;
+  int k_cand;
+  int step;
+};
+
+static_assert(sizeof(TailTripleNormViewArgs) <= 160);
+static_assert(sizeof(TailDownNormF32Args) <= 160);
+static_assert(sizeof(TailGatherViewArgs) <= 160);
+static_assert(sizeof(TailPickTop4GraphArgs) <= 160);
+
 struct Hy41TailVocabTopK1K;
+struct Hy41TailTripleNormViewK;
+template <bool StreamL2> struct Hy41TailInt4DownNormF32K;
+template <bool StreamL2> struct Hy41TailGatherDotViewK;
+struct Hy41TailPickTop4GraphK;
 struct Hy41TailVocabTopK2K;
 struct Hy41TailTripleNormK;
 template <bool StreamL2> struct Hy41TailInt4GateUpSwiGluK;
@@ -425,6 +481,62 @@ TailLinearHost load_tail_linear(const TailStore &ck, const std::string &base,
 }
 
 }  // namespace
+
+void hy41_tail_v4_decode_lm_row_ref(const Hy41TailLmHeadView &lm, int32_t tok_id, int H, float *out_f32) {
+  const int32_t safe_id = (tok_id >= 0 && tok_id < lm.vocab_size) ? tok_id : 0;
+  if (lm.kind == TailLmKind::kBf16) {
+    const uint16_t *row = reinterpret_cast<const uint16_t *>(lm.w) + static_cast<size_t>(safe_id) * static_cast<size_t>(H);
+    for (int i = 0; i < H; ++i) out_f32[i] = bf16_u16_to_f32(row[i]);
+  } else if (lm.kind == TailLmKind::kInt4Soa16) {
+    const int tile = safe_id >> 4;
+    const int lane = safe_id & 15;
+    const int n_grp = H >> 7;
+    const size_t base_blk = static_cast<size_t>(tile) * static_cast<size_t>(n_grp);
+    const uint32_t *pk = reinterpret_cast<const uint32_t *>(lm.w);
+    const uint16_t *sc = lm.sc;
+    for (int g = 0; g < n_grp; ++g) {
+      const size_t blk = base_blk + static_cast<size_t>(g);
+      const float s = bf16_u16_to_f32(sc[blk * 16u + static_cast<size_t>(lane)]);
+      const uint32_t *gp = pk + blk * 256u;
+      for (int kb = 0; kb < 8; ++kb) {
+        const uint32_t w_lo = gp[static_cast<size_t>(kb * 32 + lane)];
+        const uint32_t w_hi = gp[static_cast<size_t>(kb * 32 + 16 + lane)];
+        float *dst = out_f32 + g * 128 + kb * 16;
+        for (int b = 0; b < 8; ++b) {
+          dst[b] = static_cast<float>(static_cast<int>((w_lo >> (4 * b)) & 0xFu) - 8) * s;
+          dst[8 + b] = static_cast<float>(static_cast<int>((w_hi >> (4 * b)) & 0xFu) - 8) * s;
+        }
+      }
+    }
+  } else if (lm.kind == TailLmKind::kQ8Vnni) {
+    const int tile = safe_id >> 4;
+    const int lane = safe_id & 15;
+    const int ng = H >> 5;
+    const size_t base_blk = static_cast<size_t>(tile) * static_cast<size_t>(ng);
+    const int8_t *qw = reinterpret_cast<const int8_t *>(lm.w);
+    const uint16_t *sc = lm.sc;
+    for (int g = 0; g < ng; ++g) {
+      const size_t blk = base_blk + static_cast<size_t>(g);
+      const float s = bf16_u16_to_f32(sc[blk * 16u + static_cast<size_t>(lane)]);
+      const int8_t *b0 = qw + blk * 512u + static_cast<size_t>(lane * 2);
+      const int8_t *b1 = b0 + 256u;
+      float *dst = out_f32 + g * 32;
+      for (int kp = 0; kp < 8; ++kp) {
+        dst[kp * 2 + 0] = static_cast<float>(b0[kp * 32 + 0]) * s;
+        dst[kp * 2 + 1] = static_cast<float>(b0[kp * 32 + 1]) * s;
+        dst[16 + kp * 2 + 0] = static_cast<float>(b1[kp * 32 + 0]) * s;
+        dst[16 + kp * 2 + 1] = static_cast<float>(b1[kp * 32 + 1]) * s;
+      }
+    }
+  } else {
+    const int n_kb = (H + 127) >> 7;
+    const uint8_t *qr = reinterpret_cast<const uint8_t *>(lm.w) + static_cast<size_t>(safe_id) * static_cast<size_t>(H);
+    const uint16_t *sr = lm.sc + static_cast<size_t>(safe_id >> 7) * static_cast<size_t>(n_kb);
+    for (int i = 0; i < H; ++i) {
+      out_f32[i] = lm.lut[qr[i]] * bf16_u16_to_f32(sr[i >> 7]);
+    }
+  }
+}
 
 void hy41_tail_v4_vocab_topk_ref(const float *logits, int vocab_size, int k_cand, int32_t *out_ids) {
   if (!logits || !out_ids || vocab_size <= 0 || k_cand <= 0) return;
@@ -834,6 +946,141 @@ void Hy41CausalTailV4::launch_vocab_topk_gpu(
   });
 }
 
+namespace {
+
+void submit_tail_gate_up(sycl::queue &q, const TailGateUpArgs &a_gu) {
+  tail_dispatch_stream(q, [&](auto st_tag) {
+    constexpr bool StreamL2 = decltype(st_tag)::value;
+    return q.submit([&](sycl::handler &h) {
+      h.parallel_for<Hy41TailInt4GateUpSwiGluK<StreamL2>>(
+          sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(a_gu.I_t)), sycl::range<1>(32)),
+          [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            const int r = static_cast<int>(it.get_global_id(0));
+            if (r >= a_gu.I_t) return;
+            const size_t pk_s = static_cast<size_t>(a_gu.K >> 3);
+            const size_t sc_s = static_cast<size_t>(a_gu.K >> 7);
+            const float g = tail_int4_g128_dot_row<StreamL2>(
+                a_gu.g_pk + static_cast<size_t>(r) * pk_s, a_gu.g_sc + static_cast<size_t>(r) * sc_s, a_gu.cat_in, a_gu.K);
+            const float u = tail_int4_g128_dot_row<StreamL2>(
+                a_gu.u_pk + static_cast<size_t>(r) * pk_s, a_gu.u_sc + static_cast<size_t>(r) * sc_s, a_gu.cat_in, a_gu.K);
+            const float sg = g / (1.0f + sycl::exp(-g));
+            a_gu.mid_out[r] = sg * u;
+          });
+    });
+  });
+}
+
+void submit_tail_pfx_norm(sycl::queue &q, const TailDownNormArgs &a_pn) {
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41TailPfxNormK>(
+        sycl::nd_range<1>(sycl::range<1>(1), sycl::range<1>(1)),
+        [=](sycl::nd_item<1>) SYCL_ESIMD_KERNEL {
+          esimd::simd<float, 16> ss = 0.0f;
+          for (int i = 0; i < a_pn.H; i += 16) {
+            const esimd::simd<float, 16> v = esimd::block_load<float, 16>(a_pn.m_out + i);
+            ss += v * v;
+          }
+          const float inv = esimd::rsqrt(esimd::simd<float, 1>(
+              esimd::reduce<float>(ss, std::plus<>{}) / static_cast<float>(a_pn.H) + a_pn.eps))[0];
+          for (int i = 0; i < a_pn.H; i += 16) {
+            const esimd::simd<float, 16> v = esimd::block_load<float, 16>(a_pn.m_out + i);
+            const esimd::simd<float, 16> w = esimd::block_load<float, 16>(a_pn.pfx_norm + i);
+            esimd::block_store<float, 16>(a_pn.pfx_in_out + i, v * inv * w);
+          }
+        });
+  });
+}
+
+void submit_tail_pfx_qkv(sycl::queue &q, const TailPfxQkvArgs &a_qkv) {
+  tail_dispatch_stream(q, [&](auto st_tag) {
+    constexpr bool StreamL2 = decltype(st_tag)::value;
+    return q.submit([&](sycl::handler &h) {
+      h.parallel_for<Hy41TailPfxQkvK<StreamL2>>(
+          sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(a_qkv.D_pfx)), sycl::range<1>(32)),
+          [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            const int r = static_cast<int>(it.get_global_id(0));
+            if (r >= a_qkv.D_pfx) return;
+            const size_t pk_s = static_cast<size_t>(a_qkv.H >> 3);
+            const size_t sc_s = static_cast<size_t>(a_qkv.H >> 7);
+            const float qv = tail_int4_g128_dot_row<StreamL2>(
+                a_qkv.q_pk + static_cast<size_t>(r) * pk_s, a_qkv.q_sc + static_cast<size_t>(r) * sc_s, a_qkv.pfx_in, a_qkv.H);
+            const float kv = tail_int4_g128_dot_row<StreamL2>(
+                a_qkv.k_pk + static_cast<size_t>(r) * pk_s, a_qkv.k_sc + static_cast<size_t>(r) * sc_s, a_qkv.pfx_in, a_qkv.H);
+            const float vv = tail_int4_g128_dot_row<StreamL2>(
+                a_qkv.v_pk + static_cast<size_t>(r) * pk_s, a_qkv.v_sc + static_cast<size_t>(r) * sc_s, a_qkv.pfx_in, a_qkv.H);
+            a_qkv.q_out[r] = qv;
+            const size_t off = static_cast<size_t>(a_qkv.step) * static_cast<size_t>(a_qkv.D_pfx) + static_cast<size_t>(r);
+            a_qkv.k_ring[off] = kv;
+            a_qkv.v_ring[off] = vv;
+          });
+    });
+  });
+}
+
+void submit_tail_pfx_out(sycl::queue &q, const TailPfxAttnOutArgs &a_ao) {
+  tail_dispatch_stream(q, [&](auto st_tag) {
+    constexpr bool StreamL2 = decltype(st_tag)::value;
+    return q.submit([&](sycl::handler &h) {
+      h.parallel_for<Hy41TailPfxOutK<StreamL2>>(
+          sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(a_ao.H)), sycl::range<1>(32)),
+          [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            const int r = static_cast<int>(it.get_global_id(0));
+            if (r >= a_ao.H) return;
+            const float scale = 1.0f / sycl::sqrt(static_cast<float>(a_ao.HD));
+            const size_t pk_s = static_cast<size_t>(a_ao.D_pfx >> 3);
+            const size_t sc_s = static_cast<size_t>(a_ao.D_pfx >> 7);
+            const uint32_t *opk = a_ao.o_pk + static_cast<size_t>(r) * pk_s;
+            const bf16 *osc = a_ao.o_sc + static_cast<size_t>(r) * sc_s;
+            float out_acc = 0.0f;
+            const float denom = static_cast<float>(a_ao.NH > 1 ? (a_ao.NH - 1) : 1);
+            for (int hd_idx = 0; hd_idx < a_ao.NH; ++hd_idx) {
+              const float slope = -0.25f * sycl::exp2(static_cast<float>(hd_idx) / denom);
+              const float *qh = a_ao.q_cur + hd_idx * a_ao.HD;
+              float w_j[8];
+              float mx = -1e30f;
+              for (int j = 0; j <= a_ao.step; ++j) {
+                const float *kh = a_ao.k_ring + static_cast<size_t>(j) * static_cast<size_t>(a_ao.D_pfx) + hd_idx * a_ao.HD;
+                esimd::simd<float, 16> d16 = 0.0f;
+                for (int d = 0; d < a_ao.HD; d += 16) {
+                  d16 += esimd::block_load<float, 16>(qh + d) * esimd::block_load<float, 16>(kh + d);
+                }
+                const float sc_val = esimd::reduce<float>(d16, std::plus<>{}) * scale + slope * static_cast<float>(a_ao.step - j);
+                w_j[j] = sc_val;
+                if (sc_val > mx) mx = sc_val;
+              }
+              float sum_w = 0.0f;
+              for (int j = 0; j <= a_ao.step; ++j) {
+                w_j[j] = sycl::exp(w_j[j] - mx);
+                sum_w += w_j[j];
+              }
+              const float inv_w = 1.0f / sum_w;
+              for (int j = 0; j <= a_ao.step; ++j) w_j[j] *= inv_w;
+
+              const float gsc = static_cast<float>(osc[hd_idx]);
+              const esimd::simd<uint32_t, 16> pk = tail_load<uint32_t, 16, StreamL2>(opk + static_cast<size_t>(hd_idx) * 16u);
+              esimd::simd<float, 8> gsum = 0.0f;
+              for (int u = 0; u < 16; ++u) {
+                esimd::simd<float, 8> av = 0.0f;
+                for (int j = 0; j <= a_ao.step; ++j) {
+                  const float *vh = a_ao.v_ring + static_cast<size_t>(j) * static_cast<size_t>(a_ao.D_pfx) + hd_idx * a_ao.HD + u * 8;
+                  av += w_j[j] * esimd::block_load<float, 8>(vh);
+                }
+                const uint32_t pw = pk[u];
+                esimd::simd<int32_t, 8> qv;
+                #pragma unroll
+                for (int b = 0; b < 8; ++b) qv[b] = static_cast<int32_t>((pw >> (b * 4)) & 0xFu) - 8;
+                gsum += esimd::convert<float>(qv) * av;
+              }
+              out_acc += esimd::reduce<float>(gsum, std::plus<>{}) * gsc;
+            }
+            a_ao.h_final[r] = static_cast<bf16>(a_ao.m_in[r] + out_acc);
+          });
+    });
+  });
+}
+
+}  // namespace
+
 void Hy41CausalTailV4::forward_gpu(
     sycl::queue &q, int32_t anchor_tok, int steps,
     const uint16_t *d_h_raw_bf16, const int32_t *d_cand_ids,
@@ -887,25 +1134,7 @@ void Hy41CausalTailV4::forward_gpu(
 
     const TailGateUpArgs a_gu{impl_->d_cat, impl_->d_gate.pk, impl_->d_gate.sc,
                               impl_->d_up.pk, impl_->d_up.sc, impl_->d_mid, It, 3 * H};
-    tail_dispatch_stream(q, [&](auto st_tag) {
-      constexpr bool StreamL2 = decltype(st_tag)::value;
-      return q.submit([&](sycl::handler &h) {
-        h.parallel_for<Hy41TailInt4GateUpSwiGluK<StreamL2>>(
-            sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(It)), sycl::range<1>(32)),
-            [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-              const int r = static_cast<int>(it.get_global_id(0));
-              if (r >= a_gu.I_t) return;
-              const size_t pk_s = static_cast<size_t>(a_gu.K >> 3);
-              const size_t sc_s = static_cast<size_t>(a_gu.K >> 7);
-              const float g = tail_int4_g128_dot_row<StreamL2>(
-                  a_gu.g_pk + static_cast<size_t>(r) * pk_s, a_gu.g_sc + static_cast<size_t>(r) * sc_s, a_gu.cat_in, a_gu.K);
-              const float u = tail_int4_g128_dot_row<StreamL2>(
-                  a_gu.u_pk + static_cast<size_t>(r) * pk_s, a_gu.u_sc + static_cast<size_t>(r) * sc_s, a_gu.cat_in, a_gu.K);
-              const float sg = g / (1.0f + sycl::exp(-g));
-              a_gu.mid_out[r] = sg * u;
-            });
-      });
-    });
+    submit_tail_gate_up(q, a_gu);
 
     const TailDownNormArgs a_dn{impl_->d_mid, impl_->d_down.pk, impl_->d_down.sc, h_base_s,
                                 impl_->d_pfx_norm, impl_->d_m, impl_->d_pfx_in, H, It, cfg.rms_norm_eps};
@@ -926,114 +1155,17 @@ void Hy41CausalTailV4::forward_gpu(
       });
     });
 
-    q.submit([&](sycl::handler &h) {
-      h.parallel_for<Hy41TailPfxNormK>(
-          sycl::nd_range<1>(sycl::range<1>(1), sycl::range<1>(1)),
-          [=](sycl::nd_item<1>) SYCL_ESIMD_KERNEL {
-            esimd::simd<float, 16> ss = 0.0f;
-            for (int i = 0; i < a_dn.H; i += 16) {
-              const esimd::simd<float, 16> v = esimd::block_load<float, 16>(a_dn.m_out + i);
-              ss += v * v;
-            }
-            const float inv = esimd::rsqrt(esimd::simd<float, 1>(
-                esimd::reduce<float>(ss, std::plus<>{}) / static_cast<float>(a_dn.H) + a_dn.eps))[0];
-            for (int i = 0; i < a_dn.H; i += 16) {
-              const esimd::simd<float, 16> v = esimd::block_load<float, 16>(a_dn.m_out + i);
-              const esimd::simd<float, 16> w = esimd::block_load<float, 16>(a_dn.pfx_norm + i);
-              esimd::block_store<float, 16>(a_dn.pfx_in_out + i, v * inv * w);
-            }
-          });
-    });
+    submit_tail_pfx_norm(q, a_dn);
 
     const TailPfxQkvArgs a_qkv{impl_->d_pfx_in, impl_->d_pfx_q.pk, impl_->d_pfx_q.sc,
                                impl_->d_pfx_k.pk, impl_->d_pfx_k.sc, impl_->d_pfx_v.pk, impl_->d_pfx_v.sc,
                                impl_->d_q, impl_->d_k_ring, impl_->d_v_ring, Dp, H, s, cfg.block_proposals};
-    tail_dispatch_stream(q, [&](auto st_tag) {
-      constexpr bool StreamL2 = decltype(st_tag)::value;
-      return q.submit([&](sycl::handler &h) {
-        h.parallel_for<Hy41TailPfxQkvK<StreamL2>>(
-            sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(Dp)), sycl::range<1>(32)),
-            [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-              const int r = static_cast<int>(it.get_global_id(0));
-              if (r >= a_qkv.D_pfx) return;
-              const size_t pk_s = static_cast<size_t>(a_qkv.H >> 3);
-              const size_t sc_s = static_cast<size_t>(a_qkv.H >> 7);
-              const float qv = tail_int4_g128_dot_row<StreamL2>(
-                  a_qkv.q_pk + static_cast<size_t>(r) * pk_s, a_qkv.q_sc + static_cast<size_t>(r) * sc_s, a_qkv.pfx_in, a_qkv.H);
-              const float kv = tail_int4_g128_dot_row<StreamL2>(
-                  a_qkv.k_pk + static_cast<size_t>(r) * pk_s, a_qkv.k_sc + static_cast<size_t>(r) * sc_s, a_qkv.pfx_in, a_qkv.H);
-              const float vv = tail_int4_g128_dot_row<StreamL2>(
-                  a_qkv.v_pk + static_cast<size_t>(r) * pk_s, a_qkv.v_sc + static_cast<size_t>(r) * sc_s, a_qkv.pfx_in, a_qkv.H);
-              a_qkv.q_out[r] = qv;
-              const size_t off = static_cast<size_t>(a_qkv.step) * static_cast<size_t>(a_qkv.D_pfx) + static_cast<size_t>(r);
-              a_qkv.k_ring[off] = kv;
-              a_qkv.v_ring[off] = vv;
-            });
-      });
-    });
+    submit_tail_pfx_qkv(q, a_qkv);
 
     const TailPfxAttnOutArgs a_ao{impl_->d_q, impl_->d_k_ring, impl_->d_v_ring,
                                   impl_->d_pfx_o.pk, impl_->d_pfx_o.sc, impl_->d_m,
                                   impl_->d_attn_tmp, impl_->d_h_fin, NH, HD, Dp, H, s, cfg.block_proposals};
-    tail_dispatch_stream(q, [&](auto st_tag) {
-      constexpr bool StreamL2 = decltype(st_tag)::value;
-      return q.submit([&](sycl::handler &h) {
-        h.parallel_for<Hy41TailPfxOutK<StreamL2>>(
-            sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(H)), sycl::range<1>(32)),
-            [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-              const int r = static_cast<int>(it.get_global_id(0));
-              if (r >= a_ao.H) return;
-              const float scale = 1.0f / sycl::sqrt(static_cast<float>(a_ao.HD));
-              const size_t pk_s = static_cast<size_t>(a_ao.D_pfx >> 3);
-              const size_t sc_s = static_cast<size_t>(a_ao.D_pfx >> 7);
-              const uint32_t *opk = a_ao.o_pk + static_cast<size_t>(r) * pk_s;
-              const bf16 *osc = a_ao.o_sc + static_cast<size_t>(r) * sc_s;
-              float out_acc = 0.0f;
-              const float denom = static_cast<float>(a_ao.NH > 1 ? (a_ao.NH - 1) : 1);
-              for (int hd_idx = 0; hd_idx < a_ao.NH; ++hd_idx) {
-                const float slope = -0.25f * sycl::exp2(static_cast<float>(hd_idx) / denom);
-                const float *qh = a_ao.q_cur + hd_idx * a_ao.HD;
-                float w_j[8];
-                float mx = -1e30f;
-                for (int j = 0; j <= a_ao.step; ++j) {
-                  const float *kh = a_ao.k_ring + static_cast<size_t>(j) * static_cast<size_t>(a_ao.D_pfx) + hd_idx * a_ao.HD;
-                  esimd::simd<float, 16> d16 = 0.0f;
-                  for (int d = 0; d < a_ao.HD; d += 16) {
-                    d16 += esimd::block_load<float, 16>(qh + d) * esimd::block_load<float, 16>(kh + d);
-                  }
-                  const float sc_val = esimd::reduce<float>(d16, std::plus<>{}) * scale + slope * static_cast<float>(a_ao.step - j);
-                  w_j[j] = sc_val;
-                  if (sc_val > mx) mx = sc_val;
-                }
-                float sum_w = 0.0f;
-                for (int j = 0; j <= a_ao.step; ++j) {
-                  w_j[j] = sycl::exp(w_j[j] - mx);
-                  sum_w += w_j[j];
-                }
-                const float inv_w = 1.0f / sum_w;
-                for (int j = 0; j <= a_ao.step; ++j) w_j[j] *= inv_w;
-
-                const float gsc = static_cast<float>(osc[hd_idx]);
-                const esimd::simd<uint32_t, 16> pk = tail_load<uint32_t, 16, StreamL2>(opk + static_cast<size_t>(hd_idx) * 16u);
-                esimd::simd<float, 8> gsum = 0.0f;
-                for (int u = 0; u < 16; ++u) {
-                  esimd::simd<float, 8> av = 0.0f;
-                  for (int j = 0; j <= a_ao.step; ++j) {
-                    const float *vh = a_ao.v_ring + static_cast<size_t>(j) * static_cast<size_t>(a_ao.D_pfx) + hd_idx * a_ao.HD + u * 8;
-                    av += w_j[j] * esimd::block_load<float, 8>(vh);
-                  }
-                  const uint32_t pw = pk[u];
-                  esimd::simd<int32_t, 8> qv;
-                  #pragma unroll
-                  for (int b = 0; b < 8; ++b) qv[b] = static_cast<int32_t>((pw >> (b * 4)) & 0xFu) - 8;
-                  gsum += esimd::convert<float>(qv) * av;
-                }
-                out_acc += esimd::reduce<float>(gsum, std::plus<>{}) * gsc;
-              }
-              a_ao.h_final[r] = static_cast<bf16>(a_ao.m_in[r] + out_acc);
-            });
-      });
-    });
+    submit_tail_pfx_out(q, a_ao);
 
     const TailGatherSampleArgs a_gs{
         impl_->d_h_fin, reinterpret_cast<const bf16 *>(d_lm_head_bf16),
@@ -1092,6 +1224,374 @@ void Hy41CausalTailV4::forward_gpu(
             for (int t = 0; t < 4; ++t) {
               a_gs.out_top4_ids[t] = t_id[t];
               a_gs.out_top4_vals[t] = t_val[t];
+            }
+          });
+    });
+  }
+}
+
+namespace {
+
+// Zero-in-loop-64b-mul ESIMD helper: RMSNorm a quantized/BF16 lm_head row directly into cat_out[2H..3H-1].
+SYCL_ESIMD_FUNCTION inline void tail_lm_norm_row(const Hy41TailLmHeadView &lm, int32_t safe_id, int H,
+                                                 const float *nw, float eps, float *dst) {
+  esimd::simd<float, 16> ss = 0.0f;
+  if (lm.kind == TailLmKind::kBf16) {
+    const bf16 *row = reinterpret_cast<const bf16 *>(lm.w) + static_cast<size_t>(safe_id) * static_cast<size_t>(H);
+    for (int i = 0; i < H; i += 16) {
+      const esimd::simd<float, 16> v = esimd::convert<float>(esimd::block_load<bf16, 16>(row + i));
+      esimd::block_store<float, 16>(dst + i, v);
+      ss += v * v;
+    }
+  } else if (lm.kind == TailLmKind::kInt4Soa16) {
+    const int tile = safe_id >> 4;
+    const int lane = safe_id & 15;
+    const int n_grp = H >> 7;
+    const size_t base_blk = static_cast<size_t>(tile) * static_cast<size_t>(n_grp);
+    const uint32_t *gp = reinterpret_cast<const uint32_t *>(lm.w) + base_blk * 256u + static_cast<size_t>(lane);
+    const bf16 *sp = reinterpret_cast<const bf16 *>(lm.sc) + base_blk * 16u + static_cast<size_t>(lane);
+    float *dp = dst;
+    for (int g = 0; g < n_grp; ++g) {
+      const float sc = static_cast<float>(*sp);
+      const uint32_t *kp = gp;
+      for (int kb = 0; kb < 8; ++kb) {
+        const uint32_t w_lo = kp[0];
+        const uint32_t w_hi = kp[16];
+        esimd::simd<int32_t, 16> qv;
+        #pragma unroll
+        for (int b = 0; b < 8; ++b) {
+          qv[b] = static_cast<int32_t>((w_lo >> (b * 4)) & 0xFu) - 8;
+          qv[8 + b] = static_cast<int32_t>((w_hi >> (b * 4)) & 0xFu) - 8;
+        }
+        const esimd::simd<float, 16> v = esimd::convert<float>(qv) * sc;
+        esimd::block_store<float, 16>(dp, v);
+        ss += v * v;
+        kp += 32;
+        dp += 16;
+      }
+      gp += 256;
+      sp += 16;
+    }
+  } else if (lm.kind == TailLmKind::kQ8Vnni) {
+    const int tile = safe_id >> 4;
+    const int lane = safe_id & 15;
+    const int ng = H >> 5;
+    const size_t base_blk = static_cast<size_t>(tile) * static_cast<size_t>(ng);
+    const int8_t *bp = reinterpret_cast<const int8_t *>(lm.w) + base_blk * 512u + static_cast<size_t>(lane * 2);
+    const bf16 *sp = reinterpret_cast<const bf16 *>(lm.sc) + base_blk * 16u + static_cast<size_t>(lane);
+    float *dp = dst;
+    for (int g = 0; g < ng; ++g) {
+      const float sc = static_cast<float>(*sp);
+      for (int half = 0; half < 2; ++half) {
+        const int8_t *hp = bp + half * 256;
+        esimd::simd<int32_t, 16> qv;
+        #pragma unroll
+        for (int kp = 0; kp < 8; ++kp) {
+          qv[kp * 2 + 0] = static_cast<int32_t>(hp[kp * 32 + 0]);
+          qv[kp * 2 + 1] = static_cast<int32_t>(hp[kp * 32 + 1]);
+        }
+        const esimd::simd<float, 16> v = esimd::convert<float>(qv) * sc;
+        esimd::block_store<float, 16>(dp, v);
+        ss += v * v;
+        dp += 16;
+      }
+      bp += 512;
+      sp += 16;
+    }
+  } else {
+    const int n_kb = H >> 7;
+    const uint8_t *qr = reinterpret_cast<const uint8_t *>(lm.w) + static_cast<size_t>(safe_id) * static_cast<size_t>(H);
+    const bf16 *sr = reinterpret_cast<const bf16 *>(lm.sc) + static_cast<size_t>(safe_id >> 7) * static_cast<size_t>(n_kb);
+    float *dp = dst;
+    for (int g = 0; g < n_kb; ++g) {
+      const float sc = static_cast<float>(sr[g]);
+      for (int kb = 0; kb < 8; ++kb) {
+        esimd::simd<float, 16> v;
+        #pragma unroll
+        for (int b = 0; b < 16; ++b) v[b] = lm.lut[qr[b]] * sc;
+        esimd::block_store<float, 16>(dp, v);
+        ss += v * v;
+        qr += 16;
+        dp += 16;
+      }
+    }
+  }
+  const float mean_sq = esimd::reduce<float>(ss, std::plus<>{}) / static_cast<float>(H);
+  const float inv = esimd::rsqrt(esimd::simd<float, 1>(mean_sq + eps))[0];
+  for (int i = 0; i < H; i += 16) {
+    const esimd::simd<float, 16> v = esimd::block_load<float, 16>(dst + i);
+    const esimd::simd<float, 16> w = esimd::block_load<float, 16>(nw + i);
+    esimd::block_store<float, 16>(dst + i, v * inv * w);
+  }
+}
+
+template <bool StreamL2>
+SYCL_ESIMD_FUNCTION inline float tail_lm_dot_row(const Hy41TailLmHeadView &lm, int32_t safe_id,
+                                                 const bf16 *h_final, int H) {
+  esimd::simd<float, 16> acc = 0.0f;
+  if (lm.kind == TailLmKind::kBf16) {
+    const bf16 *row = reinterpret_cast<const bf16 *>(lm.w) + static_cast<size_t>(safe_id) * static_cast<size_t>(H);
+    const bf16 *hp = h_final;
+    for (int i = 0; i < H; i += 16) {
+      const esimd::simd<float, 16> hv = esimd::convert<float>(esimd::block_load<bf16, 16>(hp));
+      const esimd::simd<float, 16> wv = esimd::convert<float>(tail_load<bf16, 16, StreamL2>(row));
+      acc += hv * wv;
+      hp += 16;
+      row += 16;
+    }
+  } else if (lm.kind == TailLmKind::kInt4Soa16) {
+    const int tile = safe_id >> 4;
+    const int lane = safe_id & 15;
+    const int n_grp = H >> 7;
+    const size_t base_blk = static_cast<size_t>(tile) * static_cast<size_t>(n_grp);
+    const uint32_t *gp = reinterpret_cast<const uint32_t *>(lm.w) + base_blk * 256u + static_cast<size_t>(lane);
+    const bf16 *sp = reinterpret_cast<const bf16 *>(lm.sc) + base_blk * 16u + static_cast<size_t>(lane);
+    const bf16 *hp = h_final;
+    for (int g = 0; g < n_grp; ++g) {
+      const float sc = static_cast<float>(*sp);
+      const uint32_t *kp = gp;
+      esimd::simd<float, 16> gacc = 0.0f;
+      for (int kb = 0; kb < 8; ++kb) {
+        const uint32_t w_lo = kp[0];
+        const uint32_t w_hi = kp[16];
+        esimd::simd<int32_t, 16> qv;
+        #pragma unroll
+        for (int b = 0; b < 8; ++b) {
+          qv[b] = static_cast<int32_t>((w_lo >> (b * 4)) & 0xFu) - 8;
+          qv[8 + b] = static_cast<int32_t>((w_hi >> (b * 4)) & 0xFu) - 8;
+        }
+        const esimd::simd<float, 16> hv = esimd::convert<float>(esimd::block_load<bf16, 16>(hp));
+        gacc += hv * esimd::convert<float>(qv);
+        kp += 32;
+        hp += 16;
+      }
+      acc += gacc * sc;
+      gp += 256;
+      sp += 16;
+    }
+  } else if (lm.kind == TailLmKind::kQ8Vnni) {
+    const int tile = safe_id >> 4;
+    const int lane = safe_id & 15;
+    const int ng = H >> 5;
+    const size_t base_blk = static_cast<size_t>(tile) * static_cast<size_t>(ng);
+    const int8_t *bp = reinterpret_cast<const int8_t *>(lm.w) + base_blk * 512u + static_cast<size_t>(lane * 2);
+    const bf16 *sp = reinterpret_cast<const bf16 *>(lm.sc) + base_blk * 16u + static_cast<size_t>(lane);
+    const bf16 *hp = h_final;
+    for (int g = 0; g < ng; ++g) {
+      const float sc = static_cast<float>(*sp);
+      esimd::simd<float, 16> gacc = 0.0f;
+      for (int half = 0; half < 2; ++half) {
+        const int8_t *hbp = bp + half * 256;
+        esimd::simd<int32_t, 16> qv;
+        #pragma unroll
+        for (int kp = 0; kp < 8; ++kp) {
+          qv[kp * 2 + 0] = static_cast<int32_t>(hbp[kp * 32 + 0]);
+          qv[kp * 2 + 1] = static_cast<int32_t>(hbp[kp * 32 + 1]);
+        }
+        const esimd::simd<float, 16> hv = esimd::convert<float>(esimd::block_load<bf16, 16>(hp));
+        gacc += hv * esimd::convert<float>(qv);
+        hp += 16;
+      }
+      acc += gacc * sc;
+      bp += 512;
+      sp += 16;
+    }
+  } else {
+    const int n_kb = H >> 7;
+    const uint8_t *qr = reinterpret_cast<const uint8_t *>(lm.w) + static_cast<size_t>(safe_id) * static_cast<size_t>(H);
+    const bf16 *sr = reinterpret_cast<const bf16 *>(lm.sc) + static_cast<size_t>(safe_id >> 7) * static_cast<size_t>(n_kb);
+    const bf16 *hp = h_final;
+    for (int g = 0; g < n_kb; ++g) {
+      const float sc = static_cast<float>(sr[g]);
+      esimd::simd<float, 16> gacc = 0.0f;
+      for (int kb = 0; kb < 8; ++kb) {
+        esimd::simd<float, 16> wv;
+        #pragma unroll
+        for (int b = 0; b < 16; ++b) wv[b] = lm.lut[qr[b]];
+        const esimd::simd<float, 16> hv = esimd::convert<float>(esimd::block_load<bf16, 16>(hp));
+        gacc += hv * wv;
+        qr += 16;
+        hp += 16;
+      }
+      acc += gacc * sc;
+    }
+  }
+  return esimd::reduce<float>(acc, std::plus<>{});
+}
+
+}  // namespace
+
+void Hy41CausalTailV4::forward_gpu_graphed(
+    sycl::queue &q, const Hy41TailGraphIn *d_in, int steps,
+    const float *d_h_raw_f32, const int32_t *d_cand_ids,
+    const uint16_t *d_embed_bf16, const Hy41TailLmHeadView &lm_view,
+    Hy41TailGraphOut *d_out) {
+  if (!impl_->gpu_q) throw std::logic_error("hy41_tail_v4: forward_gpu_graphed called on CPU-mode instance");
+  const auto &cfg = impl_->cfg;
+  const int H = cfg.hidden_size;
+  const int It = cfg.tail_intermediate_size;
+  const int Dp = cfg.tail_pfx_dim;
+  const int NH = cfg.tail_num_heads;
+  const int HD = cfg.tail_head_dim;
+  const int K = cfg.k_cand;
+  if (steps <= 0 || steps > cfg.block_proposals) throw std::invalid_argument("hy41_tail_v4: invalid steps");
+  if ((H & 127) != 0) throw std::invalid_argument("hy41_tail_v4: hidden_size must be a multiple of 128");
+  if (!lm_view.w || lm_view.vocab_size <= 0 ||
+      (lm_view.kind != TailLmKind::kBf16 && !lm_view.sc) ||
+      (lm_view.kind == TailLmKind::kFp8Block128 && !lm_view.lut)) {
+    throw std::invalid_argument("hy41_tail_v4: invalid lm_view pointers");
+  }
+
+  for (int s = 0; s < steps; ++s) {
+    const float *h_base_s = d_h_raw_f32 + static_cast<size_t>(s) * static_cast<size_t>(H);
+
+    const TailTripleNormViewArgs a_tn{
+        h_base_s, reinterpret_cast<const bf16 *>(d_embed_bf16), lm_view,
+        impl_->d_h_norm, impl_->d_e_norm, impl_->d_l_norm,
+        d_in, impl_->d_cur_tok, impl_->d_cat, H, s, cfg.rms_norm_eps};
+    q.submit([&](sycl::handler &h) {
+      h.parallel_for<Hy41TailTripleNormViewK>(
+          sycl::nd_range<1>(sycl::range<1>(3), sycl::range<1>(1)),
+          [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            const int seg = static_cast<int>(it.get_global_id(0));
+            const int32_t tid = (a_tn.step == 0) ? a_tn.in_ptr->anchor_tok : a_tn.cur_tok[0];
+            const int32_t safe_id = (tid >= 0 && tid < a_tn.lm.vocab_size) ? tid : 0;
+            float *dst = a_tn.cat_out + static_cast<size_t>(seg) * static_cast<size_t>(a_tn.H);
+            if (seg == 0) {
+              esimd::simd<float, 16> ss = 0.0f;
+              for (int i = 0; i < a_tn.H; i += 16) {
+                const esimd::simd<float, 16> v = esimd::convert<float>(esimd::convert<bf16>(esimd::block_load<float, 16>(a_tn.h_base_f32 + i)));
+                ss += v * v;
+              }
+              const float inv = esimd::rsqrt(esimd::simd<float, 1>(
+                  esimd::reduce<float>(ss, std::plus<>{}) / static_cast<float>(a_tn.H) + a_tn.eps))[0];
+              for (int i = 0; i < a_tn.H; i += 16) {
+                const esimd::simd<float, 16> v = esimd::convert<float>(esimd::convert<bf16>(esimd::block_load<float, 16>(a_tn.h_base_f32 + i)));
+                const esimd::simd<float, 16> w = esimd::block_load<float, 16>(a_tn.h_norm + i);
+                esimd::block_store<float, 16>(dst + i, v * inv * w);
+              }
+            } else if (seg == 1) {
+              const bf16 *src = a_tn.embed_tbl + static_cast<size_t>(safe_id) * static_cast<size_t>(a_tn.H);
+              esimd::simd<float, 16> ss = 0.0f;
+              for (int i = 0; i < a_tn.H; i += 16) {
+                const esimd::simd<float, 16> v = esimd::convert<float>(esimd::block_load<bf16, 16>(src + i));
+                ss += v * v;
+              }
+              const float inv = esimd::rsqrt(esimd::simd<float, 1>(
+                  esimd::reduce<float>(ss, std::plus<>{}) / static_cast<float>(a_tn.H) + a_tn.eps))[0];
+              for (int i = 0; i < a_tn.H; i += 16) {
+                const esimd::simd<float, 16> v = esimd::convert<float>(esimd::block_load<bf16, 16>(src + i));
+                const esimd::simd<float, 16> w = esimd::block_load<float, 16>(a_tn.e_norm + i);
+                esimd::block_store<float, 16>(dst + i, v * inv * w);
+              }
+            } else {
+              tail_lm_norm_row(a_tn.lm, safe_id, a_tn.H, a_tn.l_norm, a_tn.eps, dst);
+            }
+          });
+    });
+
+    const TailGateUpArgs a_gu{impl_->d_cat, impl_->d_gate.pk, impl_->d_gate.sc,
+                              impl_->d_up.pk, impl_->d_up.sc, impl_->d_mid, It, 3 * H};
+    submit_tail_gate_up(q, a_gu);
+
+    const TailDownNormF32Args a_dn{impl_->d_mid, impl_->d_down.pk, impl_->d_down.sc, h_base_s,
+                                   impl_->d_pfx_norm, impl_->d_m, impl_->d_pfx_in, H, It, cfg.rms_norm_eps};
+    tail_dispatch_stream(q, [&](auto st_tag) {
+      constexpr bool StreamL2 = decltype(st_tag)::value;
+      return q.submit([&](sycl::handler &h) {
+        h.parallel_for<Hy41TailInt4DownNormF32K<StreamL2>>(
+            sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(H)), sycl::range<1>(32)),
+            [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+              const int r = static_cast<int>(it.get_global_id(0));
+              if (r >= a_dn.H) return;
+              const size_t pk_s = static_cast<size_t>(a_dn.I_t >> 3);
+              const size_t sc_s = static_cast<size_t>(a_dn.I_t >> 7);
+              const float d = tail_int4_g128_dot_row<StreamL2>(
+                  a_dn.d_pk + static_cast<size_t>(r) * pk_s, a_dn.d_sc + static_cast<size_t>(r) * sc_s, a_dn.mid_in, a_dn.I_t);
+              a_dn.m_out[r] = static_cast<float>(static_cast<bf16>(a_dn.h_base_f32[r])) + d;
+            });
+      });
+    });
+
+    const TailDownNormArgs a_pn{impl_->d_mid, impl_->d_down.pk, impl_->d_down.sc, nullptr,
+                                impl_->d_pfx_norm, impl_->d_m, impl_->d_pfx_in, H, It, cfg.rms_norm_eps};
+    submit_tail_pfx_norm(q, a_pn);
+
+    const TailPfxQkvArgs a_qkv{impl_->d_pfx_in, impl_->d_pfx_q.pk, impl_->d_pfx_q.sc,
+                               impl_->d_pfx_k.pk, impl_->d_pfx_k.sc, impl_->d_pfx_v.pk, impl_->d_pfx_v.sc,
+                               impl_->d_q, impl_->d_k_ring, impl_->d_v_ring, Dp, H, s, cfg.block_proposals};
+    submit_tail_pfx_qkv(q, a_qkv);
+
+    const TailPfxAttnOutArgs a_ao{impl_->d_q, impl_->d_k_ring, impl_->d_v_ring,
+                                  impl_->d_pfx_o.pk, impl_->d_pfx_o.sc, impl_->d_m,
+                                  impl_->d_attn_tmp, impl_->d_h_fin, NH, HD, Dp, H, s, cfg.block_proposals};
+    submit_tail_pfx_out(q, a_ao);
+
+    const TailGatherViewArgs a_gv{
+        impl_->d_h_fin, lm_view,
+        d_cand_ids + static_cast<size_t>(s) * static_cast<size_t>(K),
+        impl_->d_scores, H, K};
+    tail_dispatch_stream(q, [&](auto st_tag) {
+      constexpr bool StreamL2 = decltype(st_tag)::value;
+      return q.submit([&](sycl::handler &h) {
+        h.parallel_for<Hy41TailGatherDotViewK<StreamL2>>(
+            sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(K)), sycl::range<1>(32)),
+            [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+              const int k = static_cast<int>(it.get_global_id(0));
+              if (k >= a_gv.k_cand) return;
+              const int32_t tid = a_gv.cand_ids[k];
+              const int32_t safe_id = (tid >= 0 && tid < a_gv.lm.vocab_size) ? tid : 0;
+              a_gv.scores_out[k] = tail_lm_dot_row<StreamL2>(a_gv.lm, safe_id, a_gv.h_final, a_gv.H);
+            });
+      });
+    });
+
+    const TailPickTop4GraphArgs a_pk{
+        d_cand_ids + static_cast<size_t>(s) * static_cast<size_t>(K),
+        impl_->d_scores, d_in, impl_->d_cur_tok, d_out, K, s};
+    q.submit([&](sycl::handler &h) {
+      h.parallel_for<Hy41TailPickTop4GraphK>(
+          sycl::nd_range<1>(sycl::range<1>(1), sycl::range<1>(1)),
+          [=](sycl::nd_item<1>) SYCL_ESIMD_KERNEL {
+            const uint64_t gkey = a_pk.in_ptr->key;
+            const uint64_t gpos = a_pk.in_ptr->pos0 + static_cast<uint64_t>(a_pk.step);
+            const float inv_t = a_pk.in_ptr->inv_t;
+            int32_t t_id[4] = {-1, -1, -1, -1};
+            float t_val[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+            float picked_raw_l = -1e30f;
+            float max_l = -1e30f;
+            for (int k = 0; k < a_pk.k_cand; ++k) {
+              const int32_t tid = a_pk.cand_ids[k];
+              const float logit = a_pk.scores_in[k];
+              if (logit > max_l) max_l = logit;
+              const float rv = (inv_t > 0.0f)
+                                   ? (logit * inv_t + util::gumbel(gkey, gpos, tid))
+                                   : logit;
+              for (int t = 0; t < 4; ++t) {
+                if (rv > t_val[t] || (rv == t_val[t] && (t_id[t] < 0 || tid < t_id[t]))) {
+                  for (int m = 3; m > t; --m) {
+                    t_val[m] = t_val[m - 1];
+                    t_id[m] = t_id[m - 1];
+                  }
+                  t_val[t] = rv;
+                  t_id[t] = tid;
+                  if (t == 0) picked_raw_l = logit;
+                  break;
+                }
+              }
+            }
+            float sum_e = 0.0f;
+            for (int k = 0; k < a_pk.k_cand; ++k) {
+              sum_e += sycl::exp(a_pk.scores_in[k] - max_l);
+            }
+            const float cprob = (sum_e > 0.0f) ? (sycl::exp(picked_raw_l - max_l) / sum_e) : 0.0f;
+            a_pk.cur_tok[0] = t_id[0];
+            a_pk.out_ptr->tokens[a_pk.step] = t_id[0];
+            a_pk.out_ptr->cprobs[a_pk.step] = cprob;
+            const int base4 = a_pk.step * 4;
+            for (int t = 0; t < 4; ++t) {
+              a_pk.out_ptr->top4_ids[base4 + t] = t_id[t];
+              a_pk.out_ptr->top4_vals[base4 + t] = t_val[t];
             }
           });
     });

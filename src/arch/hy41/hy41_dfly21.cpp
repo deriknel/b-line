@@ -2185,6 +2185,37 @@ struct Hy41Dfly21Drafter::Impl {
   bool resident_graph_failed = false;
   bool lc_graph_failed = false;
   bool resident_full_graph_failed = false;
+  std::map<int, ExecGraph> v4_full_graphs;        // keyed by n_steps (1..7): trunk + lm_head + top256 + V4 Causal Tail!
+  const bf16 *cached_v4_embed_bf16 = nullptr;
+  const void *cached_v4_lm_w = nullptr;
+  bool v4_graph_failed = false;
+  Hy41TailGraphIn *d_v4_in = nullptr;
+  Hy41TailGraphIn *h_v4_in = nullptr;
+  Hy41TailGraphOut *d_v4_out = nullptr;
+  Hy41TailGraphOut *h_v4_out = nullptr;
+  int32_t *d_v4_cand_ids = nullptr;
+  int32_t *d_v4_tile_ids = nullptr;
+  float *d_v4_tile_vals = nullptr;
+
+  Hy41TailLmHeadView make_lm_view() const {
+    Hy41TailLmHeadView v{};
+    v.vocab_size = cfg.vocab_size;
+    if (lm_head.d_i4_pk) {
+      v.kind = TailLmKind::kInt4Soa16;
+      v.w = lm_head.d_i4_pk;
+      v.sc = reinterpret_cast<const uint16_t *>(lm_head.d_i4_sc);
+    } else if (lm_head.d_vnni_w) {
+      v.kind = TailLmKind::kQ8Vnni;
+      v.w = lm_head.d_vnni_w;
+      v.sc = reinterpret_cast<const uint16_t *>(lm_head.d_vnni_sc);
+    } else {
+      v.kind = TailLmKind::kFp8Block128;
+      v.w = lm_head.d_q;
+      v.sc = reinterpret_cast<const uint16_t *>(lm_head.d_sc);
+      v.lut = d_fp8_lut;
+    }
+    return v;
+  }
 
   // Owned static GPU buffers & pinned host staging (0 pageable DMA bounces!)
   std::vector<void *> gpu_ptrs;
@@ -2797,6 +2828,46 @@ struct Hy41Dfly21Drafter::Impl {
       out.corr_logits.resize(static_cast<size_t>(n_slots) * V);
     }
 
+    if (v4_tail != nullptr) {
+      const int k_cand = v4_tail->config().k_cand;
+      std::vector<int32_t> cand_ids(static_cast<size_t>(n_slots) * static_cast<size_t>(k_cand));
+      for (int s = 0; s < n_slots; ++s) {
+        hy41_tail_v4_vocab_topk_ref(base_logits.data() + static_cast<size_t>(s) * static_cast<size_t>(V),
+                                    V, k_cand, cand_ids.data() + static_cast<size_t>(s) * static_cast<size_t>(k_cand));
+      }
+      const auto &lut = fp8_lut();
+      const int n_kb = (H + 127) / 128;
+      auto lm_lookup = [&](int32_t tid, float *row_out) {
+        const int sid = std::clamp(tid, 0, V - 1);
+        const uint8_t *qr = lm_head.h_q.data() + static_cast<size_t>(sid) * static_cast<size_t>(H);
+        const uint16_t *sr = lm_head.h_sc.data() + static_cast<size_t>(sid / 128) * static_cast<size_t>(n_kb);
+        for (int i = 0; i < H; ++i) row_out[i] = lut[qr[i]] * bf16_bits_to_f32(sr[i >> 7]);
+      };
+      Hy41TailV4Output v4out;
+      v4_tail->forward_cpu(anchor_tok, n_slots, out.h_final.data(), cand_ids.data(),
+                           embed_lookup, lm_lookup, Hy41TailV4Noise{}, v4out);
+      out.draft_tokens = std::move(v4out.draft_tokens);
+      out.top4_cands = std::move(v4out.top4_cands);
+      out.conf_logits.resize(static_cast<size_t>(n_slots));
+      out.conf_probs.resize(static_cast<size_t>(n_slots));
+      for (int s = 0; s < n_slots; ++s) {
+        const float *sc = v4out.cand_scores.data() + static_cast<size_t>(s) * static_cast<size_t>(k_cand);
+        float mx = -1e30f;
+        for (int k = 0; k < k_cand; ++k) if (sc[k] > mx) mx = sc[k];
+        float se = 0.0f;
+        float pl = mx;
+        const int32_t tok_s = out.draft_tokens[static_cast<size_t>(s)];
+        for (int k = 0; k < k_cand; ++k) {
+          se += std::exp(sc[k] - mx);
+          if (cand_ids[static_cast<size_t>(s) * static_cast<size_t>(k_cand) + static_cast<size_t>(k)] == tok_s) pl = sc[k];
+        }
+        const float cp = (se > 0.0f) ? std::clamp(std::exp(pl - mx) / se, 1e-6f, 1.0f - 1e-6f) : 0.5f;
+        out.conf_probs[static_cast<size_t>(s)] = cp;
+        out.conf_logits[static_cast<size_t>(s)] = std::log(cp / (1.0f - cp));
+      }
+      return;
+    }
+
     std::vector<float> prev_emb(static_cast<size_t>(H));
     std::vector<float> cat_he(static_cast<size_t>(2 * H));
     std::vector<float> lcg(static_cast<size_t>(cfg.lc_intermediate_size));
@@ -3080,9 +3151,92 @@ struct Hy41Dfly21Drafter::Impl {
     gpu_q->memcpy(d_h_tgt_scratch, d_h_tgt_bf16, static_cast<size_t>(H) * sizeof(uint16_t));
     gpu_q->memcpy(d_meta, h_meta_4, 4u * sizeof(int32_t));
 
+    // DBlaze V4 Causal Tail Corrector: fuse Trunk + LM Head + Top-256 + ALL n_steps Causal Tail steps
+    // into ONE persistent SYCL graph (0 extra lm_head VRAM, 0 inter-step host syncs!).
+    const bf16 *d_emb_tbl = reinterpret_cast<const bf16 *>(d_embed_bf16);
+    const Hy41TailLmHeadView lm_view = (v4_tail != nullptr) ? make_lm_view() : Hy41TailLmHeadView{};
+    if (v4_tail != nullptr && d_emb_tbl != nullptr && d_v4_in != nullptr && d_v4_out != nullptr && lm_view.w != nullptr) {
+      if (cached_v4_embed_bf16 != d_emb_tbl || cached_v4_lm_w != lm_view.w) {
+        v4_full_graphs.clear();
+        cached_v4_embed_bf16 = d_emb_tbl;
+        cached_v4_lm_w = lm_view.w;
+      }
+      const SlotNoise nz_v4 = (slot >= 0 && slot < static_cast<int>(slot_noise.size())) ? slot_noise[static_cast<size_t>(slot)] : SlotNoise{};
+      h_v4_in->anchor_tok = aid;
+      h_v4_in->pad0 = 0;
+      h_v4_in->key = nz_v4.key;
+      h_v4_in->pos0 = nz_v4.pos;
+      h_v4_in->inv_t = nz_v4.coupled ? nz_v4.inv_t : 0.0f;
+      h_v4_in->pad1 = 0.0f;
+      gpu_q->memcpy(d_v4_in, h_v4_in, sizeof(Hy41TailGraphIn));
+      auto enqueue_v4_all = [&]() {
+        enqueue_resident_trunk_and_lm(n_steps);
+        Hy41CausalTailV4::launch_vocab_topk_gpu(
+            *gpu_q, n_steps, V, v4_tail->config().k_cand, d_base_logits,
+            d_v4_cand_ids, d_v4_tile_ids, d_v4_tile_vals);
+        v4_tail->forward_gpu_graphed(
+            *gpu_q, d_v4_in, n_steps, d_hfinal, d_v4_cand_ids, d_embed_bf16, lm_view, d_v4_out);
+      };
+
+      bool ran_v4_graph = false;
+      if (use_graph && !v4_graph_failed) {
+        auto it = v4_full_graphs.find(n_steps);
+        if (it == v4_full_graphs.end()) {
+          namespace sx = sycl::ext::oneapi::experimental;
+          sx::command_graph<sx::graph_state::modifiable> g(gpu_q->get_context(), gpu_q->get_device());
+          bool recording = false;
+          try {
+            g.begin_recording(*gpu_q);
+            recording = true;
+            enqueue_v4_all();
+            g.end_recording();
+            recording = false;
+            auto [ins, _] = v4_full_graphs.emplace(n_steps, g.finalize());
+            it = ins;
+          } catch (const std::exception &ex) {
+            if (recording) { try { g.end_recording(); } catch (...) {} }
+            v4_graph_failed = true;
+            v4_full_graphs.clear();
+            std::fprintf(stderr, "hy41 dfly21: warn: V4 causal-tail graph recording failed (%s); using direct path\n", ex.what());
+          }
+        }
+        if (!v4_graph_failed && it != v4_full_graphs.end()) {
+          gpu_q->ext_oneapi_graph(it->second);
+          ran_v4_graph = true;
+        }
+      }
+      if (!ran_v4_graph) {
+        enqueue_v4_all();
+      }
+      gpu_q->memcpy(h_v4_out, d_v4_out, sizeof(Hy41TailGraphOut));
+      gpu_q->wait();
+
+      out.draft_tokens.clear();
+      out.conf_logits.clear();
+      out.conf_probs.clear();
+      out.top4_cands.clear();
+      out.draft_tokens.reserve(static_cast<size_t>(n_steps));
+      out.conf_logits.reserve(static_cast<size_t>(n_steps));
+      out.conf_probs.reserve(static_cast<size_t>(n_steps));
+      out.top4_cands.reserve(static_cast<size_t>(n_steps));
+      for (int k = 0; k < n_steps; ++k) {
+        const int32_t tok_k = h_v4_out->tokens[k];
+        const float cprob = std::clamp(h_v4_out->cprobs[k], 1e-6f, 1.0f - 1e-6f);
+        const float clog = std::log(cprob / (1.0f - cprob));
+        out.draft_tokens.push_back(tok_k);
+        out.conf_logits.push_back(clog);
+        out.conf_probs.push_back(cprob);
+        std::array<std::pair<int32_t, float>, 4> c4{};
+        const int base4 = k * 4;
+        for (int ci = 0; ci < 4; ++ci) c4[static_cast<size_t>(ci)] = {h_v4_out->top4_ids[base4 + ci], h_v4_out->top4_vals[base4 + ci]};
+        out.top4_cands.push_back(c4);
+        if (k > 0 && conf_cut > 0.0f && cprob < conf_cut) break;
+      }
+      return;
+    }
+
     // Fast Single-Graph Path: fuse Trunk + LM Head + ALL n_steps LC steps into ONE persistent SYCL graph
     // using Card-0 VRAM d_embed_bf16 -> ZERO inter-step q.wait(), ZERO inter-step H2D copies!
-    const bf16 *d_emb_tbl = reinterpret_cast<const bf16 *>(d_embed_bf16);
     if (d_emb_tbl && d_lc_all && d_lc_noise_all && use_graph && !resident_full_graph_failed) {
       if (cached_d_embed_bf16 != d_emb_tbl) {
         resident_full_graphs.clear();
@@ -3584,6 +3738,18 @@ Hy41Dfly21Drafter::Hy41Dfly21Drafter(sycl::queue *gpu_q, const std::string &pack
       impl_->stats.has_v4_tail = true;
       impl_->stats.v4_tail_gpu_bytes = impl_->v4_tail->stats().gpu_bytes;
       impl_->stats.gpu_bytes += impl_->stats.v4_tail_gpu_bytes;
+      if (!cpu_mode) {
+        const int n_tiles = (V + 1023) / 1024;
+        const size_t n_slots_sz = static_cast<size_t>(std::max(c.lc_num_slots, 7));
+        const size_t k_cand_sz = static_cast<size_t>(std::max(tcfg.k_cand, 256));
+        impl_->d_v4_in = impl_->alloc_gpu<Hy41TailGraphIn>(1);
+        impl_->h_v4_in = impl_->alloc_host_pinned<Hy41TailGraphIn>(1);
+        impl_->d_v4_out = impl_->alloc_gpu<Hy41TailGraphOut>(1);
+        impl_->h_v4_out = impl_->alloc_host_pinned<Hy41TailGraphOut>(1);
+        impl_->d_v4_cand_ids = impl_->alloc_gpu<int32_t>(n_slots_sz * k_cand_sz);
+        impl_->d_v4_tile_ids = impl_->alloc_gpu<int32_t>(n_slots_sz * static_cast<size_t>(n_tiles) * 8u);
+        impl_->d_v4_tile_vals = impl_->alloc_gpu<float>(n_slots_sz * static_cast<size_t>(n_tiles) * 8u);
+      }
     }
   }
   impl_->stats.load_seconds =

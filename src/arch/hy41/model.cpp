@@ -1103,15 +1103,23 @@ struct Model::Impl {
       if (!dfly21->stats().cpu_mode) {
         const int rcap = (opt.slots > 8) ? 1024 : Hy41Dfly21Drafter::kDefaultRingCap;
         dfly21->init_gpu_kv_ring(opt.slots, rcap);
+        // V4 Causal Tail single-graph path uses pinned USM host embed table (0.000 GiB GPU VRAM!).
+        if (dfly21->has_v4_causal_tail() && cs[0].embed_usm_host == nullptr && !cw[0].embed_host_bf16.empty() &&
+            qs[0]->get_device().has(sycl::aspect::usm_host_allocations)) {
+          cs[0].embed_usm_host = cs[0].alloc_host<uint16_t>(cw[0].embed_host_bf16.size());
+          std::memcpy(cs[0].embed_usm_host, cw[0].embed_host_bf16.data(), cw[0].embed_host_bf16.size() * sizeof(uint16_t));
+          qs[0]->wait();
+        }
       } else {
         slot_h_final.assign(static_cast<size_t>(opt.slots), std::vector<float>(static_cast<size_t>(cfg.hidden), 0.0f));
         slot_dfly_kv.resize(static_cast<size_t>(opt.slots));
       }
       const auto &dst = dfly21->stats();
       std::fprintf(stderr,
-                   "hy41: DFly2.1 drafter loaded (%s, mode=%s%s, ring=%d, depth=%d, cut=%.3f, adaptive_cut=%.3f, GPU=%.2f GiB, host=%.2f GiB, %.2fs)\n",
+                   "hy41: DFly2.1 drafter loaded (%s, mode=%s%s, v4_tail=%s, ring=%d, depth=%d, cut=%.3f, adaptive_cut=%.3f, GPU=%.2f GiB, host=%.2f GiB, %.2fs)\n",
                    dfly_path.c_str(), dst.cpu_mode ? "CPU (0 VRAM)" : "GPU XMX-Q8+INT4+Ring",
                    dst.shared_lm_head ? "+SharedLM" : "",
+                   dst.has_v4_tail ? "ON" : "off",
                    dfly21->gpu_kv_ring_cap(),
                    opt.drafter_depth, opt.drafter_cut, opt.drafter_adaptive_cut,
                    static_cast<double>(dst.gpu_bytes) / 1073741824.0,

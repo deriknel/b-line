@@ -4,6 +4,7 @@
 #include "xenithium/arch/common/drafter_archs.hpp"
 #include "xenithium/util/gumbel.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -322,10 +323,114 @@ int test_safetensors_loader_and_fallback() {
 
 }  // namespace
 
+int test_lm_head_view_decode_parity() {
+  constexpr int V = 32;
+  constexpr int H = 256;
+  std::vector<float> ref(static_cast<size_t>(V) * H);
+  for (int r = 0; r < V; ++r) {
+    for (int c = 0; c < H; ++c) {
+      ref[static_cast<size_t>(r) * H + c] = std::sin(static_cast<float>(r * 13 + c * 7) * 0.031f) * 0.75f;
+    }
+  }
+  auto to_bf16 = [](float f) -> uint16_t {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return static_cast<uint16_t>(u >> 16);
+  };
+  auto from_bf16 = [](uint16_t b) -> float {
+    uint32_t u = static_cast<uint32_t>(b) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+  };
+
+  std::vector<uint16_t> w_bf16(ref.size());
+  for (size_t i = 0; i < ref.size(); ++i) w_bf16[i] = to_bf16(ref[i]);
+  Hy41TailLmHeadView v_bf16{w_bf16.data(), nullptr, nullptr, TailLmKind::kBf16, V};
+
+  const int n_tiles = V / 16, n_grp = H / 128;
+  std::vector<uint32_t> i4_pk(static_cast<size_t>(n_tiles) * n_grp * 256u, 0u);
+  std::vector<uint16_t> i4_sc(static_cast<size_t>(n_tiles) * n_grp * 16u, 0u);
+  for (int tile = 0; tile < n_tiles; ++tile) {
+    for (int g = 0; g < n_grp; ++g) {
+      uint32_t *gp = i4_pk.data() + (static_cast<size_t>(tile) * n_grp + g) * 256u;
+      uint16_t *sp = i4_sc.data() + (static_cast<size_t>(tile) * n_grp + g) * 16u;
+      for (int lane = 0; lane < 16; ++lane) {
+        const int r = tile * 16 + lane;
+        const float *src = ref.data() + static_cast<size_t>(r) * H + g * 128;
+        float am = 0.0f;
+        for (int i = 0; i < 128; ++i) am = std::max(am, std::fabs(src[i]));
+        const uint16_t sb = to_bf16(am > 1e-12f ? am / 7.0f : 1.0f);
+        sp[lane] = sb;
+        const float inv = (am > 1e-12f) ? (1.0f / from_bf16(sb)) : 0.0f;
+        for (int kb = 0; kb < 8; ++kb) {
+          uint32_t w_lo = 0u, w_hi = 0u;
+          for (int b = 0; b < 8; ++b) {
+            int q0 = std::clamp(static_cast<int>(std::lrintf(src[kb * 16 + b] * inv)) + 8, 0, 15);
+            int q1 = std::clamp(static_cast<int>(std::lrintf(src[kb * 16 + 8 + b] * inv)) + 8, 0, 15);
+            w_lo |= static_cast<uint32_t>(q0) << (4 * b);
+            w_hi |= static_cast<uint32_t>(q1) << (4 * b);
+          }
+          gp[kb * 32 + lane] = w_lo;
+          gp[kb * 32 + 16 + lane] = w_hi;
+        }
+      }
+    }
+  }
+  Hy41TailLmHeadView v_i4{i4_pk.data(), i4_sc.data(), nullptr, TailLmKind::kInt4Soa16, V};
+
+  const int ng = H / 32;
+  std::vector<int8_t> q8_w(static_cast<size_t>(V) * H, 0);
+  std::vector<uint16_t> q8_sc(static_cast<size_t>(V) * ng, 0u);
+  for (int g = 0; g < ng; ++g) {
+    for (int t = 0; t < n_tiles; ++t) {
+      const size_t blk = static_cast<size_t>(t) * ng + g;
+      uint16_t *sdst = q8_sc.data() + blk * 16u;
+      int8_t *b0 = q8_w.data() + blk * 512u;
+      int8_t *b1 = b0 + 256u;
+      for (int lane = 0; lane < 16; ++lane) {
+        const int r = t * 16 + lane;
+        const float *src = ref.data() + static_cast<size_t>(r) * H + g * 32;
+        float am = 0.0f;
+        for (int i = 0; i < 32; ++i) am = std::max(am, std::fabs(src[i]));
+        const uint16_t sb = to_bf16(am > 1e-12f ? am / 127.0f : 1.0f);
+        sdst[lane] = sb;
+        const float inv = (am > 1e-12f) ? (1.0f / from_bf16(sb)) : 0.0f;
+        for (int kp = 0; kp < 8; ++kp) {
+          b0[kp * 32 + lane * 2 + 0] = static_cast<int8_t>(std::clamp(static_cast<int>(std::lrintf(src[kp * 2 + 0] * inv)), -127, 127));
+          b0[kp * 32 + lane * 2 + 1] = static_cast<int8_t>(std::clamp(static_cast<int>(std::lrintf(src[kp * 2 + 1] * inv)), -127, 127));
+          b1[kp * 32 + lane * 2 + 0] = static_cast<int8_t>(std::clamp(static_cast<int>(std::lrintf(src[16 + kp * 2 + 0] * inv)), -127, 127));
+          b1[kp * 32 + lane * 2 + 1] = static_cast<int8_t>(std::clamp(static_cast<int>(std::lrintf(src[16 + kp * 2 + 1] * inv)), -127, 127));
+        }
+      }
+    }
+  }
+  Hy41TailLmHeadView v_q8{q8_w.data(), q8_sc.data(), nullptr, TailLmKind::kQ8Vnni, V};
+
+  auto cos_sim = [](const float *a, const float *b, int n) -> double {
+    double ab = 0.0, aa = 0.0, bb = 0.0;
+    for (int i = 0; i < n; ++i) { ab += a[i] * b[i]; aa += a[i] * a[i]; bb += b[i] * b[i]; }
+    return ab / std::sqrt(aa * bb);
+  };
+  std::vector<float> o_bf16(H), o_i4(H), o_q8(H);
+  for (int r : {0, 7, 15, 16, 23, 31}) {
+    hy41_tail_v4_decode_lm_row_ref(v_bf16, r, H, o_bf16.data());
+    hy41_tail_v4_decode_lm_row_ref(v_i4, r, H, o_i4.data());
+    hy41_tail_v4_decode_lm_row_ref(v_q8, r, H, o_q8.data());
+    CHECK(cos_sim(o_bf16.data(), ref.data() + static_cast<size_t>(r) * H, H) > 0.99999);
+    CHECK(cos_sim(o_q8.data(), ref.data() + static_cast<size_t>(r) * H, H) > 0.9999);
+    CHECK(cos_sim(o_i4.data(), ref.data() + static_cast<size_t>(r) * H, H) > 0.994);
+  }
+  std::printf("[PASS] test_lm_head_view_decode_parity (BF16/Q8_VNNI/INT4_SoA16)\n");
+  return 0;
+}
+
 int main() {
   if (test_budget_and_arch_registry() != 0) return 1;
   if (test_zero_init_invariance_and_causality() != 0) return 1;
   if (test_safetensors_loader_and_fallback() != 0) return 1;
+  if (test_lm_head_view_decode_parity() != 0) return 1;
   std::printf("hy41_tail_v4_host: ALL CHECKS PASS\n");
   return 0;
 }
