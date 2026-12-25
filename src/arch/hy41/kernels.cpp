@@ -954,7 +954,8 @@ void dispatch_route_moe_in_ks(sycl::queue &q, const Hy41RouteMoeInArgs &a) {
 
 void dispatch_route_moe_in_chunk(sycl::queue &q, const Hy41RouteMoeInArgs &a, bool stream_l2) {
   if (a.rows == 1) {
-    static const bool use_m1_fma = env_flag_on("XEN_HY41_Q8_M1_FMA", true);
+    // Benchmarked live on 4x B70: dpas<8,1> route_moe_in (10.79 ms) beats M1 FMA (11.49 ms); opt-in via env.
+    static const bool use_m1_fma = env_flag_on("XEN_HY41_ROUTE_M1_FMA", false);
     if (use_m1_fma) {
       if (stream_l2) dispatch_route_moe_in_m1_fma<true>(q, a);
       else dispatch_route_moe_in_m1_fma<false>(q, a);
@@ -7689,7 +7690,8 @@ void k_p2p_allreduce_i8(sycl::queue &q, const P2pMailboxPtrs &p2p, int n_elems,
       local_in, local_out, n_chunks, p2p.rank, p2p.tp,
       static_cast<uint32_t>(p2p.parity) * static_cast<uint32_t>(p2p.tp) * p2p.slot_words,
       p2p.slot_words, 0};
-  // Bulk prefill path (n_chunks >= 512, rows > 16): cap active threads to 2,048 (100% simultaneous HW residency,
+  // Bulk prefill path (n_chunks >= 512, rows > 16): cap active threads to <= 4 * max_compute_units
+  // (1024 on B70, 640 on B60, 512 on B50 -> guaranteed 100% simultaneous HW residency even in 256-GRF mode,
   // zero oversubscription spin-starvation!) + 2-hop recursive halving/doubling on TP=4 (-33% PCIe bytes!).
   static const bool use_bulk_2hop = env_flag_on("XEN_HY41_P2P_BULK_2HOP", true);
   static const bool use_bulk_persist = env_flag_on("XEN_HY41_P2P_BULK_PERSIST", true);
@@ -7697,7 +7699,9 @@ void k_p2p_allreduce_i8(sycl::queue &q, const P2pMailboxPtrs &p2p, int n_elems,
   const bool do_2hop = is_bulk && use_bulk_2hop && (p2p.tp == 4);
   const size_t wg = (n_chunks <= 64) ? 1u : 4u;
   const size_t raw_grid = static_cast<size_t>((n_chunks + static_cast<int>(wg) - 1) / static_cast<int>(wg)) * wg;
-  const size_t grid = is_bulk ? std::min<size_t>(2048u, raw_grid) : raw_grid;
+  const size_t max_cus = static_cast<size_t>(q.get_device().get_info<sycl::info::device::max_compute_units>());
+  const size_t hw_cap = std::min<size_t>(1024u, std::max<size_t>(wg, (max_cus * 4u) & ~(wg - 1u)));
+  const size_t grid = is_bulk ? std::min<size_t>(hw_cap, raw_grid) : raw_grid;
   const int stride = static_cast<int>(grid);
   q.submit([&](sycl::handler &h) {
     h.parallel_for(

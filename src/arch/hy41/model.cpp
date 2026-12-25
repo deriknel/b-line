@@ -796,7 +796,7 @@ struct Model::Impl {
           for (int dl = 0; dl < 5; ++dl) {
             s.dfly_lat_dev[dl] = s.alloc_dev<float>(static_cast<size_t>(mr) * 576u);
           }
-          if (dfly_gpu && env_flag_on("XEN_HY41_DFLY_FULL_GRAPH", true) && !cw[0].embed_host_bf16.empty() &&
+          if (dfly_gpu && env_flag_on("XEN_HY41_DFLY_FULL_GRAPH", false) && !cw[0].embed_host_bf16.empty() &&
               qs[0]->get_device().has(sycl::aspect::usm_host_allocations)) {
             s.embed_usm_host = s.alloc_host<uint16_t>(cw[0].embed_host_bf16.size());
             std::memcpy(s.embed_usm_host, cw[0].embed_host_bf16.data(), cw[0].embed_host_bf16.size() * sizeof(uint16_t));
