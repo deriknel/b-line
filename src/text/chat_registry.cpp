@@ -34,6 +34,7 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view arch_id) {
   if (arch_id == "nemotron_h") return make_chat_format();
   if (arch_id == "dory2") return make_chat_format();
   if (arch_id == "hy41") return make_chat_format(ChatTemplate::hy41);
+  if (arch_id == "ling33") return make_ling33_chat_format();
   // DeepSeek-V4.1-Flash: DSML tool calls, numeric reasoning effort (c360 ds41-ready)
   if (arch_id == "deepseek41") return make_chat_format(ChatTemplate::dsv41);
   return nullptr;
@@ -107,7 +108,7 @@ std::unique_ptr<ChatFormat> open_chat_format(std::string_view arch_id, const std
   // a developer role the template knows is kept, else it is renamed to system
   const bool developer = tpl.find("'developer'") != std::string::npos || tpl.find("\"developer\"") != std::string::npos;
   say("Jinja renderer over " + from + (t->iterates_content() ? " (content as parts)" : " (content as one string)"));
-  std::string img_ph = (arch_id == "nemotron_h" || arch_id == "dory2") ? std::string("<SPECIAL_998>") : (arch_id == "hy41" ? std::string("<｜hy_image▁pad:opensource｜>") : std::string());
+  std::string img_ph = (arch_id == "nemotron_h" || arch_id == "dory2") ? std::string("<SPECIAL_998>") : (arch_id == "hy41" ? std::string("<｜hy_image▁pad:opensource｜>") : (arch_id == "ling33" ? std::string("<|vision_start|><|image_pad|><|vision_end|>") : std::string()));
   return make_jinja_chat_format(std::move(base), std::move(t), std::move(globals), developer, std::move(img_ph));
 }
 

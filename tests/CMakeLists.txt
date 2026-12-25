@@ -96,6 +96,9 @@ target_link_options(xenithium-test-ds41-vision-host PRIVATE -fsycl -fsycl-target
 xenithium_test(hy41-vision-host TIMEOUT 120 LIBS xenithium_hy41_vision xenithium_kernels xenithium_kernels_xl xenithium_model xenithium_util Threads::Threads)
 target_compile_options(xenithium-test-hy41-vision-host PRIVATE -fsycl)
 target_link_options(xenithium-test-hy41-vision-host PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg")
+xenithium_test(ling33-vision-host TIMEOUT 120 LIBS xenithium_ling33_vision xenithium_model xenithium_util Threads::Threads)
+target_compile_options(xenithium-test-ling33-vision-host PRIVATE -fsycl)
+target_link_options(xenithium-test-ling33-vision-host PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg")
 xenithium_test(hy41-dfly21-host TIMEOUT 120 LIBS xenithium_hy41_dfly21 xenithium_model xenithium_util Threads::Threads)
 xenithium_test(hy41-tail-v4-host TIMEOUT 120 LIBS xenithium_hy41_dfly21 xenithium_model xenithium_util Threads::Threads)
 target_compile_options(xenithium-test-hy41-tail-v4-host PRIVATE -fsycl)
@@ -314,6 +317,7 @@ xenithium_test(ds41-chat-dsv41 SOURCE test_chat_dsv41.cpp LIBS xenithium_text)
 xenithium_test(chat-muse SOURCE test_chat_muse.cpp LIBS xenithium_text)
 # Hy4.1-flash: the output parser and the effort words, host only
 xenithium_test(chat-hy41 SOURCE test_chat_hy41.cpp LIBS xenithium_text)
+xenithium_test(chat-ling33 SOURCE test_chat_ling33.cpp LIBS xenithium_text)
 target_compile_definitions(xenithium-test-ds41-chat-dsv41 PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 # c733 / c738: one-card identity gate + microbenchmark of the decode attention kernels (bf16 pool only in this tree) (GPU label)
 xenithium_test(ds41-attn-dec-bench GPU SOURCE ds41_attn_dec_bench.cpp LIBS xenithium_ds41)
@@ -361,6 +365,10 @@ target_include_directories(xenithium-test-dory2-host PRIVATE ${PROJECT_SOURCE_DI
 
 xenithium_test(hy41-host SOURCE hy41_host.cpp LIBS xenithium_model xenithium_util)
 target_include_directories(xenithium-test-hy41-host PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+xenithium_test(ling33-host SOURCE test_ling33_host.cpp LIBS xenithium_model xenithium_util Threads::Threads)
+target_include_directories(xenithium-test-ling33-host PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+xenithium_test(ling33-pack-host SOURCE test_ling33_pack_host.cpp LIBS xenithium_model xenithium_util Threads::Threads)
+target_include_directories(xenithium-test-ling33-pack-host PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 
 xenithium_test(suffix-drafter-v5-host SOURCE test_suffix_drafter_v5_host.cpp LIBS xenithium_serve xenithium_util)
 target_include_directories(xenithium-test-suffix-drafter-v5-host PRIVATE ${PROJECT_SOURCE_DIR}/include)

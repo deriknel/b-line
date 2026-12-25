@@ -651,8 +651,8 @@ int validate(const serve::Options &o) {
         return bad(("--draft-depths: " + std::to_string(i + 1) + " sequences x " + std::to_string(dd[i] + 1) + " rows exceed --step-rows " + std::to_string(step)).c_str());
     }
   }
-  if ((o.tp < 1 || o.tp > 4) || o.card < 0 || (o.tp != 1 && o.card != 0))
-    return bad("--tp takes 1, 2, 3 or 4 (3: hy41; 4: qwen38/hy41), --card a device index (TP1 only; TP2 runs on cards 0-1, TP3 on 0-2, TP4 on 0-3)");
+  if ((o.tp != 1 && o.tp != 2 && o.tp != 3 && o.tp != 4 && o.tp != 6 && o.tp != 8 && o.tp != 12) || o.card < 0 || (o.tp != 1 && o.card != 0))
+    return bad("--tp takes 1, 2, 3, 4, 6, 8 or 12 (3: hy41; 4: qwen38/hy41/ling33; 6/8/12: ling33), --card a device index (TP1 only)");
   if (!util::emu_card_valid(o.emu_card) || o.emu_card == "b70")
     return bad(("--emu-card " + o.emu_card + ": takes off, b65, b60 or b50 (a card smaller than the B70 to run as)").c_str());
   if (!rt::launch_profile_valid(o.launch_profile))
