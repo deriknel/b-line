@@ -1493,6 +1493,13 @@ const char *brief_of(std::string_view key) {
        "`empty`  2 (the default)\n"
        "\n"
        "More: + fewer repacks per prompt call; - VRAM (one repacked matrix per slot)."},
+      {"XEN_QWEN35_HOST_PREFILL",
+       "qwen35 (Qwen3.8-27B) on switchless / host-staged TP2 (XEN_P2P_MODE=host): disables the peer-DMA BCS path and chooses the host staging transport.\n"
+       "\n"
+       "`empty` / `mailbox`  stock shared-host row mailbox (the default)\n"
+       "`split`  double-buffered pinned SplitHost wire owned by card 0\n"
+       "\n"
+       "Ignored on TP1 and direct-peer TP2."},
       {"XEN_UNCOMPRESSED",
        "Which device memory the server asks the driver to keep uncompressed. The driver may compress device memory (compute runtime 26.35 and 26.44 do on cards with peer access under Linux 7.2.7 and later); the mailboxes the other cards store into and load from must not be compressed, the rest may be.\n"
        "\n"
@@ -2892,6 +2899,13 @@ std::vector<Spec> schema() {
     s.diag = true;
     s.scope = Scope::Qwen38;
     s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_QWEN35_HOST_PREFILL", "Host-staged TP2 prefill wire (mailbox / split)", dg, Kind::Choice);
+    s.diag = true;
+    s.scope = Scope::Qwen35;
+    s.choices = {"", "mailbox", "split"};
+    s.names = {{"", "row mailbox (default)"}, {"mailbox", "row mailbox"}, {"split", "pinned SplitHost wire"}};
   }
   {
     auto &s = add("XEN_PLE_MLOCK", "mlock resident PLE table", dg, Kind::Bool);
