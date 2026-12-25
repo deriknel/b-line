@@ -11,6 +11,7 @@
 #include "xenithium/arch/ling33/config.hpp"
 #include "xenithium/arch/ling33/pack_loader.hpp"
 #include "xenithium/model/checkpoint.hpp"
+#include "xenithium/model/kv_spill.hpp"
 
 using namespace xenithium;
 using namespace xenithium::arch::ling33;
@@ -171,6 +172,115 @@ void test_synthetic_safetensors_pack_load() {
   fs::remove_all(tmp_dir, ec);
 }
 
+void test_expert_bins_dedup() {
+  constexpr int R = 8, K = 8;
+  std::vector<int32_t> ids(R * K);
+  for (int r = 0; r < R; ++r) {
+    ids[r * K + 0] = 130;
+    ids[r * K + 1] = 140 + (r % 2);
+    ids[r * K + 2] = 200 + r;
+    ids[r * K + 3] = 10;
+    ids[r * K + 4] = 300;
+    ids[r * K + 5] = 130;
+    ids[r * K + 6] = 255;
+    ids[r * K + 7] = 128;
+  }
+  Ling33ExpertBins bins;
+  build_expert_bins_host(ids.data(), R, K, 128, 128, bins);
+  check(bins.n_unique == 13, "C07 expert dedup finds exact 13 unique local experts across 8 rows");
+  int total_hits = 0;
+  for (int u = 0; u < bins.n_unique; ++u) {
+    total_hits += bins.hit_count[u];
+    check(bins.uniq_eid[u] >= 128 && bins.uniq_eid[u] < 256, "C07 binned expert in local rank range");
+  }
+  check(total_hits == 48, "C07 expert dedup preserves all 48 local (row, k) hits");
+}
+
+void test_splitk_lse_identity() {
+  std::mt19937 rng(4242);
+  std::normal_distribution<float> nd(0.0f, 1.5f);
+  constexpr int T = 1024, D = 32, NS = 16;
+  std::vector<float> scores(T);
+  std::vector<float> vals(T * D);
+  for (float &s : scores) s = nd(rng);
+  for (float &v : vals) v = nd(rng);
+
+  float ref_m = -1e30f;
+  for (int t = 0; t < T; ++t) ref_m = std::max(ref_m, scores[t]);
+  float ref_l = 0.0f;
+  std::vector<float> ref_out(D, 0.0f);
+  for (int t = 0; t < T; ++t) {
+    const float w = std::exp(scores[t] - ref_m);
+    ref_l += w;
+    for (int d = 0; d < D; ++d) ref_out[d] += w * vals[t * D + d];
+  }
+  for (int d = 0; d < D; ++d) ref_out[d] /= ref_l;
+
+  std::vector<float> pm(NS, -1e30f), pl(NS, 0.0f), pout(NS * D, 0.0f);
+  for (int sp = 0; sp < NS; ++sp) {
+    const int t0 = (T * sp) / NS, t1 = (T * (sp + 1)) / NS;
+    float mm = -1e30f, ll = 0.0f;
+    for (int t = t0; t < t1; ++t) {
+      if (scores[t] > mm) { ll = ll * std::exp(mm - scores[t]) + 1.0f; mm = scores[t]; }
+      else { ll += std::exp(scores[t] - mm); }
+    }
+    pm[sp] = mm; pl[sp] = ll;
+    for (int t = t0; t < t1; ++t) {
+      const float w = std::exp(scores[t] - mm);
+      for (int d = 0; d < D; ++d) pout[sp * D + d] += w * vals[t * D + d];
+    }
+  }
+  float gm = -1e30f;
+  for (int sp = 0; sp < NS; ++sp) gm = std::max(gm, pm[sp]);
+  float gl = 0.0f;
+  for (int sp = 0; sp < NS; ++sp) gl += pl[sp] * std::exp(pm[sp] - gm);
+  float max_diff = 0.0f;
+  for (int d = 0; d < D; ++d) {
+    float acc = 0.0f;
+    for (int sp = 0; sp < NS; ++sp) acc += pout[sp * D + d] * std::exp(pm[sp] - gm);
+    max_diff = std::max(max_diff, std::fabs(acc / gl - ref_out[d]));
+  }
+  check(max_diff < 1e-5f, "C06 Split-K LSE split_merge matches single-pass within 1e-5");
+}
+
+void test_kv_spill_roundtrip() {
+  namespace fs = std::filesystem;
+  const fs::path spill_dir = fs::temp_directory_path() / "ling33_kv_spill_host_test";
+  std::error_code ec;
+  fs::remove_all(spill_dir, ec);
+
+  model::KvSpill sp;
+  std::string err;
+  check(sp.open(spill_dir.string(), 64ULL * 1024ULL * 1024ULL, &err), "C12 KvSpill::open succeeds");
+
+  std::vector<uint8_t> snap_payload(4096);
+  for (size_t i = 0; i < snap_payload.size(); ++i) snap_payload[i] = static_cast<uint8_t>((i * 53u + 7u) & 0xFFu);
+
+  model::KvSpill::Meta sm;
+  sm.key = sp.next_key();
+  sm.kind = model::KvSpill::kSnapshot;
+  sm.slot = 0;
+  sm.pos = 2048;
+  sm.aux[0] = static_cast<int64_t>(model::KvSpill::kLayoutVersion);
+  sm.aux[1] = 63;
+  check(sp.save(sm, snap_payload.data(), snap_payload.size(), &err), "C12 KvSpill snapshot save succeeds");
+  check(sp.has(sm.key), "C12 KvSpill tracks saved snapshot key");
+
+  sp.close();
+  model::KvSpill sp2;
+  check(sp2.open(spill_dir.string(), 64ULL * 1024ULL * 1024ULL, &err), "C12 KvSpill reopen after restart");
+  check(sp2.has(sm.key), "C12 KvSpill survives restart");
+  model::KvSpill::In in;
+  model::KvSpill::Meta got;
+  check(in.open(sp2, sm.key, &got, &err), "C12 KvSpill::In open succeeds");
+  std::vector<uint8_t> rt(snap_payload.size());
+  check(in.read(rt.data(), rt.size()) == rt.size() && in.finish(&err), "C12 KvSpill CRC32 verified read");
+  check(rt == snap_payload && got.pos == 2048 && got.aux[0] == static_cast<int64_t>(model::KvSpill::kLayoutVersion),
+        "C12 KvSpill payload & kLayoutVersion match bit-for-bit");
+  sp2.close();
+  fs::remove_all(spill_dir, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -178,6 +288,9 @@ int main() {
   test_q8_trunk_roundtrip();
   test_placement_tp4_6_8_12();
   test_synthetic_safetensors_pack_load();
+  test_expert_bins_dedup();
+  test_splitk_lse_identity();
+  test_kv_spill_roundtrip();
   std::printf("ling33-pack-host: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }

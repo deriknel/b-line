@@ -147,6 +147,65 @@ sycl::event k_ling33_csa_mla_prefill_esimd(
     float attn_scale,
     bf16 *ctx_latent_out);    // [n_tok, n_heads, kv_lora_rank]
 
+// PR #89 Deep-Context Split-K CSA MLA Decode (kFaSplitHi = 64 splits across Xe cores + exact log-sum-exp split_merge!).
+inline constexpr int kFaSplitHi = 64;
+
+sycl::event k_ling33_csa_mla_splitk_esimd(
+    sycl::queue &q, int rows, const int32_t *slots_dev, const int32_t *pos_dev,
+    int max_ctx, int n_heads, int kv_lora_rank, int qk_rope_dim, int n_splits,
+    const bf16 *q_absorbed, const bf16 *q_pe_in,
+    const bf16 *kv_latent_in, const bf16 *k_pe_in, const bf16 *g_gate_in,
+    const float *rope_cos, const float *rope_sin,
+    int8_t *kv_cache_i8, uint16_t *kv_scale_f16, bool kv_int4,
+    float attn_scale,
+    float *d_attn_split,      // [rows, n_heads, kFaSplitHi, kv_lora_rank]
+    float *part_m,            // [rows, n_heads, kFaSplitHi]
+    float *part_l,            // [rows, n_heads, kFaSplitHi]
+    bf16 *ctx_latent_out);    // [rows, n_heads, kv_lora_rank]
+
+// C07: Cross-row expert-deduplicated MoE routing + bin builder (`Ling33ExpertBins` + `build_expert_bins_host` in pack_loader.hpp).
+// On-device fused noaux_tc router + cross-row expert deduplication bin builder (`rows = 1..16`).
+sycl::event k_ling33_route_and_bin_small(
+    sycl::queue &q, int rows, int n_experts, int n_groups, int topk_group, int topk,
+    int expert_begin, int total_count,
+    bool norm_topk_prob, float routed_scaling_factor,
+    const bf16 *router_logits, const float *expert_bias,
+    int32_t *topk_ids_out, float *topk_w_out,
+    Ling33ExpertBins *bins_out);
+
+// C07: Cross-row expert-deduplicated binned INT4-g128 verify (loads each unique expert weight ONCE across all rows!).
+sycl::event k_ling33_moe_verify_binned_int4_esimd(
+    sycl::queue &q, int rows, int topk, int hidden, int moe_inter,
+    int expert_begin, int hot_count, int total_count,
+    const bf16 *x_in, const Ling33ExpertBins *bins_dev,
+    const int32_t *topk_ids, const float *topk_w,
+    const uint32_t *gu_pk_soa16, const uint16_t *gu_sc_soa16,
+    const uint32_t *dn_pk_soa16, const uint16_t *dn_sc_soa16,
+    const uint32_t *cold_gu_pk_host, const uint16_t *cold_gu_sc_host,
+    const uint32_t *cold_dn_pk_host, const uint16_t *cold_dn_sc_host,
+    bf16 *act_scratch, float *out_f32_accum, float swiglu_limit);
+
+// C08: KDA Speculative Verify Tape (`spec_ssm_log`, read-only on committed state!) + Single-Launch State Commit!
+sycl::event k_ling33_kda_spec_tape_esimd(
+    sycl::queue &q, int slot, int n_rows, const int32_t *parent_dev,
+    int n_heads, int head_dim, int conv_k, bool dt_per_head,
+    const bf16 *q_raw, const bf16 *k_raw, const bf16 *v_raw,
+    const bf16 *f_raw, const float *b_raw, const bf16 *g_raw,
+    const float *q_conv_w, const float *k_conv_w, const float *v_conv_w,
+    const float *a_log, const float *dt_bias, const float *o_norm_w,
+    const float *q_conv_committed, const float *k_conv_committed, const float *v_conv_committed,
+    const float *rec_committed,
+    float *q_conv_tape, float *k_conv_tape, float *v_conv_tape,
+    float *rec_tape, bf16 *out_bf16,
+    float lower_bound, float eps);
+
+sycl::event k_ling33_kda_commit_states_esimd(
+    sycl::queue &q, int slot, int win_row, int n_heads, int head_dim,
+    const float *q_conv_tape, const float *k_conv_tape, const float *v_conv_tape,
+    const float *rec_tape,
+    float *q_conv_committed, float *k_conv_committed, float *v_conv_committed,
+    float *rec_committed);
+
 // WIRE_I8 per-32-element symmetric INT8 compression for P2P mailbox all-reduce (-46.9% PCIe bytes vs BF16).
 sycl::event k_ling33_wire_i8_pack_esimd(
     sycl::queue &q, int rows, int hidden,

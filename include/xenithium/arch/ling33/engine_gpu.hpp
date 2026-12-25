@@ -14,6 +14,7 @@
 #include "xenithium/arch/ling33/pack_loader.hpp"
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/model/checkpoint.hpp"
+#include "xenithium/model/kv_spill.hpp"
 #include "xenithium/rt/fabric.hpp"
 
 namespace xenithium::arch::ling33 {
@@ -33,7 +34,12 @@ struct Ling33GpuOptions {
   bool kv_int4 = false;        // false = int8 latent KV (576 B/tok), true = int4 latent KV (288 B/tok)
   bool cpu_embed = true;       // pinned host embedding table (0 GiB VRAM)
   bool wire_i8 = true;         // WIRE_I8 per-32 INT8 P2P mailbox all-reduce (-46.9% PCIe bytes)
+  bool bcs_pf_on = true;       // C09: dedicated BCS DMA copy_batch peer-exchange during chunked prefill
   bool graphs = true;          // persistent SYCL decode command-graph capture (--graphs 1 / XEN_LING33_GRAPHS)
+  bool copy_lookup = false;    // C13: zero-VRAM lossless context copy lookup (--copy-lookup 1 / XEN_LING33_COPY_LOOKUP)
+  int copy_lookup_rows = 8;    // bounded KDA verify tape rows (1..16, lazily allocated ONLY when verify() runs)
+  bool prefix_cache = true;    // C12: host-RAM prefix cache snapshots (KDA recurrent + conv1d states)
+  double prefix_cache_gib = 8.0;
   bool kv_token_split = false;
   double vram_gib = 31.85;
   double reserve_gib = 1.50;
@@ -54,6 +60,8 @@ class Ling33GpuEngine final : public core::StepModel {
   int64_t capacity() const override { return opt_.max_ctx; }
   int64_t vocab() const override { return cfg_.vocab; }
   int max_rows() const override { return opt_.max_rows; }
+  int seg_rows_max() const override { return spec_tape_rows_; }
+  int lookup_seg_rows_max() const override { return opt_.copy_lookup ? spec_tape_rows_ : 0; }
   int prefill_chunk() const override { return max_pf_rows_; }
 
   void begin(int slot) override;
@@ -65,6 +73,10 @@ class Ling33GpuEngine final : public core::StepModel {
   void picks(int rows, int32_t *out) override;
   void logits(int rows, std::vector<float> &out) override;
 
+  // C08 / C13: Speculative / Copy-Lookup Verify (KDA verify tape + binned MoE + Split-K CSA) & Accept Commit
+  void verify(const std::vector<SpecSeg> &segs) override;
+  std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override;
+
   // On-device GPU sampling (TpGpuSampler: 256-bin/1-DMA + coupled Gumbel-max, zero full-vocab D2H copy!)
   bool device_sample() const override { return true; }
   bool sample_gpu(int rows, const GpuSampleReq *reqs, int32_t *out) override;
@@ -72,15 +84,45 @@ class Ling33GpuEngine final : public core::StepModel {
 
   bool step_recorded() const override { return last_step_recorded_; }
 
-  // Explicit tree-verify declaration (Cookbook audit gate)
+  // C01: Explicit tree-verify guard (linear chains verified via KDA tape + causal CSA; non-chain trees wait for Phase 4 DBlaze-Ling33).
   bool verifies_trees(std::span<const int> slots, std::span<const int> rows) const override {
     (void)slots, (void)rows;
-    return true;
+    return false;
   }
 
   int64_t kv_pool_tokens() const override { return opt_.max_ctx * static_cast<int64_t>(opt_.slots); }
   int64_t kv_free_tokens() const override;
   int64_t kv_used_tokens() const;
+
+  // C12: Prefix Cache (Host-RAM KDA state snapshots + CSA KV page fork/trim)
+  int snap_capacity() const override { return snap_cap_; }
+  int snap_save(int slot) override;
+  void snap_restore(int slot, int id) override;
+  void snap_fork(int dst, int src, int id) override;
+  void snap_free(int id) override;
+  bool snap_live(int slot) const override;
+  void resume(int slot) override;
+  void kv_trim(int slot, int64_t tokens) override;
+  int64_t kv_held_tokens(int slot) const override;
+
+  // C12: Tier-2 Persistent NVMe / Host-RAM KV Spillover (PR #82 model::KvSpill)
+  bool spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err);
+  uint64_t spill_cap_bytes() const { return spill_.cap_bytes(); }
+  uint64_t spill_record_bytes(int64_t tokens) const;
+
+  bool spill_on() const override { return spill_.is_open(); }
+  bool spill_ephemeral() const override { return false; }
+  uint64_t spill_model_tag() const override;
+  void spill_clear() override;
+  uint64_t snap_spill(int slot, int id) override;
+  uint64_t kv_spill(int slot, int64_t tokens) override;
+  uint64_t kv_spill_for(int slot, int64_t tokens, uint64_t snap_key) override;
+  bool kv_restore(int slot, uint64_t key, int64_t tokens) override;
+  bool snap_restore_disk(int slot, uint64_t key) override;
+  void spill_drop(uint64_t kv_key, uint64_t snap_key) override;
+  bool spill_has(uint64_t key) const override { return spill_.is_open() && spill_.has(key); }
+  uint64_t spill_disk_bytes() const override { return spill_.is_open() ? spill_.stats().bytes : 0; }
+  uint64_t spill_evictions() const override { return spill_.is_open() ? spill_.stats().evictions : 0; }
 
   const Ling33PlacementPlan &placement_plan() const { return plan_; }
   const Ling33PackSummary &pack_summary() const { return summary_; }
@@ -91,14 +133,17 @@ class Ling33GpuEngine final : public core::StepModel {
   using ExecGraph = sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
 
   struct DecodeGraphSet {
-    // For tp==1: full_graph covers all 72 layers + final head in ONE graph replay!
     std::unique_ptr<ExecGraph> full_graph;
-    // For tp>1: dense L0..L3 prefix graph + per-MoE-layer local compute / wire_pack / wire_reduce + final head graph.
     std::unique_ptr<ExecGraph> dense_prefix;
     std::vector<std::unique_ptr<ExecGraph>> moe_local;   // [layers]
-    std::vector<std::unique_ptr<ExecGraph>> wire_pack;   // [layers]
     std::vector<std::unique_ptr<ExecGraph>> wire_reduce; // [layers]
     std::unique_ptr<ExecGraph> head_graph;
+  };
+
+  struct SnapRec {
+    bool used = false;
+    int32_t pos = 0;
+    std::vector<uint8_t> kda_blob;  // packed KDA q_conv + k_conv + v_conv + rec for all 63 KDA layers
   };
 
   struct Q8MatDev {
@@ -151,7 +196,6 @@ class Ling33GpuEngine final : public core::StepModel {
     uint16_t *gu_iq_soa16 = nullptr;
     uint16_t *dn_iq_soa16 = nullptr;
 
-    // Optional Cold-Pinned-Host-RAM buffers (allocated via Fabric::alloc_host when 4x B70 spills cold experts)
     uint32_t *cold_gu_int4_pk_host = nullptr;
     uint16_t *cold_gu_int4_sc_host = nullptr;
     uint32_t *cold_dn_int4_pk_host = nullptr;
@@ -181,7 +225,22 @@ class Ling33GpuEngine final : public core::StepModel {
     std::vector<int8_t *> csa_kv_i8;
     std::vector<uint16_t *> csa_kv_sc;
 
-    // Batched step/prefill activations & scratch (sized for max_buf_rows = max(max_rows, max_pf_rows_))
+    // C08: Lazily allocated KDA verify tape buffers (`spec_ssm_log`, allocated ONLY when verify() runs)
+    std::vector<float *> kda_q_conv_tape;
+    std::vector<float *> kda_k_conv_tape;
+    std::vector<float *> kda_v_conv_tape;
+    std::vector<float *> kda_rec_tape;
+    int32_t *parent_dev = nullptr;
+
+    // C06: PR #89 Split-K CSA MLA decode scratch (`kFaSplitHi = 64`)
+    float *d_attn_split = nullptr;  // [max_rows, nh, kFaSplitHi, 512]
+    float *part_m = nullptr;        // [max_rows, nh, kFaSplitHi]
+    float *part_l = nullptr;        // [max_rows, nh, kFaSplitHi]
+
+    // C07: Cross-row expert-dedup binning scratch
+    Ling33ExpertBins *bins_dev = nullptr;
+
+    // Batched step/prefill activations & scratch
     bf16 *h_cur = nullptr;
     bf16 *h_norm = nullptr;
     bf16 *kda_out = nullptr;
@@ -216,14 +275,19 @@ class Ling33GpuEngine final : public core::StepModel {
     float *rope_cos_dev = nullptr;
     float *rope_sin_dev = nullptr;
 
-    // WIRE_I8 P2P mailboxes (sized for max_buf_rows so chunked prefill uses ONE all-reduce per MoE layer!)
+    // WIRE_I8 P2P mailboxes + C09 BCS prefill local receive staging
     int8_t *wire_q8 = nullptr;
     uint16_t *wire_sc = nullptr;
     const int8_t **peer_q8_dev = nullptr;
     const uint16_t **peer_sc_dev = nullptr;
+    int8_t *wire_rx_q8 = nullptr;
+    uint16_t *wire_rx_sc = nullptr;
+    const int8_t **peer_rx_q8_dev = nullptr;
+    const uint16_t **peer_rx_sc_dev = nullptr;
   };
 
   void load_weights(const model::Checkpoint &ck);
+  void ensure_spec_tape_allocated();
   void upload_q8_from_f32(size_t r, const std::vector<float> &w_f32, int rows, int cols,
                           Q8MatDev &dst, int row_begin = 0, int row_count = -1);
   void upload_q8_linear(size_t r, const model::Checkpoint &ck, const std::string &prefix,
@@ -237,13 +301,17 @@ class Ling33GpuEngine final : public core::StepModel {
   void upload_bf16_vec(size_t r, const model::Checkpoint &ck, const std::string &name,
                        size_t expected_n, bf16 *&dst);
   void stage_embeddings_to_ranks(const int32_t *tokens, int rows);
-  void enqueue_decode_layer_local(int r, int l, int rows);
+  int choose_splitk_bucket(int max_pos) const;
+  void enqueue_decode_layer_local(int r, int l, int rows, int split_k, bool spec_tape_mode, int spec_slot);
   void enqueue_head_rows(int r, int rows, int row_offset);
-  void allreduce_moe_wire_i8(int rows);
-  void run_decode_eager(int rows);
-  bool run_decode_graphed(int rows);
+  void allreduce_moe_wire_i8(int rows, bool use_bcs_pf);
+  void run_decode_eager(int rows, int split_k);
+  bool run_decode_graphed(int rows, int split_k);
   void run_prefill_chunk(int slot, const int32_t *tokens, int chunk);
   void finalize_picks(int rows);
+  size_t kda_slot_state_bytes() const;
+  void pack_kda_slot_to_host(int slot, std::vector<uint8_t> &blob);
+  void unpack_kda_slot_from_host(int slot, const uint8_t *blob, size_t bytes);
 
   Fabric &fab_;
   Config cfg_;
@@ -254,6 +322,8 @@ class Ling33GpuEngine final : public core::StepModel {
   int tp_ = 1;
   int max_pf_rows_ = 64;
   int max_buf_rows_ = 64;
+  int spec_tape_rows_ = 8;
+  bool spec_tape_allocated_ = false;
   bool graphs_enabled_ = true;
   bool last_step_recorded_ = false;
   const Ling33VisionHook *vision_hook_ = nullptr;
@@ -261,12 +331,23 @@ class Ling33GpuEngine final : public core::StepModel {
 
   // Pinned host embedding table (CPU_EMBED=1 -> 0 GiB VRAM!)
   uint16_t *embed_host_bf16_ = nullptr;
-  uint16_t *embed_stage_host_ = nullptr;  // [max_buf_rows_, hidden] pinned staging
+  uint16_t *embed_stage_host_ = nullptr;
 
   std::vector<int32_t> slot_pos_;
   int last_rows_ = 0;
   std::vector<int32_t> last_picks_;
   int32_t last_prefill_pick_ = 0;
+
+  // Last verify() tracking for accept()
+  bool last_verify_pending_ = false;
+  bool last_verify_tape_active_ = false;
+  int last_verify_slot_ = -1;
+  int last_verify_rows_ = 0;
+
+  // C12: Prefix Cache + Tier-2 KvSpill
+  int snap_cap_ = 0;
+  std::vector<SnapRec> snaps_;
+  model::KvSpill spill_;
 
   TpGpuSampler sampler_;
 };

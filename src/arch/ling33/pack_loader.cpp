@@ -447,4 +447,30 @@ Ling33LayerExpertsHost load_ling33_layer_experts_rank(const model::Checkpoint &c
   return out;
 }
 
+void build_expert_bins_host(const int32_t *topk_ids, int rows, int topk,
+                            int expert_begin, int total_count, Ling33ExpertBins &out) {
+  out.n_unique = 0;
+  for (int r = 0; r < rows; ++r) {
+    for (int k = 0; k < topk; ++k) {
+      const int rk = r * topk + k;
+      const int eid = topk_ids[rk];
+      const int le = eid - expert_begin;
+      if (le < 0 || le >= total_count) continue;
+      int slot = -1;
+      for (int u = 0; u < out.n_unique; ++u) {
+        if (out.uniq_eid[u] == eid) { slot = u; break; }
+      }
+      if (slot < 0) {
+        if (out.n_unique >= Ling33ExpertBins::kMaxUnique) continue;
+        slot = out.n_unique++;
+        out.uniq_eid[slot] = eid;
+        out.hit_count[slot] = 0;
+      }
+      if (out.hit_count[slot] < Ling33ExpertBins::kMaxHitsPerExp) {
+        out.hit_rk[slot * Ling33ExpertBins::kMaxHitsPerExp + out.hit_count[slot]++] = rk;
+      }
+    }
+  }
+}
+
 }  // namespace xenithium::arch::ling33

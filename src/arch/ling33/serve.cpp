@@ -1,4 +1,4 @@
-// B-Line · Ling-3.3-flash serving backend (--arch ling33, TP4/6/8/12, --graphs, --vision/--vision-cpu, --plan).
+// B-Line · Ling-3.3-flash serving backend (--arch ling33, TP4/6/8/12, --graphs, --copy-lookup, --kv-spill-dir, --vision/--vision-cpu, --plan).
 #include "xenithium/arch/ling33/serve.hpp"
 
 #include <algorithm>
@@ -29,6 +29,12 @@ constexpr int32_t kLing33ImagePadToken = 157157;
 constexpr int32_t kLing33VisionStartToken = 157158;
 constexpr int32_t kLing33VisionEndToken = 157159;
 
+inline bool env_bool(const char *name, bool def_val) {
+  const char *v = std::getenv(name);
+  if (!v || !*v) return def_val;
+  return std::atoi(v) != 0;
+}
+
 bool ling33_tp_valid(int tp) {
   return tp == 1 || tp == 2 || tp == 4 || tp == 6 || tp == 8 || tp == 12;
 }
@@ -46,6 +52,10 @@ void check_options(const serve::Options &o, const model::ModelConfig &cfg) {
   }
   if (o.context < 128 || o.context > 1048576) {
     throw serve::OptionError("--context " + std::to_string(o.context) + ": ling33 supports 128..1048576");
+  }
+  // C10/C11 fail-fast hygiene: Ling-3.3 has no trained DBlaze drafter yet (Phase 4 pending).
+  if (!o.drafter_model.empty()) {
+    throw serve::OptionError("--drafter-model: ling33 has no trained drafter yet (Phase 4 DBlaze-Ling33 pending)");
   }
 }
 
@@ -271,6 +281,10 @@ std::unique_ptr<serve::Backend> open(const serve::Options &o, const model::Model
   auto fab = std::make_unique<Fabric>(*loader, ranks, /*profiling=*/false);
   const model::Checkpoint ck = model::Checkpoint::open(o.model_dir, false);
 
+  // C04: Real live Sysman free-VRAM guard (PR #90 / Issue #115) BEFORE sizing hot/cold experts!
+  const double live_free_gib = serve::vram_free_gib(*loader, *fab);
+  const double emu_gib = (o.emu_card == "b60") ? 23.8 : (o.emu_card == "b50" ? 15.8 : 0.0);
+
   Ling33GpuOptions gopt;
   gopt.slots = o.slots;
   gopt.max_ctx = o.context;
@@ -279,10 +293,36 @@ std::unique_ptr<serve::Backend> open(const serve::Options &o, const model::Model
   gopt.kv_int4 = (o.kv == "int4");
   gopt.cpu_embed = true;
   gopt.wire_i8 = true;
+  gopt.bcs_pf_on = env_bool("XEN_LING33_BCS_PREFILL", true);
   gopt.graphs = o.graphs;
+  gopt.copy_lookup = (o.copy_lookup != 0) || env_bool("XEN_LING33_COPY_LOOKUP", false);
+  gopt.prefix_cache = (o.prefix_cache != 0);
+  gopt.prefix_cache_gib = o.prefix_cache_gib;
   gopt.reserve_gib = std::max(1.0, o.reserve_gib);
+  if (emu_gib > 0.0) {
+    gopt.vram_gib = (live_free_gib > 2.0) ? std::min(emu_gib, live_free_gib) : emu_gib;
+  } else if (live_free_gib > 2.0) {
+    // Clamp to live Sysman free VRAM (never exceeding default 31.85 GiB B70 ceiling unless larger card detected,
+    // and always tightening when peer processes occupy VRAM).
+    gopt.vram_gib = std::min(live_free_gib, 128.0);
+  }
 
   auto eng = std::make_unique<Ling33GpuEngine>(*fab, ck, lcfg, gopt);
+
+  // C12: Optional Tier-2 persistent NVMe KV spillover (--kv-spill-dir)
+  if (!o.kv_spill_dir.empty()) {
+    std::string serr;
+    const uint64_t cap = (o.kv_spill_gib > 0.0) ? static_cast<uint64_t>(o.kv_spill_gib * 1073741824.0) : 0ULL;
+    if (eng->spill_init(o.kv_spill_dir, cap, &serr)) {
+      const int64_t sample_ctx = std::min<int64_t>(o.context, 32768);
+      std::fprintf(stderr, "server: ling33 Tier-2 KV spill (NVMe): %s (cap %.2f GiB, ~%.3f GiB/seq @ %lldK)\n",
+                   o.kv_spill_dir.c_str(), static_cast<double>(eng->spill_cap_bytes()) / 1073741824.0,
+                   static_cast<double>(eng->spill_record_bytes(sample_ctx)) / 1073741824.0,
+                   static_cast<long long>(sample_ctx / 1024));
+    } else {
+      std::fprintf(stderr, "server: ling33 Tier-2 KV spill disabled: %s\n", serr.c_str());
+    }
+  }
 
   std::unique_ptr<Ling33VisionStore> vstore;
   std::unique_ptr<Ling33MediaHook> media;
@@ -304,11 +344,12 @@ std::unique_ptr<serve::Backend> open(const serve::Options &o, const model::Model
 
   const auto &pp = eng->placement_plan();
   std::fprintf(stderr,
-               "server: ling33 loaded TP%d (vram=%.2f GiB/card, free=%.2f GiB/card, hot=%d/exp cold=%d/exp, cold_host=%.2f GiB, wire_i8=%d, graphs=%d, cpu_embed=%d, vision=%d)\n",
-               o.tp, pp.total_vram_gib_per_card, pp.free_vram_gib_per_card,
+               "server: ling33 loaded TP%d (sysman_free=%.2f GiB, vram=%.2f GiB/card, free=%.2f GiB/card, hot=%d/exp cold=%d/exp, cold_host=%.2f GiB, wire_i8=%d, bcs_pf=%d, graphs=%d, copy_lookup=%d, snaps=%d, spill=%d, vision=%d)\n",
+               o.tp, live_free_gib, pp.total_vram_gib_per_card, pp.free_vram_gib_per_card,
                pp.hot_experts_per_layer_per_card, pp.cold_experts_per_layer_per_card,
-               pp.cold_routed_host_gib_total, gopt.wire_i8 ? 1 : 0, gopt.graphs ? 1 : 0,
-               gopt.cpu_embed ? 1 : 0, media ? 1 : 0);
+               pp.cold_routed_host_gib_total, gopt.wire_i8 ? 1 : 0, gopt.bcs_pf_on ? 1 : 0,
+               gopt.graphs ? 1 : 0, gopt.copy_lookup ? 1 : 0, eng->snap_capacity(),
+               eng->spill_on() ? 1 : 0, media ? 1 : 0);
 
   auto devs = serve::devices_of(*loader, *fab);
   return std::make_unique<Ling33Backend>(std::move(loader), std::move(fab), std::move(eng),

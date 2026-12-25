@@ -136,6 +136,19 @@ struct Ling33LayerExpertsHost {
   std::vector<uint8_t> dn_iq_raw;
 };
 
+// C07: Cross-row expert-deduplicated MoE binning (shared by host tests & GPU verify kernels).
+struct Ling33ExpertBins {
+  static constexpr int kMaxUnique = 128;      // <= 16 rows * 8 topk
+  static constexpr int kMaxHitsPerExp = 16;   // <= 16 rows
+  int32_t n_unique = 0;
+  int32_t uniq_eid[kMaxUnique]{};
+  int32_t hit_count[kMaxUnique]{};
+  int32_t hit_rk[kMaxUnique * kMaxHitsPerExp]{};  // flat (r * topk + k) indices
+};
+
+void build_expert_bins_host(const int32_t *topk_ids, int rows, int topk,
+                            int expert_begin, int total_count, Ling33ExpertBins &out);
+
 Ling33LayerExpertsHost load_ling33_layer_experts_rank(const model::Checkpoint &ck, const Config &cfg,
                                                       int lid, int rank, int tp, bool repack_soa16 = true);
 
