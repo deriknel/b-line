@@ -411,6 +411,23 @@ class Forward {
   }
   void mtp_block_tp4(const LayerWeights &lw, int bi, int R);  // c742
   void mtp_append_tp4(const MtpWeights &w, int r0, int m, int64_t pos_first);
+  // Opt-in fused 3-stage DSpark KV commit (XEN_DS41_DSPARK_FUSED_COMMIT=1): caches stacked 3-stage WKV + fixed 128-row scratch & shared zero-stride RoPE table.
+  // Cache keys assume immutable MtpWeights device buffers over the lifetime of Forward (same contract as LayerWeights).
+  struct DsparkFusedCache {
+    uint16_t *kv3_local = nullptr;  // [kWindow][3 * kD] bf16 (384 KiB)
+    uint16_t *kv3_full = nullptr;   // [kWindow][3 * kD] bf16 (384 KiB, TP4 only)
+    float *rope_tbl = nullptr;      // [kWindow][kRope] f32 shared zero-stride RoPE table (32 KiB)
+    uint16_t *wkv3_bf16 = nullptr;  // stacked [3 * slice][D] bf16
+    uint8_t *wkv3_fp8 = nullptr;    // stacked [3 * slice][D] fp8 e4m3
+    uint8_t *wkv3_s = nullptr;      // stacked [3 * slice / block][D / block] e8m0
+    const void *key_w[3] = {nullptr, nullptr, nullptr};
+    const void *key_s[3] = {nullptr, nullptr, nullptr};
+    int key_slice = 0, key_D = 0, key_block = 0;
+    bool key_fp8 = false;
+  };
+  bool dspark_fused_commit_ = false;
+  DsparkFusedCache dspark_cache_{};
+  bool prepare_dspark_fused_cache(const MtpWeights &w, int slice, bool need_full);
   void mtp_draft_tp4(const MtpWeights &w, int64_t p, int bonus, int k, int32_t *out, int64_t ctx_p = -1);
   bool mtp_tap_on_ = true;
   bool mtp_check_ = false;

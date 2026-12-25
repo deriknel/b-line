@@ -321,6 +321,9 @@ target_compile_options(xenithium-test-ds41-attn-dec-bench PRIVATE -ffp-contract=
 # c749: rollback plan (ring + compressor restore), spec_decode / spec_accept arithmetic + stop handling, greedy-pick merge tie rule. No SYCL.
 xenithium_test(ds41-spec-host SOURCE ds41_spec_host.cpp)
 target_include_directories(xenithium-test-ds41-spec-host PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/tools)
+xenithium_test(ds41-dspark-kv-host SOURCE test_ds41_dspark_kv_host.cpp LIBS xenithium_model)
+target_include_directories(xenithium-test-ds41-dspark-kv-host PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src/kernels ${PROJECT_SOURCE_DIR}/src)
+target_compile_options(xenithium-test-ds41-dspark-kv-host PRIVATE -ffp-contract=off -Wno-overriding-option)
 # c764: the step bridge (B-Line BatchEngine -> RemoteStepModel -> /v1/sm/* -> StepServer) over a toy engine, loopback only
 xenithium_test(ds41-step-bridge-host SOURCE ds41_step_bridge_host.cpp LIBS xenithium_serve xenithium_model)
 xenithium_test(ds41-gumbel-host SOURCE ds41_gumbel_host.cpp)  # c810: the cards' Gumbel-max pick keeps the target's distribution under chains / trees

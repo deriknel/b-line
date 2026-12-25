@@ -61,6 +61,8 @@ inline Range ring_seed(uint64_t n) { return r2("RingK", n < kWindow ? n : kWindo
 // ---- src/kernels/ds41/attn_prep.cpp ----------------------------------------------------------------------------------------------
 inline Range attn_q_rope(uint64_t tokens, uint64_t heads) { return r1("AttnQRopeK", tokens * heads); }
 inline Range attn_kv_prep(uint64_t tokens) { return r1("AttnKvPrepK", tokens * kWg, kWg); }
+inline Range dspark_rope_table_fill(uint64_t tokens) { return r1("DsparkRopeTableK", (tokens < kWindow ? tokens : kWindow) * 32ull); }
+inline Range attn_kv_prep_dspark3(uint64_t tokens) { return r1("AttnKvPrepDspark3K", 3ull * (tokens < kWindow ? tokens : kWindow) * kWg, kWg); }
 inline Range attn_compress(uint64_t groups) { return r1("AttnCompressK", groups * kWg, kWg); }
 inline Range attn_comp_state_save(uint64_t tokens_in_tail) { return r2("AttnCompStateK", tokens_in_tail, kD); }
 
@@ -255,6 +257,8 @@ inline std::vector<Range> layer_launches(const Shape &s, uint64_t rows, uint64_t
   v.push_back(attn_q_rope(rows, s.heads));
   v.push_back(gemm_bf16(rows, s.head_dim));                  // wkv
   v.push_back(attn_kv_prep(rows));
+  v.push_back(dspark_rope_table_fill(rows));
+  v.push_back(attn_kv_prep_dspark3(rows));
   v.push_back(ring_seed(rows));
   v.push_back(gemm_bf16(rows, kD));                          // comp_wkv / comp_wgate
   v.push_back(attn_compress(comp_groups));
