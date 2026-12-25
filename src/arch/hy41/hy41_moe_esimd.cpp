@@ -951,15 +951,17 @@ SYCL_ESIMD_FUNCTION inline void iq_xmx_accum_range(const uint16_t *tile_ptr, int
                                                    const uint8_t *ksigns_128,
                                                    esimd::simd<float, M * 16> &C) {
   constexpr size_t kBlkU16 = (FmtId == 4) ? 55u : (FmtId == 3 ? 41u : 33u);
-  int32_t rows[M];
+  constexpr size_t kSbStride = kBlkU16 * 16u;
+  const bf16 *x_ptrs[M];
 #pragma unroll
   for (int m = 0; m < M; ++m) {
     const int mt = (m < nt) ? m : 0;
-    rows[m] = use_tok_pos ? tok_pos[mt] : mt;
+    const int r = use_tok_pos ? tok_pos[mt] : mt;
+    x_ptrs[m] = x_base + static_cast<size_t>(r) * static_cast<size_t>(cols) + (static_cast<size_t>(b0) << 8);
   }
 
-  for (int b = b0; b < b1; ++b) {
-    const uint16_t *sb = tile_ptr + static_cast<size_t>(b) * (kBlkU16 * 16u);
+  const uint16_t *sb = tile_ptr + static_cast<size_t>(b0) * kSbStride;
+  for (int b = b0; b < b1; ++b, sb += kSbStride) {
     const esimd::simd<float, 16> d_vec =
         esimd::convert<float>(iq_stream_load<sycl::half, 16>(reinterpret_cast<const sycl::half *>(sb)));
 
@@ -1023,11 +1025,11 @@ SYCL_ESIMD_FUNCTION inline void iq_xmx_accum_range(const uint16_t *tile_ptr, int
           }
 
           esimd::simd<bf16, 256> B = Bu32.bit_cast_view<bf16>().read();
-          const int k_off = b * 256 + ib * 32 + hh * 16;
+          const int k_off = ib * 32 + hh * 16;
           esimd::simd<bf16, M * 16> A;
 #pragma unroll
           for (int m = 0; m < M; ++m) {
-            A.template select<16, 1>(m * 16) = esimd::block_load<bf16, 16>(x_base + static_cast<size_t>(rows[m]) * static_cast<size_t>(cols) + k_off);
+            A.template select<16, 1>(m * 16) = esimd::block_load<bf16, 16>(x_ptrs[m] + k_off);
           }
           const esimd::simd<float, M * 16> db_rep = ((hh == 0) ? db0 : db1).template replicate_w<M, 16>(0);
           C += xmx::dpas<8, M, float, float, bf16, bf16>(esimd::simd<float, M * 16>(0.0f), B, A) * db_rep;
@@ -1057,16 +1059,18 @@ SYCL_ESIMD_FUNCTION inline void iq_xmx_accum_range(const uint16_t *tile_ptr, int
           pack4_iq_bf16_xor(Bu32, 6, esimd::gather<uint64_t, 16>(grid_bf16, i1 * 16u + 8u), s1, 4);
 
           esimd::simd<bf16, 256> B = Bu32.bit_cast_view<bf16>().read();
-          const int k_off = b * 256 + ib * 32 + hh * 16;
+          const int k_off = ib * 32 + hh * 16;
           esimd::simd<bf16, M * 16> A;
 #pragma unroll
           for (int m = 0; m < M; ++m) {
-            A.template select<16, 1>(m * 16) = esimd::block_load<bf16, 16>(x_base + static_cast<size_t>(rows[m]) * static_cast<size_t>(cols) + k_off);
+            A.template select<16, 1>(m * 16) = esimd::block_load<bf16, 16>(x_ptrs[m] + k_off);
           }
           C += xmx::dpas<8, M, float, float, bf16, bf16>(esimd::simd<float, M * 16>(0.0f), B, A) * db_rep;
         }
       }
     }
+#pragma unroll
+    for (int m = 0; m < M; ++m) x_ptrs[m] += 256;
   }
 }
 
@@ -1410,16 +1414,18 @@ SYCL_ESIMD_FUNCTION inline void int4_xmx_accum_range(const uint32_t *tile_pk, co
                                                      const bf16 *x_base, const int32_t *tok_pos,
                                                      bool use_tok_pos,
                                                      esimd::simd<float, M * 16> &C) {
-  int32_t rows[M];
+  const bf16 *x_ptrs[M];
 #pragma unroll
   for (int m = 0; m < M; ++m) {
     const int mt = (m < nt) ? m : 0;
-    rows[m] = use_tok_pos ? tok_pos[mt] : mt;
+    const int r = use_tok_pos ? tok_pos[mt] : mt;
+    x_ptrs[m] = x_base + static_cast<size_t>(r) * static_cast<size_t>(cols) + (static_cast<size_t>(g0) << 7);
   }
 
-  for (int g = g0; g < g1; ++g) {
-    const uint32_t *gpk = tile_pk + static_cast<size_t>(g) * 256u;
-    const esimd::simd<float, 16> sc16 = esimd::convert<float>(iq_stream_load<bf16, 16>(tile_sc + static_cast<size_t>(g) * 16u));
+  const uint32_t *gpk = tile_pk + (static_cast<size_t>(g0) << 8);
+  const bf16 *gsc = tile_sc + (static_cast<size_t>(g0) << 4);
+  for (int g = g0; g < g1; ++g, gpk += 256, gsc += 16) {
+    const esimd::simd<float, 16> sc16 = esimd::convert<float>(iq_stream_load<bf16, 16>(gsc));
     esimd::simd<float, M * 16> G(0.0f);
 
 #pragma unroll
@@ -1442,8 +1448,7 @@ SYCL_ESIMD_FUNCTION inline void int4_xmx_accum_range(const uint32_t *tile_pk, co
       esimd::simd<uint32_t, M * 8> Au32;
 #pragma unroll
       for (int m = 0; m < M; ++m) {
-        const uint32_t *xp = reinterpret_cast<const uint32_t *>(
-            x_base + static_cast<size_t>(rows[m]) * static_cast<size_t>(cols) + static_cast<size_t>(g * 128 + p * 16));
+        const uint32_t *xp = reinterpret_cast<const uint32_t *>(x_ptrs[m] + p * 16);
         Au32.template select<8, 1>(m * 8) = esimd::block_load<uint32_t, 8>(xp);
       }
       G = xmx::dpas<8, M, float, float, bf16, bf16>(G, Bu32.bit_cast_view<bf16>().read(), Au32.template bit_cast_view<bf16>().read());
@@ -1451,6 +1456,7 @@ SYCL_ESIMD_FUNCTION inline void int4_xmx_accum_range(const uint32_t *tile_pk, co
 #pragma unroll
     for (int m = 0; m < M; ++m) {
       C.template select<16, 1>(m * 16) += G.template select<16, 1>(m * 16) * sc16;
+      x_ptrs[m] += 128;
     }
   }
 }
@@ -1462,10 +1468,12 @@ SYCL_ESIMD_FUNCTION inline void int4_m1_direct_accum_range(const uint32_t *tile_
                                                            int cols, int g0, int g1,
                                                            const bf16 *x_row,
                                                            esimd::simd<float, 16> &C) {
-  for (int g = g0; g < g1; ++g) {
-    const uint32_t *gpk = tile_pk + static_cast<size_t>(g) * 256u;
-    const esimd::simd<float, 16> sc16 = esimd::convert<float>(iq_stream_load<bf16, 16>(tile_sc + static_cast<size_t>(g) * 16u));
-    const bf16 *xg = x_row + static_cast<size_t>(g) * 128u;
+  (void)cols;
+  const uint32_t *gpk = tile_pk + (static_cast<size_t>(g0) << 8);
+  const bf16 *gsc = tile_sc + (static_cast<size_t>(g0) << 4);
+  const bf16 *xg = x_row + (static_cast<size_t>(g0) << 7);
+  for (int g = g0; g < g1; ++g, gpk += 256, gsc += 16, xg += 128) {
+    const esimd::simd<float, 16> sc16 = esimd::convert<float>(iq_stream_load<bf16, 16>(gsc));
     esimd::simd<float, 16> G(0.0f);
     float x_sum = 0.0f;
 #pragma unroll
@@ -1502,11 +1510,12 @@ SYCL_ESIMD_FUNCTION inline void int4_m2_direct_accum_range(const uint32_t *tile_
                                                            const bf16 *x_row0, const bf16 *x_row1,
                                                            esimd::simd<float, 16> &C0, esimd::simd<float, 16> &C1) {
   (void)cols;
-  for (int g = g0; g < g1; ++g) {
-    const uint32_t *gpk = tile_pk + static_cast<size_t>(g) * 256u;
-    const esimd::simd<float, 16> sc16 = esimd::convert<float>(iq_stream_load<bf16, 16>(tile_sc + static_cast<size_t>(g) * 16u));
-    const bf16 *xg0 = x_row0 + static_cast<size_t>(g) * 128u;
-    const bf16 *xg1 = x_row1 + static_cast<size_t>(g) * 128u;
+  const uint32_t *gpk = tile_pk + (static_cast<size_t>(g0) << 8);
+  const bf16 *gsc = tile_sc + (static_cast<size_t>(g0) << 4);
+  const bf16 *xg0 = x_row0 + (static_cast<size_t>(g0) << 7);
+  const bf16 *xg1 = x_row1 + (static_cast<size_t>(g0) << 7);
+  for (int g = g0; g < g1; ++g, gpk += 256, gsc += 16, xg0 += 128, xg1 += 128) {
+    const esimd::simd<float, 16> sc16 = esimd::convert<float>(iq_stream_load<bf16, 16>(gsc));
     esimd::simd<float, 16> G0(0.0f), G1(0.0f);
     float s0 = 0.0f, s1 = 0.0f;
 #pragma unroll

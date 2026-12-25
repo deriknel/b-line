@@ -373,6 +373,8 @@ struct Model::Impl {
   bool use_ar_fuse_next = true;
   bool use_fuse_mla_merge = true;
   bool use_dec_attn_xmx = true;
+  bool use_fuse_qb_kv_idx = true;
+  bool use_fuse_engram_ihc = true;
   int ze_max_nodes = 8;
   float ze_tau = 0.50f;
   uint32_t step_h2d_seq = 0;
@@ -942,6 +944,8 @@ struct Model::Impl {
     use_ar_fuse_next = env_flag_on("XEN_HY41_AR_FUSE_NEXT", true);
     use_fuse_mla_merge = env_flag_on("XEN_HY41_FUSE_MLA_MERGE", true);
     use_dec_attn_xmx = env_flag_on("XEN_HY41_DEC_ATTN_XMX", true);
+    use_fuse_qb_kv_idx = env_flag_on("XEN_HY41_FUSE_QB_KV_IDX", true);
+    use_fuse_engram_ihc = env_flag_on("XEN_HY41_FUSE_ENGRAM_IHC", true);
     if (const char *ez = std::getenv("XEN_HY41_ZE_MAX_NODES"); ez && *ez) {
       ze_max_nodes = std::clamp(std::atoi(ez), 5, 16);
     }
@@ -1560,8 +1564,9 @@ struct Model::Impl {
     return false;
   }
 
-  void enqueue_engram_gpu(int lid, int eslot, int rows) {
+  bool enqueue_engram_gpu(int lid, int eslot, int rows) {
     const int H = cfg.hidden;
+    const bool fuse_ihc = use_fuse_engram_ihc && (rows <= 8) && (H == 3072);
     for (int rank = 0; rank < tp; ++rank) {
       auto &q = *qs[static_cast<size_t>(rank)];
       auto &s = cs[static_cast<size_t>(rank)];
@@ -1569,9 +1574,17 @@ struct Model::Impl {
       k_engram_head_norm(q, rows, s.eng_embs_all[eslot], lw.eng_head_norms, s.eng_flat);
       // Fused 5-projection [key[0..3] ; val] in ONE XMX launch (-16 launches/tok!)
       lin(q, s, rows, 5 * H, 1536, s.eng_flat, lw.eng_kv_proj, lw.eng_kv_bias, s.eng_kv_out);
-      k_engram_gate_add(q, rows, H, s.streams, s.eng_kv_out, lw.eng_norm_key, lw.eng_norm_query,
-                        lw.eng_pre_gamma, lw.eng_hc_scales, s.eng_mask);
+      if (fuse_ihc) {
+        k_engram_gate_add_ihc(q, rows, H, s.streams, s.eng_kv_out, lw.eng_norm_key, lw.eng_norm_query,
+                              lw.eng_pre_gamma, lw.eng_hc_scales, s.eng_mask,
+                              lw.hc_attn_fn, lw.hc_attn_base, lw.hc_attn_scale,
+                              cfg.hc_magnitude, cfg.hc_eps, cfg.rms_eps, lw.input_ln, s.hc_post, s.h_norm);
+      } else {
+        k_engram_gate_add(q, rows, H, s.streams, s.eng_kv_out, lw.eng_norm_key, lw.eng_norm_query,
+                          lw.eng_pre_gamma, lw.eng_hc_scales, s.eng_mask);
+      }
     }
+    return fuse_ihc;
   }
 
   void enqueue_attn_compute(int lid, int rows, bool skip_idx_select = false, bool is_tree = false,
@@ -1632,22 +1645,53 @@ struct Model::Impl {
         k_split3_rows_bf16(q, rows, lg_dim, cfg.q_lora_rank, 576, s.qkvg_out, s.gate_raw, s.q_a, s.kv_a);
       }
 
-      // Fused q_a RMSNorm + kv_a RMSNorm/GLM-RoPE/KV-store in ONE launch (-42 launches/step!)
+      // Fused M=1 q_a RMSNorm + q_b_proj Q8_G32 + kv_a store (+ DSA idx_update_groups): -54 launches/tok!
       float *dfly_tap = (rank == 0 && dslot >= 0) ? s.dfly_lat_dev[dslot] : nullptr;
-      k_mla_qa_norm_and_kv_store(
-          q, rows, cfg.q_lora_rank, cfg.kv_lora_rank, cfg.qk_rope_head_dim,
-          qa_ptr, lw.q_a_ln, kva_ptr, lw.kv_a_ln, cfg.rms_eps, rope_theta,
-          s.d_slots, s.d_pos, is_swa, swa_ring_cap, opt.max_ctx, opt.kv_mode,
-          is_swa ? s.swa_kv_bf16[static_cast<size_t>(cache_slot)] : nullptr,
-          (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_i8[static_cast<size_t>(cache_slot)] : nullptr,
-          (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_s_f32[static_cast<size_t>(cache_slot)] : nullptr,
-          (!is_swa && opt.kv_mode == 1) ? s.dsa_kv_i4[static_cast<size_t>(cache_slot)] : nullptr,
-          (!is_swa && opt.kv_mode == 1) ? s.dsa_kv_i4_s[static_cast<size_t>(cache_slot)] : nullptr,
-          dfly_tap, is_tree ? s.d_rope_pos : nullptr);
-      if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.absorb_kv_ms += t1 - t_p0; t_p0 = t1; }
+      const int qb_n = nh * cfg.qk_head_dim();
+      const bool can_fuse_qb_kv = use_fuse_qb_kv_idx && (rows == 1) && (cfg.q_lora_rank == 1536) &&
+                                  (cfg.kv_lora_rank == 512) && (cfg.qk_rope_head_dim == 64) &&
+                                  lw.q_b_proj.vnni && (lw.q_b_proj.i8_w != nullptr) && ((qb_n & 15) == 0) &&
+                                  (qa_ptr != s.q_a);
+      const bool fuse_idx_in_qb = can_fuse_qb_kv && has_idx && !is_tree && lw.qkvg_has_idx_wk && (idx_ktok_ptr != nullptr);
+      if (can_fuse_qb_kv) {
+        k_hy41_qb_qa_kv_idx_m1(
+            q, qb_n, qa_ptr, s.q_a, lw.q_a_ln, lw.q_b_proj.i8_w, lw.q_b_proj.i8_sc, lw.q_b_proj.stream_l2, s.q_full,
+            kva_ptr, lw.kv_a_ln, cfg.rms_eps, rope_theta, s.d_slots, s.d_pos,
+            is_swa, swa_ring_cap, opt.max_ctx, opt.kv_mode,
+            is_swa ? s.swa_kv_bf16[static_cast<size_t>(cache_slot)] : nullptr,
+            (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_i8[static_cast<size_t>(cache_slot)] : nullptr,
+            (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_s_f32[static_cast<size_t>(cache_slot)] : nullptr,
+            (!is_swa && opt.kv_mode == 1) ? s.dsa_kv_i4[static_cast<size_t>(cache_slot)] : nullptr,
+            (!is_swa && opt.kv_mode == 1) ? s.dsa_kv_i4_s[static_cast<size_t>(cache_slot)] : nullptr,
+            dfly_tap, is_tree ? s.d_rope_pos : nullptr,
+            fuse_idx_in_qb ? max_groups : 0,
+            fuse_idx_in_qb ? idx_ktok_ptr : nullptr,
+            fuse_idx_in_qb ? lw.idx_k_norm : nullptr,
+            fuse_idx_in_qb ? lw.idx_comp_val_w : nullptr,
+            fuse_idx_in_qb ? lw.idx_comp_gate_w : nullptr,
+            fuse_idx_in_qb ? lw.idx_comp_pos_bias : nullptr,
+            fuse_idx_in_qb ? lw.idx_comp_norm_w : nullptr,
+            fuse_idx_in_qb ? s.idx_tail_keys[static_cast<size_t>(cache_slot)] : nullptr,
+            fuse_idx_in_qb ? s.idx_group_keys[static_cast<size_t>(cache_slot)] : nullptr);
+        qa_ptr = s.q_a;
+        if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.qkv_qb_ms += t1 - t_p0; t_p0 = t1; }
+      } else {
+        // Fused q_a RMSNorm + kv_a RMSNorm/GLM-RoPE/KV-store in ONE launch (-42 launches/step!)
+        k_mla_qa_norm_and_kv_store(
+            q, rows, cfg.q_lora_rank, cfg.kv_lora_rank, cfg.qk_rope_head_dim,
+            qa_ptr, lw.q_a_ln, kva_ptr, lw.kv_a_ln, cfg.rms_eps, rope_theta,
+            s.d_slots, s.d_pos, is_swa, swa_ring_cap, opt.max_ctx, opt.kv_mode,
+            is_swa ? s.swa_kv_bf16[static_cast<size_t>(cache_slot)] : nullptr,
+            (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_i8[static_cast<size_t>(cache_slot)] : nullptr,
+            (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_s_f32[static_cast<size_t>(cache_slot)] : nullptr,
+            (!is_swa && opt.kv_mode == 1) ? s.dsa_kv_i4[static_cast<size_t>(cache_slot)] : nullptr,
+            (!is_swa && opt.kv_mode == 1) ? s.dsa_kv_i4_s[static_cast<size_t>(cache_slot)] : nullptr,
+            dfly_tap, is_tree ? s.d_rope_pos : nullptr);
+        if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.absorb_kv_ms += t1 - t_p0; t_p0 = t1; }
 
-      lin(q, s, rows, nh * cfg.qk_head_dim(), cfg.q_lora_rank, qa_ptr, lw.q_b_proj, nullptr, s.q_full);
-      if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.qkv_qb_ms += t1 - t_p0; t_p0 = t1; }
+        lin(q, s, rows, qb_n, cfg.q_lora_rank, qa_ptr, lw.q_b_proj, nullptr, s.q_full);
+        if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.qkv_qb_ms += t1 - t_p0; t_p0 = t1; }
+      }
       // Fused GLM RoPE + Q8_G32 VNNI-2 XMX MLA Q-absorption (uses true depth rope_pos for ZE tree!)
       if (lw.kv_b_uk_i8) {
         k_mla_absorb_q_q8(q, rows, nh, s.q_full, lw.kv_b_uk_i8, lw.kv_b_uk_sc, s.q_abs, rope_pos_ptr, rope_theta);
@@ -1662,7 +1706,7 @@ struct Model::Impl {
         if (!lw.qkvg_has_idx_wk) {
           lin(q, s, rows, 128, H, s.h_norm, lw.idx_wk, nullptr, idx_ktok_ptr);
         }
-        if (!is_tree) {
+        if (!is_tree && !fuse_idx_in_qb) {
           k_idx_update_groups(
               q, rows, max_groups, idx_ktok_ptr, lw.idx_k_norm,
               lw.idx_comp_val_w, lw.idx_comp_gate_w, lw.idx_comp_pos_bias, lw.idx_comp_norm_w,
@@ -1909,8 +1953,7 @@ struct Model::Impl {
       } else {
         const int eslot = cfg.engram_slot(lid);
         if (eslot >= 0) {
-          enqueue_engram_gpu(lid, eslot, rows);
-          next_attn_pre_done = false;
+          next_attn_pre_done = enqueue_engram_gpu(lid, eslot, rows);
         }
         enqueue_attn_compute(lid, rows, skip_idx_select, is_tree, next_attn_pre_done);
         const bool mlp_pre_done = enqueue_attn_ar_res(lid, rows, &mlp_next);
@@ -2038,8 +2081,9 @@ struct Model::Impl {
       for (int lid = 1; lid < cfg.layers; ++lid) {
         const int eslot = cfg.engram_slot(lid);
         hg.pre[static_cast<size_t>(lid)] = rec_all([&]() {
-          if (eslot >= 0) enqueue_engram_gpu(lid, eslot, rows);
-          enqueue_attn_compute(lid, rows, skip_idx_select, is_tree);
+          bool eng_ihc_done = false;
+          if (eslot >= 0) eng_ihc_done = enqueue_engram_gpu(lid, eslot, rows);
+          enqueue_attn_compute(lid, rows, skip_idx_select, is_tree, eng_ihc_done);
           const NextIhcSpec mlp_next{lid, /*is_mlp=*/true};
           const bool mlp_done = enqueue_attn_ar_res(lid, rows, &mlp_next);
           enqueue_moe_pre(lid, rows, /*route_all_ranks=*/false, /*copy_route_d2h=*/false, mlp_done);
@@ -2364,11 +2408,10 @@ struct Model::Impl {
         const int eslot = cfg.engram_slot(lid);
         if (eslot >= 0) {
           const double ts0 = do_prof ? now_ms() : 0.0;
-          enqueue_engram_gpu(lid, eslot, rows);
+          next_attn_pre_done = enqueue_engram_gpu(lid, eslot, rows);
           sync_if_prof();
           if (do_prof) prof.engram_ms += now_ms() - ts0;
           if (lid == 1) capture_tap("L1_after_engram");
-          next_attn_pre_done = false;
         }
 
         const bool can_fuse_next_attn = (lid + 1 < cfg.layers) && (cfg.engram_slot(lid + 1) < 0);

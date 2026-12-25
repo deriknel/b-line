@@ -83,6 +83,16 @@ void k_engram_gate_add(sycl::queue &q, int rows, int H,
                        const bf16 *unified_pre_gamma,
                        const bf16 *per_hc_scales, const uint8_t *ple_mask);
 
+// 7b) Fused Engram 4-stream gated residual add + next-attn iHC pre+RMSNorm (48-thread ESIMD, -8 launches/tok!)
+void k_engram_gate_add_ihc(sycl::queue &q, int rows, int H,
+                           bf16 *streams, const bf16 *eng_kv_out,
+                           const bf16 *norm_key, const bf16 *norm_query,
+                           const bf16 *unified_pre_gamma,
+                           const bf16 *per_hc_scales, const uint8_t *ple_mask,
+                           const float *hc_fn, const float *hc_base, const float *hc_scale,
+                           float hc_magnitude, float hc_eps, float rms_eps,
+                           const bf16 *norm_w, float *out_post, bf16 *out_norm);
+
 // 8) Interleaved GLM-style M-RoPE on trailing 64 channels of Q [rows, n_heads, 256] and K_rot [rows, 64] in FP32.
 void k_rope_glm_q(sycl::queue &q, int rows, int n_heads, int qk_nope, int qk_rope,
                   bf16 *q_states, const int32_t *positions, float theta);
@@ -114,6 +124,24 @@ void k_mla_qa_norm_and_kv_store(sycl::queue &q, int rows, int q_lora_rank, int k
                                 uint8_t *dsa_kv_i4, uint16_t *dsa_kv_i4_s,
                                 float *dfly_latent_out = nullptr,
                                 const int32_t *rope_positions = nullptr);
+
+// 9b) Fused M=1 q_a RMSNorm (register-resident, separate qa_in/qa_norm_out -> zero race!) + q_b_proj Q8_G32 + kv_a store (+ optional DSA idx_update_groups)!
+//     Eliminates 54 sequential launches/tok (42 qa_norm+kv_store + 12 DSA idx_update_groups)!
+void k_hy41_qb_qa_kv_idx_m1(
+    sycl::queue &q, int N,
+    const bf16 *qa_in, bf16 *qa_norm_out, const bf16 *q_a_norm_w,
+    const int8_t *qb_i8, const bf16 *qb_sc, bool qb_stream_l2, bf16 *q_full_out,
+    const bf16 *kv_a_raw, const bf16 *kv_a_norm_w, float rms_eps, float rope_theta,
+    const int32_t *slot_ids, const int32_t *positions,
+    bool is_swa, int swa_ring_cap, int max_ctx, int kv_mode,
+    bf16 *swa_kv_bf16,
+    int8_t *dsa_kv_i8, float *dsa_kv_s_f32,
+    uint8_t *dsa_kv_i4, uint16_t *dsa_kv_i4_s,
+    float *dfly_latent_out, const int32_t *rope_positions,
+    int max_groups, const bf16 *idx_k_raw, const bf16 *idx_k_norm_w,
+    const float *idx_comp_val_w, const float *idx_comp_gate_w,
+    const float *idx_comp_pos_bias, const float *idx_comp_norm_w,
+    bf16 *idx_tail_ring16, bf16 *idx_group_keys);
 
 // 10) Exact MLA Attention with FP32 learnable per-head sinks (`s_aux`) and sigmoid `linear_gate`!
 //     Computes for each row r (slot_ids[r], pos = positions[r]):
