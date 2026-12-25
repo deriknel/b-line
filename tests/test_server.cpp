@@ -30,6 +30,7 @@
 #include "xenithium/util/image.hpp"
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/core/sampler.hpp"
+#include "xenithium/util/gumbel.hpp"
 #include "xenithium/core/stub_engine.hpp"
 #include "xenithium/server/messages.hpp"
 #include "xenithium/server/server.hpp"
@@ -505,6 +506,101 @@ void test_sampler_fast() {
     const double us2 = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1).count() / N;
     std::printf("sampler speed, vocab 248,320: sample %.0f us per row (T 1, top_k 20, top_p 0.95, 200 penalised tokens); raw_logprobs top 5 %.0f us\n", us, us2);
     expect(us < 1000, "sampler: one 248K row samples in under 1 ms (" + std::to_string(static_cast<int>(us)) + " us)");
+  }
+  // Full-vocab & min_p-only coupled Gumbel-max (OpenAI / Hy4.1 default: T>0, top_p=1.0, top_k=0)
+  {
+    core::SamplingParams p;
+    p.temperature = 1.0f;
+    p.top_p = 1.0f;
+    p.top_k = 0;
+    p.min_p = 0.0f;
+    p.has_seed = true;
+    p.seed = 20261224;
+    core::Sampler s(p, {}), sp(p, {});
+    expect(s.coupled(), "sampler: T=1.0, top_p=1.0, top_k=0 is coupled");
+    const auto dn = s.draft_noise();
+    expect(std::fabs(dn.inv_t - 1.0f) < 1e-6f && dn.key == s.key() && dn.pos == 0,
+           "sampler: draft_noise exposes inv_t=1/T at top_p=1.0, top_k=0");
+    // Exact parity between Sampler::sample()/speculate() and direct FP32 Gumbel-max formula
+    // (x - rmax) * inv_t + util::gumbel(key, pos, id), including deep underflow tail logits.
+    const int V = 2048;
+    std::vector<float> lg(V);
+    int mismatches = 0;
+    bool spec_same = true;
+    for (int step = 0; step < 120; ++step) {
+      for (int i = 0; i < V; ++i) lg[i] = (i % 17 == 0) ? -2000.0f : nd(rng) * 2.5f;
+      const float rmax = *std::max_element(lg.begin(), lg.end());
+      float best_v = -std::numeric_limits<float>::infinity();
+      int32_t ref_tok = -1;
+      const uint64_t pos = s.n_out();
+      for (int i = 0; i < V; ++i) {
+        const float sc = (lg[i] - rmax) * 1.0f + xenithium::util::gumbel(s.key(), pos, i);
+        if (ref_tok < 0 || sc > best_v || (sc == best_v && i < ref_tok)) {
+          best_v = sc;
+          ref_tok = i;
+        }
+      }
+      const int32_t got = s.sample(lg.data(), V, nullptr, 0);
+      const int32_t spec_tok = sp.speculate(lg.data(), V, (step % 5));
+      mismatches += (got != ref_tok);
+      spec_same &= (got == spec_tok);
+      s.accept(got);
+      sp.accept(spec_tok);
+    }
+    expect(mismatches == 0 && spec_same,
+           "sampler: T=1.0 top_p=1.0 top_k=0 matches direct Gumbel-max & speculate() (" + std::to_string(mismatches) + " mismatches)");
+
+    // min_p-only coupled Gumbel-max (T=0.9, top_p=1.0, top_k=0, min_p=0.05)
+    core::SamplingParams pm;
+    pm.temperature = 0.9f;
+    pm.top_p = 1.0f;
+    pm.top_k = 0;
+    pm.min_p = 0.05f;
+    pm.has_seed = true;
+    pm.seed = 98765;
+    core::Sampler sm(pm, {});
+    expect(sm.coupled() && std::fabs(sm.draft_noise().inv_t - (1.0f / 0.9f)) < 1e-5f,
+           "sampler: T=0.9, top_p=1.0, top_k=0, min_p=0.05 is coupled");
+    int mp_bad = 0;
+    for (int step = 0; step < 80; ++step) {
+      for (int i = 0; i < V; ++i) lg[i] = nd(rng) * 2.0f;
+      const float inv_t = 1.0f / pm.temperature;
+      const float rmax = *std::max_element(lg.begin(), lg.end());
+      const float floor_x = rmax * inv_t + std::log(pm.min_p);
+      float best_v = -std::numeric_limits<float>::infinity();
+      int32_t ref_tok = -1;
+      const uint64_t pos = sm.n_out();
+      for (int i = 0; i < V; ++i) {
+        if ((lg[i] * inv_t) < floor_x) continue;
+        const float sc = (lg[i] - rmax) * inv_t + xenithium::util::gumbel(sm.key(), pos, i);
+        if (ref_tok < 0 || sc > best_v || (sc == best_v && i < ref_tok)) {
+          best_v = sc;
+          ref_tok = i;
+        }
+      }
+      const int32_t got = sm.sample(lg.data(), V, nullptr, 0);
+      mp_bad += (got != ref_tok);
+      sm.accept(got);
+    }
+    expect(mp_bad == 0, "sampler: min_p-only (top_p=1.0, top_k=0) matches direct Gumbel-max (" + std::to_string(mp_bad) + " mismatches)");
+
+    // Empirical distribution over full vocab (top_p=1.0, top_k=0, min_p=0.0) follows exact softmax(x/T)
+    const int Vs = 16;
+    std::vector<float> lgs(Vs);
+    for (int i = 0; i < Vs; ++i) lgs[i] = static_cast<float>(std::sin(i * 1.3) * 2.0);
+    double zs = 0;
+    for (float v : lgs) zs += std::exp(static_cast<double>(v));
+    core::Sampler se(p, {});
+    std::vector<int> cnt(Vs, 0);
+    const int Ns = 40000;
+    for (int i = 0; i < Ns; ++i) {
+      const int32_t t = se.sample(lgs.data(), Vs, nullptr, 0);
+      ++cnt[static_cast<size_t>(t)];
+      se.accept(t);
+    }
+    double maxdev = 0;
+    for (int i = 0; i < Vs; ++i) maxdev = std::max(maxdev, std::fabs(cnt[static_cast<size_t>(i)] / double(Ns) - std::exp(static_cast<double>(lgs[i])) / zs));
+    expect(maxdev < 0.01, "sampler: full-vocab coupled Gumbel-max follows exact softmax (max dev " + std::to_string(maxdev) + ")");
   }
 }
 

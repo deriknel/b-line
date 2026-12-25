@@ -315,9 +315,7 @@ double Sampler::uniform() const {
 }
 
 bool Sampler::coupled() const {
-  return p_.temperature > 0.0f &&
-         ((p_.top_k > 0 && p_.top_k <= kMaxCandidates) ||
-          (p_.top_k <= 0 && (p_.top_p < 1.0f || p_.min_p > 0.0f)));
+  return p_.temperature > 0.0f && (p_.top_k <= 0 || p_.top_k <= kMaxCandidates);
 }
 
 Sampler::DraftNoise Sampler::draft_noise() const {

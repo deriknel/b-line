@@ -65,7 +65,7 @@ class Sampler {
     float inv_t = 0;
   };
   DraftNoise draft_noise() const;
-  // Gumbel-max draws (the candidate path): the requests whose drafts are coupled.
+  // Gumbel-max draws (top_k <= 0 or top_k in [1, kMaxCandidates]): the requests whose drafts are coupled.
   bool coupled() const;
 
   // Raw logprob of `token` and the top_n best (log-softmax of the unprocessed logits).

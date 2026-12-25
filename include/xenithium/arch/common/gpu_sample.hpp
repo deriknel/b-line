@@ -137,9 +137,97 @@ struct TpGpuSampler {
   static inline float gpu_gumbel(uint64_t key, uint64_t pos, int32_t token) {
     const uint64_t h =
         util::mix64(key ^ util::mix64(pos * 0x9e3779b97f4a7c15ull ^ uint64_t(uint32_t(token))));
-    const float u = sycl::clamp((float(uint32_t(h >> 40)) + 0.5f) * (1.0f / 16777216.0f),
-                                1.0f / 16777216.0f, 1.0f - 1.0f / 16777216.0f);
+    const float u = sycl::fmin((float(uint32_t(h >> 40)) + 0.5f) * (1.0f / 16777216.0f), 0x1.fffffep-1f);
     return -sycl::log(-sycl::log(u));
+  }
+
+  // Rows with top_p >= 1.0 and top_k <= 0 on the coupled Gumbel-max path need neither histogram nor top-p cut:
+  // one single-pass on-GPU argmax of (x - row_max) * inv_t + gpu_gumbel(...) returns the exact token in 8 B/row.
+  static inline bool is_direct_gumbel(const RowParam &rp) {
+    return rp.inv_t > 0.0f && rp.coupled != 0 && rp.top_p >= 1.0f && rp.top_k <= 0;
+  }
+
+  // Single-pass full-vocab (or min_p-filtered) coupled Gumbel-max argmax on device (8 B D2H per card per row).
+  template <bool RoundBf16>
+  static void launch_gumbel_argmax(sycl::queue &q, const float *logits, int rows, int cols, int col_base,
+                                   const BatchParams &bp, float *part_max, int32_t *part_id, RowMaxOut *rmax_out) {
+    const int chunk = (cols + kPartWGs - 1) / kPartWGs;
+    q.submit([&](sycl::handler &h) {
+      sycl::local_accessor<float, 1> s_val(kWG, h);
+      sycl::local_accessor<int32_t, 1> s_id(kWG, h);
+      h.parallel_for(sycl::nd_range<1>(size_t(rows) * size_t(kPartWGs) * kWG, kWG), [=](sycl::nd_item<1> it) {
+        const int g = int(it.get_group_linear_id());
+        const int r = g / kPartWGs;
+        const int c = g % kPartWGs;
+        const int tid = int(it.get_local_linear_id());
+        const RowParam rp = bp.p[r];
+        if (!is_direct_gumbel(rp)) return;
+        const size_t row_base = size_t(r) * size_t(cols);
+        const int col0 = c * chunk;
+        const int col_end = sycl::min(cols, col0 + chunk);
+        const float inv_t = rp.inv_t;
+        const float rmax = rp.row_max;
+        const bool has_min_p = rp.min_p > 0.0f;
+        const float log_min_p = has_min_p ? sycl::log(rp.min_p) : -std::numeric_limits<float>::infinity();
+        const uint64_t rng_key = rp.rng_key;
+        const uint64_t rng_pos = rp.rng_pos;
+        float best_v = -std::numeric_limits<float>::infinity();
+        int32_t best_id = -1;
+        for (int col = col0 + tid; col < col_end; col += kWG) {
+          const float x = load_logit<RoundBf16>(logits[row_base + size_t(col)]);
+          if (!sycl::isfinite(x)) continue;
+          const float dx = (x - rmax) * inv_t;
+          if (has_min_p && dx < log_min_p) continue;
+          const int32_t gid = col_base + col;
+          const float s = dx + gpu_gumbel(rng_key, rng_pos, gid);
+          if (sycl::isnan(s)) continue;
+          if (best_id < 0 || s > best_v || (s == best_v && gid < best_id)) {
+            best_v = s;
+            best_id = gid;
+          }
+        }
+        s_val[tid] = best_v;
+        s_id[tid] = best_id;
+        sycl::group_barrier(it.get_group());
+        for (int off = kWG >> 1; off > 0; off >>= 1) {
+          if (tid < off) {
+            const float ov = s_val[tid + off];
+            const int32_t oid = s_id[tid + off];
+            if (oid >= 0 && (s_id[tid] < 0 || ov > s_val[tid] || (ov == s_val[tid] && oid < s_id[tid]))) {
+              s_val[tid] = ov;
+              s_id[tid] = oid;
+            }
+          }
+          sycl::group_barrier(it.get_group());
+        }
+        if (tid == 0) {
+          const size_t pidx = size_t(r) * size_t(kPartWGs) + size_t(c);
+          part_max[pidx] = s_val[0];
+          part_id[pidx] = s_id[0];
+        }
+      });
+    });
+    q.parallel_for(sycl::nd_range<1>(size_t(rows) * kPartWGs, kPartWGs), [=](sycl::nd_item<1> it) {
+      const int r = int(it.get_group_linear_id());
+      const int tid = int(it.get_local_linear_id());
+      if (tid != 0) return;
+      if (!is_direct_gumbel(bp.p[r])) {
+        rmax_out[r] = RowMaxOut{-std::numeric_limits<float>::infinity(), -1};
+        return;
+      }
+      const size_t pbase = size_t(r) * size_t(kPartWGs);
+      float best_v = -std::numeric_limits<float>::infinity();
+      int32_t best_id = -1;
+      for (int p = 0; p < kPartWGs; ++p) {
+        const float v = part_max[pbase + size_t(p)];
+        const int32_t id = part_id[pbase + size_t(p)];
+        if (id >= 0 && (best_id < 0 || v > best_v || (v == best_v && id < best_id))) {
+          best_v = v;
+          best_id = id;
+        }
+      }
+      rmax_out[r] = RowMaxOut{best_v, best_id};
+    });
   }
 
   // Phase 0 (only when caller does not supply precomputed row_maxes/greedy_picks):
@@ -227,7 +315,7 @@ struct TpGpuSampler {
         const int c = g % kPartWGs;
         const int tid = int(it.get_local_linear_id());
         const RowParam rp = bp.p[r];
-        if (rp.inv_t <= 0.0f) return;
+        if (rp.inv_t <= 0.0f || is_direct_gumbel(rp)) return;
         l_cnt[tid] = 0u;
         l_mass[tid] = 0.0f;
         sycl::group_barrier(it.get_group());
@@ -287,7 +375,7 @@ struct TpGpuSampler {
       const int r = int(it.get_group_linear_id());
       const int tid = int(it.get_local_linear_id());
       const RowParam rp = bp.p[r];
-      if (rp.inv_t <= 0.0f) {
+      if (rp.inv_t <= 0.0f || is_direct_gumbel(rp)) {
         stage[r].hist_cnt[tid] = 0u;
         stage[r].hist_mass[tid] = 0.0f;
         if (tid == 0) stage[r].cand_count = 0u;
@@ -479,7 +567,9 @@ struct TpGpuSampler {
 
     BatchParams bp{};
     std::array<int32_t, kMaxRows> staged_out{};
-    bool any_stochastic = false;
+    std::array<bool, kMaxRows> row_done{};
+    bool any_direct_gumbel = false;
+    bool any_hist = false;
     for (int r = 0; r < rows; ++r) {
       auto &rp = bp.p[r];
       rp.row_max = row_maxes[r];
@@ -489,8 +579,10 @@ struct TpGpuSampler {
       if (reqs[r].temperature <= 0.0f) {
         rp.inv_t = 0.0f;
         staged_out[static_cast<size_t>(r)] = rp.greedy;
+        row_done[static_cast<size_t>(r)] = true;
       } else {
         rp.inv_t = 1.0f / reqs[r].temperature;
+        if (!std::isfinite(rp.inv_t)) return false;
         rp.top_p = reqs[r].top_p;
         rp.min_p = reqs[r].min_p;
         rp.top_k = reqs[r].top_k;
@@ -499,13 +591,52 @@ struct TpGpuSampler {
         rp.coupled = reqs[r].coupled ? 1 : 0;
         rp.floor_x = rp.min_p > 0.0f ? (rp.row_max * rp.inv_t + std::log(rp.min_p))
                                      : -std::numeric_limits<float>::infinity();
-        any_stochastic = true;
+        if (rp.min_p > 0.0f && !std::isfinite(rp.floor_x)) return false;
+        if (is_direct_gumbel(rp)) {
+          any_direct_gumbel = true;
+        } else {
+          any_hist = true;
+        }
       }
     }
-    if (!any_stochastic) {
+    if (!any_direct_gumbel && !any_hist) {
       for (int r = 0; r < rows; ++r)
         out[r] = staged_out[static_cast<size_t>(r)];
       return true;
+    }
+
+    // Fast path for unfiltered / min_p-only coupled Gumbel-max rows (e.g. OpenAI/Hy4.1 default top_p=1.0, top_k=0):
+    // 1 single-pass on-device reduction + 8 B D2H/card/row, bypassing histogram & CPU fallback completely.
+    if (any_direct_gumbel) {
+      for (int c = 0; c < C; ++c) {
+        const size_t uc = static_cast<size_t>(c);
+        auto &q = *qs[uc];
+        launch_gumbel_argmax<RoundBf16>(q, shard_logits[uc], rows, vpc, c * vpc, bp,
+                                        d_part_max[uc], d_part_id[uc], d_rmax[uc]);
+        q.memcpy(h_rmax[uc], d_rmax[uc], static_cast<size_t>(rows) * sizeof(RowMaxOut));
+      }
+      for (int c = 0; c < C; ++c)
+        qs[static_cast<size_t>(c)]->wait_and_throw();
+      for (int r = 0; r < rows; ++r) {
+        if (!is_direct_gumbel(bp.p[r])) continue;
+        float bv = -std::numeric_limits<float>::infinity();
+        int32_t bid = -1;
+        for (int c = 0; c < C; ++c) {
+          const RowMaxOut m = h_rmax[static_cast<size_t>(c)][r];
+          if (m.id >= 0 && !std::isnan(m.val) && (bid < 0 || m.val > bv || (m.val == bv && m.id < bid))) {
+            bv = m.val;
+            bid = m.id;
+          }
+        }
+        if (bid < 0) return false;
+        staged_out[static_cast<size_t>(r)] = bid;
+        row_done[static_cast<size_t>(r)] = true;
+      }
+      if (!any_hist) {
+        for (int r = 0; r < rows; ++r)
+          out[r] = staged_out[static_cast<size_t>(r)];
+        return true;
+      }
     }
 
     // Phase 1: 256-bin register-tail histogram + inline gather into ONE contiguous RowStage D2H memcpy per card.
@@ -614,13 +745,12 @@ struct TpGpuSampler {
 
     BatchBcut bcut{};
     std::array<float, kMaxRows> z_full{};
-    std::array<bool, kMaxRows> row_done{};
     bool need_phase2 = false;
     uint32_t max_selected = 0u;
     for (int r = 0; r < rows; ++r) {
       bcut.b[r] = -1;
       const auto &rp = bp.p[r];
-      if (rp.inv_t <= 0.0f) {
+      if (row_done[static_cast<size_t>(r)] || rp.inv_t <= 0.0f) {
         row_done[static_cast<size_t>(r)] = true;
         z_full[static_cast<size_t>(r)] = 0.0f;
         continue;
@@ -725,6 +855,39 @@ struct TpGpuSampler {
   // Sample arbitrary `rows >= 1` (chunks automatically when rows > max_rows).
   // `row_maxes` and `greedy_picks` are optional: pass nullptr to compute them on-device via Phase 0.
   // Never mutates `out` unless every row succeeds.
+  // Exact host reference matching launch_gumbel_argmax (for CPU unit tests & parity checks).
+  static bool direct_gumbel_cpu_ref(const float *logits, int64_t vocab,
+                                    const core::StepModel::GpuSampleReq &req, int32_t &out_tok) {
+    if (req.temperature <= 0.0f || !req.coupled || req.top_p < 1.0f || req.top_k > 0 || vocab <= 0)
+      return false;
+    const float inv_t = 1.0f / req.temperature;
+    if (!std::isfinite(inv_t)) return false;
+    float rmax = -std::numeric_limits<float>::infinity();
+    for (int64_t i = 0; i < vocab; ++i)
+      if (std::isfinite(logits[i]) && logits[i] > rmax) rmax = logits[i];
+    if (!std::isfinite(rmax)) return false;
+    const bool has_min_p = req.min_p > 0.0f;
+    const float log_min_p = has_min_p ? std::log(req.min_p) : -std::numeric_limits<float>::infinity();
+    float best_v = -std::numeric_limits<float>::infinity();
+    int32_t best_id = -1;
+    for (int64_t i = 0; i < vocab; ++i) {
+      const float x = logits[i];
+      if (!std::isfinite(x)) continue;
+      const float dx = (x - rmax) * inv_t;
+      if (has_min_p && dx < log_min_p) continue;
+      const int32_t gid = static_cast<int32_t>(i);
+      const float s = dx + util::gumbel(req.rng_key, req.rng_pos, gid);
+      if (std::isnan(s)) continue;
+      if (best_id < 0 || s > best_v || (s == best_v && gid < best_id)) {
+        best_v = s;
+        best_id = gid;
+      }
+    }
+    if (best_id < 0) return false;
+    out_tok = best_id;
+    return true;
+  }
+
   bool sample(const std::vector<const float *> &shard_logits, int vpc, int rows,
               const core::StepModel::GpuSampleReq *reqs, const float *row_maxes,
               const int32_t *greedy_picks, int32_t *out, bool round_bf16 = false) {
