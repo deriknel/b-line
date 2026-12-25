@@ -140,6 +140,7 @@ endif()
 # headers (validate, the RTN bake's layout, the TP2 plan / budget), the PLE layout, the QAT NVFP4 quantiser, resident PLE rows
 xenithium_test(qwen4-host LIBS xenithium_model xenithium_serve)
 target_compile_definitions(xenithium-test-qwen4-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(qwen38-rowguard-host)
 # Qwen4 prompts tokenized span by span = the reference encoder (encoding_qwen4.py + tiktoken) id for id, every
 # renderer (built-in, checkpoint Jinja, a Jinja with an operator system note); --effort-raise (high / unset -> xhigh)
 xenithium_test(qwen4-segments-host LIBS xenithium_model xenithium_serve xenithium_text)

@@ -4,6 +4,7 @@
 #include "xenithium/arch/common/gpu_sample.hpp"
 #include "xenithium/arch/qwen38/decode_profile.hpp"
 #include "xenithium/arch/qwen38/decode_tuning.hpp"
+#include "xenithium/arch/qwen38/tail_guard.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -3844,8 +3845,21 @@ std::vector<std::vector<int32_t>> Model::dflash_after_commit(const std::vector<i
       }
     }
   };
-  run(drafting, dmax);
-  run(plain, 0);
+  std::vector<int64_t> seg_p0(static_cast<size_t>(ns));
+  for (int i = 0; i < ns; ++i) seg_p0[static_cast<size_t>(i)] = segs[static_cast<size_t>(i)].ctx_p0;
+  auto run_checked = [&](const std::vector<int> &grp, int d) {
+    xenithium::arch::qwen38::dispatch_tail_guarded(
+        batch_code_, cap_, rows, seg_p0, grp,
+        [&](const std::vector<int> &sub, bool split, int width, size_t short_n, int64_t remaining) {
+          if (split) {
+            std::fprintf(stderr, "qwen38: tail guard split rows=%d group=%zu short=%zu remaining=%lld\n",
+                         width, grp.size(), short_n, static_cast<long long>(remaining));
+          }
+          run(sub, d);
+        });
+  };
+  run_checked(drafting, dmax);
+  run_checked(plain, 0);
   return out;
 }
 
