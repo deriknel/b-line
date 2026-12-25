@@ -263,21 +263,75 @@ float bf16_to_f32(uint16_t h) {
   return f;
 }
 
-void decode_engram_row_bf16(const uint8_t row100[100], uint32_t mode, uint16_t out96_bf16[96]) {
-  const float scale_f32 = read_f32_le(row100 + 96);
+static constexpr float kNf4Lut[16] = {
+    -1.0f,        -0.69619280f, -0.52507305f, -0.39491749f,
+    -0.28444138f, -0.18477343f, -0.09105004f,  0.0f,
+     0.07958030f,  0.16093020f,  0.24611230f,  0.33791524f,
+     0.44070983f,  0.56261700f,  0.72295684f,  1.0f,
+};
+
+void encode_engram_row_nf4_g32(const uint16_t in96_bf16[96], uint8_t out54[54]) {
+  for (int g = 0; g < 3; ++g) {
+    float vals[32];
+    float amax = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+      vals[i] = bf16_to_f32(in96_bf16[g * 32 + i]);
+      const float af = std::fabs(vals[i]);
+      if (af > amax) amax = af;
+    }
+    const uint16_t sc_h = f32_to_bf16_rne(amax);
+    const float sc = bf16_to_f32(sc_h);
+    const float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+    out54[48 + g * 2 + 0] = static_cast<uint8_t>(sc_h & 0xFFu);
+    out54[48 + g * 2 + 1] = static_cast<uint8_t>((sc_h >> 8) & 0xFFu);
+    for (int i = 0; i < 32; i += 2) {
+      auto q_nf4 = [](float x) -> uint8_t {
+        uint8_t best = 7u;
+        float bd = std::fabs(x - kNf4Lut[7]);
+        for (uint8_t idx = 0; idx < 16u; ++idx) {
+          const float d = std::fabs(x - kNf4Lut[idx]);
+          if (d < bd) { bd = d; best = idx; }
+        }
+        return best;
+      };
+      const uint8_t lo = (sc > 0.0f) ? q_nf4(vals[i + 0] * inv) : 7u;
+      const uint8_t hi = (sc > 0.0f) ? q_nf4(vals[i + 1] * inv) : 7u;
+      out54[g * 16 + (i >> 1)] = static_cast<uint8_t>((lo & 0x0Fu) | ((hi & 0x0Fu) << 4));
+    }
+  }
+}
+
+void decode_engram_row_bf16(const uint8_t *row, uint32_t mode, uint16_t out96_bf16[96]) {
+  if (mode == 3) {
+    // mode == 3: NF4_G32 (54 B/row: 48 B packed nibbles + 3x2 B LE bf16 group scales)
+    for (int g = 0; g < 3; ++g) {
+      const uint16_t sc_h = static_cast<uint16_t>(row[48 + g * 2 + 0]) |
+                            (static_cast<uint16_t>(row[48 + g * 2 + 1]) << 8);
+      const float sc = bf16_to_f32(sc_h);
+      const uint8_t *pk = row + g * 16;
+      uint16_t *dst = out96_bf16 + g * 32;
+      for (int i = 0; i < 16; ++i) {
+        const uint8_t b = pk[i];
+        dst[2 * i + 0] = f32_to_bf16_rne(kNf4Lut[b & 0x0Fu] * sc);
+        dst[2 * i + 1] = f32_to_bf16_rne(kNf4Lut[(b >> 4) & 0x0Fu] * sc);
+      }
+    }
+    return;
+  }
+  const float scale_f32 = read_f32_le(row + 96);
   if (mode == 1) {
     // Bit-exact match to upstream `_fp8_round_trip`:
     //   q.to(bf16) * scale.to(bf16) -> bf16
     const float *tab = fp8_e4m3fn_table();
     const float scale_bf16 = bf16_to_f32(f32_to_bf16_rne(scale_f32));
     for (int i = 0; i < 96; ++i) {
-      const float q_bf16 = bf16_to_f32(f32_to_bf16_rne(tab[row100[i]]));
+      const float q_bf16 = bf16_to_f32(f32_to_bf16_rne(tab[row[i]]));
       out96_bf16[i] = f32_to_bf16_rne(q_bf16 * scale_bf16);
     }
   } else {
     // mode == 2: symmetric int8
     for (int i = 0; i < 96; ++i) {
-      const float q = static_cast<float>(static_cast<int8_t>(row100[i]));
+      const float q = static_cast<float>(static_cast<int8_t>(row[i]));
       out96_bf16[i] = f32_to_bf16_rne(q * scale_f32);
     }
   }
@@ -391,7 +445,8 @@ void EngramLayerReader::open(const std::string &bin_path, const std::string &lut
     const uint64_t n_rows = read_u64_le(hdr + 20);
     const uint32_t hdim = read_u32_le(hdr + 28);
     const uint32_t rbytes = read_u32_le(hdr + 32);
-    if (ver != 1 || (mode != 1 && mode != 2) || hdim != 96 || rbytes != 100) {
+    const bool valid_mode = ((mode == 1 || mode == 2) && rbytes == 100) || (mode == 3 && rbytes == 54);
+    if (ver != 1 || !valid_mode || hdim != 96) {
       throw std::runtime_error("hy41::EngramLayerReader: unsupported header fields in " + bin_path);
     }
     if (layer_idx_expected >= 0 && static_cast<int>(lid) != layer_idx_expected) {
@@ -467,6 +522,7 @@ void EngramLayerReader::hash_token(int32_t tok_t, int32_t tok_tm1, int32_t tok_t
 
 void EngramLayerReader::lookup_row_range_bf16(const int64_t *flat_indices, int i0, int i1, uint16_t *out_bf16) const {
   if (i0 >= i1) return;
+  const size_t rb = static_cast<size_t>(row_bytes_);
   if (backend_ == EngramBackend::mmap && mm_ != nullptr) {
     const uint8_t *base = static_cast<const uint8_t *>(mm_);
     for (int i = i0; i < i1; ++i) {
@@ -474,7 +530,7 @@ void EngramLayerReader::lookup_row_range_bf16(const int64_t *flat_indices, int i
       if (r < 0 || static_cast<uint64_t>(r) >= n_rows_) {
         throw std::out_of_range("hy41::EngramLayerReader: mmap row index OOB");
       }
-      decode_engram_row_bf16(base + kHeaderSize + static_cast<size_t>(r) * 100u, mode_, out_bf16 + static_cast<size_t>(i) * 96u);
+      decode_engram_row_bf16(base + kHeaderSize + static_cast<size_t>(r) * rb, mode_, out_bf16 + static_cast<size_t>(i) * 96u);
     }
     return;
   }
@@ -484,9 +540,9 @@ void EngramLayerReader::lookup_row_range_bf16(const int64_t *flat_indices, int i
     if (r < 0 || static_cast<uint64_t>(r) >= n_rows_) {
       throw std::out_of_range("hy41::EngramLayerReader: pread row index OOB");
     }
-    const off_t off = static_cast<off_t>(kHeaderSize + static_cast<uint64_t>(r) * 100u);
-    const ssize_t got = ::pread(fd_, row, 100, off);
-    if (got != 100) throw std::runtime_error("hy41::EngramLayerReader: short pread");
+    const off_t off = static_cast<off_t>(kHeaderSize + static_cast<uint64_t>(r) * static_cast<uint64_t>(rb));
+    const ssize_t got = ::pread(fd_, row, rb, off);
+    if (got != static_cast<ssize_t>(rb)) throw std::runtime_error("hy41::EngramLayerReader: short pread");
     decode_engram_row_bf16(row, mode_, out_bf16 + static_cast<size_t>(i) * 96u);
   }
 }

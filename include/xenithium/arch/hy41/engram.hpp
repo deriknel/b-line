@@ -15,9 +15,12 @@ float fp8_e4m3fn_to_f32(uint8_t b);
 uint16_t f32_to_bf16_rne(float f);
 float bf16_to_f32(uint16_t h);
 
-// Decode a single 100-byte HY41ENG1 row (96 B fp8_e4m3fn or int8 payload + 4 B little-endian f32 scale)
-// into 96 bf16 values. Matches upstream `_fp8_round_trip` bit-for-bit when mode == 1 (fp8_e4m3).
-void decode_engram_row_bf16(const uint8_t row100[100], uint32_t mode, uint16_t out96_bf16[96]);
+// Decode a single HY41ENG1 row into 96 bf16 values:
+//   mode == 1 (100 B): 96 B fp8_e4m3fn + 4 B LE f32 scale (bit-exact match to upstream `_fp8_round_trip`)
+//   mode == 2 (100 B): 96 B int8 + 4 B LE f32 scale
+//   mode == 3 ( 54 B): NF4_G32 = 48 B packed nibbles (lo=even, hi=odd) + 3x2 B LE bf16 scales (3 groups of 32)
+void decode_engram_row_bf16(const uint8_t *row, uint32_t mode, uint16_t out96_bf16[96]);
+void encode_engram_row_nf4_g32(const uint16_t in96_bf16[96], uint8_t out54[54]);
 
 class EngramLayerReader {
  public:
@@ -36,7 +39,8 @@ class EngramLayerReader {
 
   bool is_open() const { return fd_ >= 0; }
   int layer_idx() const { return layer_idx_; }
-  uint32_t mode() const { return mode_; }  // 1 = fp8_e4m3 (bit-exact), 2 = int8
+  uint32_t mode() const { return mode_; }  // 1 = fp8_e4m3 (100B), 2 = int8 (100B), 3 = nf4_g32 (54B)
+  int row_bytes() const { return row_bytes_; }
   uint64_t n_rows() const { return n_rows_; }
   int head_dim() const { return head_dim_; }
   int num_heads() const { return static_cast<int>(head_vocab_sizes_.size()); }

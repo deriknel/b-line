@@ -5,6 +5,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -13,6 +16,7 @@
 #include <vector>
 
 #include "xenithium/arch/hy41/hy41_dfly21.hpp"
+#include "xenithium/arch/hy41/engram.hpp"
 
 using namespace xenithium::arch::hy41;
 
@@ -241,8 +245,73 @@ static int run_golden_suite(const std::string &pack_dir, const std::string &gold
   return 0;
 }
 
+
+static int test_shared_lm_head_guard() {
+  namespace fs = std::filesystem;
+  const fs::path tmpdir = fs::temp_directory_path() / ("hy41_dfly_share_test_" + std::to_string(::getpid()));
+  fs::create_directories(tmpdir);
+
+  // Build synthetic FP8 block-128 lm_head [128, 128] + matching BF16 ref rows
+  const int V = 128, H = 128;
+  std::vector<uint8_t> fp8_w(static_cast<size_t>(V) * H);
+  std::vector<uint16_t> fp8_sc(1, 0x3F80u);  // BF16 1.0
+  std::vector<uint16_t> ref_bf16(static_cast<size_t>(V) * H);
+  std::vector<uint16_t> bad_bf16(static_cast<size_t>(V) * H);
+  for (int r = 0; r < V; ++r) {
+    for (int c = 0; c < H; ++c) {
+      // Non-zero clean E4M3FN byte codes (exp=7..8, mant=0..7, alternating signs)
+      const uint8_t code = static_cast<uint8_t>((((r + c) & 1) << 7) | (7u << 3) | ((r * 3 + c) & 7u));
+      fp8_w[static_cast<size_t>(r) * H + c] = code;
+      const float val = fp8_e4m3fn_to_f32(code);
+      ref_bf16[static_cast<size_t>(r) * H + c] = f32_to_bf16_rne(val);
+      bad_bf16[static_cast<size_t>(r) * H + c] = f32_to_bf16_rne(-val);  // opposite sign -> cos = -1.0!
+    }
+  }
+
+  // Write minimal safetensors file containing lm_head.weight + lm_head.weight_scale
+  const std::string st_p = (tmpdir / "dfly21.safetensors").string();
+  const std::string cfg_p = (tmpdir / "dfly_config.json").string();
+  {
+    const std::string hdr =
+        "{\"model.dfly_layers.lm_head.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[128,128],\"data_offsets\":[0,16384]},"
+        "\"model.dfly_layers.lm_head.weight_scale\":{\"dtype\":\"BF16\",\"shape\":[1,1],\"data_offsets\":[16384,16386]}}";
+    const uint64_t hlen = hdr.size();
+    std::ofstream sf(st_p, std::ios::binary);
+    sf.write(reinterpret_cast<const char *>(&hlen), 8);
+    sf.write(hdr.data(), static_cast<std::streamsize>(hlen));
+    sf.write(reinterpret_cast<const char *>(fp8_w.data()), static_cast<std::streamsize>(fp8_w.size()));
+    sf.write(reinterpret_cast<const char *>(fp8_sc.data()), 2);
+  }
+  auto write_cfg = [&](const std::string &src) {
+    std::ofstream cf(cfg_p, std::ios::binary);
+    cf << "{\"dfly_lm_head_provenance\":{\"source\":\"" << src << "\"}}";
+  };
+
+  // Case 1: source=="base" + matching weights -> MUST return true
+  write_cfg("base");
+  CHECK(Hy41Dfly21Drafter::probe_can_share_base_lm_head(tmpdir.string(), ref_bf16.data(), 64, V, H));
+
+  // Case 2: source=="finetuned" + matching weights -> MUST fail closed (false)
+  write_cfg("finetuned");
+  CHECK(!Hy41Dfly21Drafter::probe_can_share_base_lm_head(tmpdir.string(), ref_bf16.data(), 64, V, H));
+
+  // Case 3: source=="base" + mismatched weights (cos=-1.0) -> MUST fail closed (false)
+  write_cfg("base");
+  CHECK(!Hy41Dfly21Drafter::probe_can_share_base_lm_head(tmpdir.string(), bad_bf16.data(), 64, V, H));
+
+  // Case 4: null ref or wrong vocab -> MUST fail closed (false)
+  CHECK(!Hy41Dfly21Drafter::probe_can_share_base_lm_head(tmpdir.string(), nullptr, 64, V, H));
+  CHECK(!Hy41Dfly21Drafter::probe_can_share_base_lm_head(tmpdir.string(), ref_bf16.data(), 64, V + 16, H));
+
+  std::printf("[PASS] DFly2.1 shared lm_head fail-closed guard verified (match=true, finetuned=false, mismatch=false, null/shape=false)\n");
+  std::error_code ec;
+  fs::remove_all(tmpdir, ec);
+  return 0;
+}
+
 int main() {
   if (test_primitives() != 0) return 1;
+  if (test_shared_lm_head_guard() != 0) return 1;
 
   const char *pack = std::getenv("XEN_HY41_DFLY_PACK");
   const char *gold = std::getenv("XEN_HY41_DFLY_GOLDEN");

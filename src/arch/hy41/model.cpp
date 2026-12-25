@@ -74,6 +74,25 @@ size_t matrix_expert_bytes(Hy41MatrixFmt fmt, int rows, int cols, int int4_group
   return static_cast<size_t>(rows) * static_cast<size_t>(cols / 256) * hy41_iq_block_bytes(hy41_to_iq_fmt(fmt));
 }
 
+// Lightweight first-N-row reader for target lm_head.weight (64 rows = 384 KiB, <1 ms) used to verify
+// DFly2.1 Tier-B lm_head aliasing via live cosine >= 0.995 before aliasing Card-0 Q8_G32 VNNI lm_head.
+std::vector<uint16_t> read_lm_head_ref_rows_bf16(const model::Checkpoint &ck, int vocab, int hidden, int max_rows = 64) {
+  std::vector<uint16_t> out;
+  const auto *ti = ck.find("lm_head.weight");
+  if (!ti || ti->dtype_str != "BF16" || ti->shape.size() != 2 || ti->dim(0) != vocab || ti->dim(1) != hidden) return out;
+  const int n_rows = std::min(max_rows, vocab);
+  const size_t nbytes = static_cast<size_t>(n_rows) * static_cast<size_t>(hidden) * 2u;
+  if (n_rows <= 0 || nbytes > ti->bytes) return out;
+  const auto &sh = ck.shards().at(ti->shard);
+  std::ifstream in(sh.path, std::ios::binary);
+  if (!in) return out;
+  out.resize(static_cast<size_t>(n_rows) * static_cast<size_t>(hidden));
+  in.seekg(static_cast<std::streamoff>(ti->offset), std::ios::beg);
+  in.read(reinterpret_cast<char *>(out.data()), static_cast<std::streamsize>(nbytes));
+  if (!in) out.clear();
+  return out;
+}
+
 int auto_hot_experts_per_layer(const Config &cfg, int tp, int slots, int max_ctx, int kv_mode,
                                size_t card_vram_bytes, double extra_reserve_gib, bool use_dense_i8,
                                const Hy41PackSummary &pack_fmts, int swa_ring_cap, int mr_batch = 512) {
@@ -637,8 +656,24 @@ struct Model::Impl {
     if (opt.drafter_enabled) {
       dfly_path = resolve_dfly_dir(opt.model_dir, opt.drafter_dir);
     }
+    // Open checkpoint index first so we know whether this is Wave 1 INT4-Main or Wave 2 pure-VRAM IQ
+    // AND can verify Tier-B shared target lm_head eligibility before hot-expert VRAM planning!
+    const auto ck = model::Checkpoint::open(opt.model_dir);
+
     const bool dfly_gpu = !dfly_path.empty() && !opt.drafter_cpu && !env_flag_on("XEN_HY41_DFLY_CPU", false);
-    const double dfly_gib = dfly_gpu ? (opt.drafter_int4 ? 0.95 : 1.35) : 0.0;  // card 0; vision tower lives on last card
+    std::vector<uint16_t> lm_head_ref_rows;
+    bool can_share_dfly_lm = false;
+    if (dfly_gpu && tp == 1 && use_dense_i8 && (cfg.vocab % 16) == 0 && (cfg.hidden % 128) == 0) {
+      lm_head_ref_rows = read_lm_head_ref_rows_bf16(ck, cfg.vocab, cfg.hidden, 64);
+      if (!lm_head_ref_rows.empty()) {
+        can_share_dfly_lm = Hy41Dfly21Drafter::probe_can_share_base_lm_head(
+            dfly_path, lm_head_ref_rows.data(), static_cast<int>(lm_head_ref_rows.size() / static_cast<size_t>(cfg.hidden)),
+            cfg.vocab, cfg.hidden);
+      }
+    }
+    const double dfly_gib =
+        !dfly_gpu ? 0.0
+                  : (opt.drafter_int4 ? (can_share_dfly_lm ? 0.56 : 0.76) : (can_share_dfly_lm ? 0.96 : 1.35));
     const char *v2_env_plan = std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2");
     const bool is_l0_v1_plan = (v2_env_plan != nullptr && std::string_view(v2_env_plan) == "0");
     const bool plan_tp1_graphs = (tp == 1) && opt.graphs && !is_l0_v1_plan && env_flag_on("XEN_HY41_GRAPHS", true);
@@ -646,9 +681,6 @@ struct Model::Impl {
     const double total_reserve_gib =
         opt.reserve_vram_gib + graphs_gib +
         (tp > 1 ? std::max(dfly_gib, opt.vision_vram_gib) : dfly_gib + opt.vision_vram_gib);
-
-    // Open checkpoint index first so we know whether this is Wave 1 INT4-Main or Wave 2 pure-VRAM IQ!
-    const auto ck = model::Checkpoint::open(opt.model_dir);
     const auto pack_fmts = detect_hy41_pack_summary(ck, cfg.layers, cfg.first_k_dense_replace, cfg.n_routed_experts, cfg.moe_hidden, cfg.moe_intermediate);
 
     bool any_integrated = false;
@@ -1053,7 +1085,21 @@ struct Model::Impl {
 
     // Load DFly2.1 5-layer KV/Index-shared speculative drafter if enabled & present
     if (!dfly_path.empty()) {
-      dfly21 = std::make_unique<Hy41Dfly21Drafter>(dfly_gpu ? qs[0] : nullptr, dfly_path, !dfly_gpu, 16, opt.drafter_int4);
+      Dfly21SharedLmHead shared_lm{};
+      const Dfly21SharedLmHead *shared_lm_ptr = nullptr;
+      if (dfly_gpu && tp == 1 && !cw[0].lm_head_sharded && cw[0].lm_head_vpc == cfg.vocab &&
+          cw[0].lm_head_w.fmt == DenseFmt::q8_g32 && cw[0].lm_head_w.vnni &&
+          cw[0].lm_head_w.i8_w != nullptr && cw[0].lm_head_w.i8_sc != nullptr && !lm_head_ref_rows.empty()) {
+        shared_lm.d_vnni_w = cw[0].lm_head_w.i8_w;
+        shared_lm.d_vnni_sc_u16 = reinterpret_cast<const uint16_t *>(cw[0].lm_head_w.i8_sc);
+        shared_lm.vocab = cfg.vocab;
+        shared_lm.hidden = cfg.hidden;
+        shared_lm.h_ref_rows_bf16 = lm_head_ref_rows.data();
+        shared_lm.h_ref_n_rows = static_cast<int>(lm_head_ref_rows.size() / static_cast<size_t>(cfg.hidden));
+        shared_lm_ptr = &shared_lm;
+      }
+      dfly21 = std::make_unique<Hy41Dfly21Drafter>(dfly_gpu ? qs[0] : nullptr, dfly_path, !dfly_gpu, 16,
+                                                   opt.drafter_int4, shared_lm_ptr);
       if (!dfly21->stats().cpu_mode) {
         const int rcap = (opt.slots > 8) ? 1024 : Hy41Dfly21Drafter::kDefaultRingCap;
         dfly21->init_gpu_kv_ring(opt.slots, rcap);
@@ -1063,8 +1109,9 @@ struct Model::Impl {
       }
       const auto &dst = dfly21->stats();
       std::fprintf(stderr,
-                   "hy41: DFly2.1 drafter loaded (%s, mode=%s, ring=%d, depth=%d, cut=%.3f, adaptive_cut=%.3f, GPU=%.2f GiB, host=%.2f GiB, %.2fs)\n",
+                   "hy41: DFly2.1 drafter loaded (%s, mode=%s%s, ring=%d, depth=%d, cut=%.3f, adaptive_cut=%.3f, GPU=%.2f GiB, host=%.2f GiB, %.2fs)\n",
                    dfly_path.c_str(), dst.cpu_mode ? "CPU (0 VRAM)" : "GPU XMX-Q8+INT4+Ring",
+                   dst.shared_lm_head ? "+SharedLM" : "",
                    dfly21->gpu_kv_ring_cap(),
                    opt.drafter_depth, opt.drafter_cut, opt.drafter_adaptive_cut,
                    static_cast<double>(dst.gpu_bytes) / 1073741824.0,

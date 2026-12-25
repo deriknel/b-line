@@ -2021,6 +2021,8 @@ struct Bf16Linear {
   bf16 *d_w = nullptr;
   int8_t *d_vnni_w = nullptr;
   bf16 *d_vnni_sc = nullptr;
+  uint32_t *d_i4_pk = nullptr;
+  bf16 *d_i4_sc = nullptr;
   std::vector<uint16_t> h_w;
 };
 
@@ -2035,6 +2037,7 @@ struct DflyLayerWeights {
 
   Bf16Linear q_a_proj, kv_a_proj, kv_b_proj;
   bf16 *d_wkc_t = nullptr;  // pre-transposed [H, kv_lora, qk_nope] BF16 for 100% coalesced multi-row absorb_q!
+  bf16 *d_wvc = nullptr;    // compact W_vc [H, v_dim, kv_lora] BF16 (drops duplicate 30 MiB W_kc on GPU!)
   Fp8Linear q_b_proj, linear_gate, o_proj;
   Fp8Linear mlp_gate, mlp_up, mlp_down;
 };
@@ -2406,8 +2409,56 @@ struct Hy41Dfly21Drafter::Impl {
     gpu_q->wait();
   }
 
+  void pack_and_upload_int4_soa16_from_bf16(int N, int K, const uint16_t *w_bf16,
+                                            uint32_t *&d_pk, bf16 *&d_sc) {
+    const int n_tiles = N / 16;
+    const int n_grp = K / 128;
+    std::vector<uint32_t> pk_soa(static_cast<size_t>(n_tiles) * static_cast<size_t>(n_grp) * 256u, 0u);
+    std::vector<uint16_t> sc_soa(static_cast<size_t>(n_tiles) * static_cast<size_t>(n_grp) * 16u, 0u);
+    cpu_parallel_for(n_tiles, threads, [&](int t0, int t1) {
+      for (int tile = t0; tile < t1; ++tile) {
+        for (int g = 0; g < n_grp; ++g) {
+          uint32_t *gp = pk_soa.data() + (static_cast<size_t>(tile) * static_cast<size_t>(n_grp) + static_cast<size_t>(g)) * 256u;
+          uint16_t *sp = sc_soa.data() + (static_cast<size_t>(tile) * static_cast<size_t>(n_grp) + static_cast<size_t>(g)) * 16u;
+          for (int lane = 0; lane < 16; ++lane) {
+            const int r = tile * 16 + lane;
+            const uint16_t *src = w_bf16 + static_cast<size_t>(r) * static_cast<size_t>(K) + static_cast<size_t>(g) * 128u;
+            float vals[128];
+            float am = 0.0f;
+            for (int i = 0; i < 128; ++i) {
+              const float fv = bf16_bits_to_f32(src[i]);
+              vals[i] = fv;
+              const float af = std::fabs(fv);
+              if (af > am) am = af;
+            }
+            const float sv = (am > 1e-12f) ? (am / 7.0f) : 1.0f;
+            const uint16_t sb = dfly_f32_to_bf16_rne(sv);
+            sp[lane] = sb;
+            const float inv = (am > 1e-12f) ? (1.0f / bf16_bits_to_f32(sb)) : 0.0f;
+            for (int u = 0; u < 16; ++u) {
+              uint32_t packed = 0u;
+              for (int b = 0; b < 8; ++b) {
+                int iv = static_cast<int>(std::lrintf(vals[u * 8 + b] * inv));
+                if (iv > 7) iv = 7;
+                if (iv < -8) iv = -8;
+                packed |= static_cast<uint32_t>(iv + 8) << (b * 4);
+              }
+              gp[u * 16 + lane] = packed;
+            }
+          }
+        }
+      }
+    });
+    d_pk = alloc_gpu<uint32_t>(pk_soa.size());
+    d_sc = alloc_gpu<bf16>(sc_soa.size());
+    gpu_q->memcpy(d_pk, pk_soa.data(), pk_soa.size() * sizeof(uint32_t));
+    gpu_q->memcpy(d_sc, sc_soa.data(), sc_soa.size() * sizeof(uint16_t));
+    gpu_q->wait();
+  }
+
   void load_bf16_lin(const StFile &sf, const std::string &name, int exp_n, int exp_k,
-                     Bf16Linear &dst, bool upload_gpu, bool pack_vnni = false, bool keep_host = false) {
+                     Bf16Linear &dst, bool upload_gpu, bool pack_vnni = false, bool keep_host = false,
+                     bool allow_int4 = false) {
     const auto &e = sf.at(name);
     if (e.shape.size() != 2 || e.shape[0] != exp_n || e.shape[1] != exp_k)
       dfail("BF16 linear shape mismatch for " + name);
@@ -2416,7 +2467,9 @@ struct Hy41Dfly21Drafter::Impl {
     auto u16 = sf.read_bf16_u16(name);
     ++stats.bf16_tensors;
     if (upload_gpu && !stats.cpu_mode) {
-      if (pack_vnni && (exp_n % 16) == 0 && (exp_k % 32) == 0) {
+      if (allow_int4 && use_int4_weights && (exp_n % 16) == 0 && (exp_k % 128) == 0) {
+        pack_and_upload_int4_soa16_from_bf16(exp_n, exp_k, u16.data(), dst.d_i4_pk, dst.d_i4_sc);
+      } else if (pack_vnni && (exp_n % 16) == 0 && (exp_k % 32) == 0) {
         pack_and_upload_q8_vnni_from_bf16(exp_n, exp_k, u16.data(), dst.d_vnni_w, dst.d_vnni_sc);
       } else {
         dst.d_w = alloc_gpu<bf16>(u16.size());
@@ -2831,11 +2884,13 @@ struct Hy41Dfly21Drafter::Impl {
       }
 
       auto lin_fp8 = [&](int m, const Fp8Linear &W, const float *x, float *y, bool stream_l2) {
-        if (W.d_vnni_w) gpu_gemm_q8_vnni_xmx(*gpu_q, m, W.n, W.k, x, W.d_vnni_w, W.d_vnni_sc, y, stream_l2);
+        if (W.d_i4_pk) gpu_gemm_int4_soa16_xmx(*gpu_q, m, W.n, W.k, x, W.d_i4_pk, W.d_i4_sc, y, stream_l2);
+        else if (W.d_vnni_w) gpu_gemm_q8_vnni_xmx(*gpu_q, m, W.n, W.k, x, W.d_vnni_w, W.d_vnni_sc, y, stream_l2);
         else gpu_gemm_fp8_block128(*gpu_q, m, W.n, W.k, x, W.d_q, W.d_sc, d_fp8_lut, y);
       };
       auto lin_bf16 = [&](int m, const Bf16Linear &W, const float *x, float *y, bool stream_l2) {
-        if (W.d_vnni_w) gpu_gemm_q8_vnni_xmx(*gpu_q, m, W.n, W.k, x, W.d_vnni_w, W.d_vnni_sc, y, stream_l2);
+        if (W.d_i4_pk) gpu_gemm_int4_soa16_xmx(*gpu_q, m, W.n, W.k, x, W.d_i4_pk, W.d_i4_sc, y, stream_l2);
+        else if (W.d_vnni_w) gpu_gemm_q8_vnni_xmx(*gpu_q, m, W.n, W.k, x, W.d_vnni_w, W.d_vnni_sc, y, stream_l2);
         else gpu_gemm_bf16(*gpu_q, m, W.n, W.k, x, W.d_w, y);
       };
 
@@ -2854,7 +2909,7 @@ struct Hy41Dfly21Drafter::Impl {
       gpu_absorbed_mla_attn(*gpu_q, B, nh, kvl, qkr, n_sel, cfg.attn_causal, attn_scale, d_q_abs,
                             d_ctx_lat, (ctx.sparse_indices[l] && ctx.n_sel[l] > 0) ? d_sp_idx : nullptr,
                             d_lat_d, L.d_sinks, d_lat_out);
-      gpu_proj_v_gate_fast(*gpu_q, B, nh, qkn, vd, kvl, d_lat_out, L.kv_b_proj.d_w, d_gate, d_attn_o);
+      gpu_proj_v_gate_fast(*gpu_q, B, nh, L.d_wvc ? 0 : qkn, vd, kvl, d_lat_out, L.d_wvc ? L.d_wvc : L.kv_b_proj.d_w, d_gate, d_attn_o);
       lin_fp8(B, L.o_proj, d_attn_o, d_o, true);
       gpu_rmsnorm(*gpu_q, d_o, L.d_post_proj_norm, B, H, cfg.rms_norm_eps, d_on);
       gpu_add_inplace(*gpu_q, static_cast<size_t>(B) * H, d_h, d_on);
@@ -2877,7 +2932,8 @@ struct Hy41Dfly21Drafter::Impl {
     // 3. Final norm + private FP8 lm_head
     gpu_rmsnorm(*gpu_q, d_h, d_final_norm, B, H, cfg.rms_norm_eps, d_hfinal);
     const int lm_rows = want_full_logits ? B : cfg.lc_num_slots;
-    if (lm_head.d_vnni_w) gpu_gemm_q8_vnni_xmx(*gpu_q, lm_rows, V, H, d_hfinal, lm_head.d_vnni_w, lm_head.d_vnni_sc, d_base_logits, true);
+    if (lm_head.d_i4_pk) gpu_gemm_int4_soa16_xmx(*gpu_q, lm_rows, V, H, d_hfinal, lm_head.d_i4_pk, lm_head.d_i4_sc, d_base_logits, true);
+    else if (lm_head.d_vnni_w) gpu_gemm_q8_vnni_xmx(*gpu_q, lm_rows, V, H, d_hfinal, lm_head.d_vnni_w, lm_head.d_vnni_sc, d_base_logits, true);
     else gpu_gemm_fp8_block128(*gpu_q, lm_rows, V, H, d_hfinal, lm_head.d_q, lm_head.d_sc, d_fp8_lut, d_base_logits);
 
     out.h_final.resize(static_cast<size_t>(B) * H);
@@ -2958,7 +3014,8 @@ struct Hy41Dfly21Drafter::Impl {
       else gpu_gemm_fp8_block128(*gpu_q, m, W.n, W.k, x, W.d_q, W.d_sc, d_fp8_lut, y);
     };
     auto lin_bf16 = [&](int m, const Bf16Linear &W, const float *x, float *y, bool stream_l2) {
-      if (W.d_vnni_w) gpu_gemm_q8_vnni_xmx(*gpu_q, m, W.n, W.k, x, W.d_vnni_w, W.d_vnni_sc, y, stream_l2);
+      if (W.d_i4_pk) gpu_gemm_int4_soa16_xmx(*gpu_q, m, W.n, W.k, x, W.d_i4_pk, W.d_i4_sc, y, stream_l2);
+      else if (W.d_vnni_w) gpu_gemm_q8_vnni_xmx(*gpu_q, m, W.n, W.k, x, W.d_vnni_w, W.d_vnni_sc, y, stream_l2);
       else gpu_gemm_bf16(*gpu_q, m, W.n, W.k, x, W.d_w, y);
     };
 
@@ -2984,7 +3041,7 @@ struct Hy41Dfly21Drafter::Impl {
       gpu_absorb_q_fast(*gpu_q, B, nh, qkn, qkr, kvl, d_q, L.d_wkc_t, d_q_abs);
       gpu_absorbed_mla_attn_ring_bf16(*gpu_q, B, nh, kvl, qkr, l, ring_cap, cfg.attn_causal, attn_scale,
                                       d_meta, d_q_abs, d_ring_all, d_lat_d, L.d_sinks, d_ring_part, d_lat_out);
-      gpu_proj_v_gate_fast(*gpu_q, B, nh, qkn, vd, kvl, d_lat_out, L.kv_b_proj.d_w, d_gate, d_attn_o);
+      gpu_proj_v_gate_fast(*gpu_q, B, nh, L.d_wvc ? 0 : qkn, vd, kvl, d_lat_out, L.d_wvc ? L.d_wvc : L.kv_b_proj.d_w, d_gate, d_attn_o);
       lin_fp8(B, L.o_proj, d_attn_o, d_o, true);
       gpu_rmsnorm(*gpu_q, d_o, L.d_post_proj_norm, B, H, cfg.rms_norm_eps, d_on);
       gpu_add_inplace(*gpu_q, static_cast<size_t>(B) * H, d_h, d_on);
@@ -3220,8 +3277,102 @@ struct Hy41Dfly21Drafter::Impl {
 
 // ---- Public Hy41Dfly21Drafter Methods -------------------------------------------------------------------------------
 
+bool Hy41Dfly21Drafter::probe_can_share_base_lm_head(const std::string &pack_dir,
+                                                     const uint16_t *target_ref_rows_bf16,
+                                                     int ref_rows, int vocab, int hidden,
+                                                     double min_cos) {
+  if (!target_ref_rows_bf16 || ref_rows <= 0 || vocab <= 0 || hidden <= 0 || (hidden % 128) != 0) return false;
+  if (const char *e = std::getenv("XEN_HY41_DFLY_SHARE_LM_HEAD");
+      e && *e && (std::string_view(e) == "0" || std::string_view(e) == "off" || std::string_view(e) == "false")) {
+    return false;
+  }
+  try {
+    fs::path p(pack_dir);
+    fs::path st_path = fs::is_directory(p) ? (p / "dfly21.safetensors") : p;
+    fs::path cfg_path = st_path.parent_path() / "dfly_config.json";
+    if (!exists_regular(st_path) || !exists_regular(cfg_path)) return false;
+
+    // 1. Strict provenance guard: dfly_lm_head_provenance.source must equal "base"
+    std::ifstream cf(cfg_path, std::ios::binary);
+    if (!cf) return false;
+    std::string cstr((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
+    json::Value root;
+    std::string jerr;
+    if (!json::parse(cstr, root, &jerr) || !root.is_object()) return false;
+    const json::Value *prov = root.get_object("dfly_lm_head_provenance");
+    if (!prov) return false;
+    const std::string *src = prov->get_string("source");
+    if (!src || *src != "base") return false;
+
+    // 2. Live numerical guard: dequant first N rows of dfly21.safetensors FP8 lm_head and verify cosine >= min_cos
+    const auto sf = StFile::open(st_path);
+    const std::string wname = "model.dfly_layers.lm_head.weight";
+    const std::string sname = "model.dfly_layers.lm_head.weight_scale";
+    auto wit = sf.entries.find(wname);
+    auto sit = sf.entries.find(sname);
+    if (wit == sf.entries.end() || sit == sf.entries.end()) return false;
+    const auto &we = wit->second;
+    const auto &se = sit->second;
+    if (we.dtype != "F8_E4M3" || we.shape.size() != 2 || we.shape[0] != vocab || we.shape[1] != hidden) return false;
+    const int n_rb = (vocab + 127) / 128;
+    const int n_kb = (hidden + 127) / 128;
+    if (se.shape.size() != 2 || se.shape[0] != n_rb || se.shape[1] != n_kb) return false;
+
+    const int n_chk = std::min({ref_rows, vocab, 128});
+    const int sc_rows = (n_chk + 127) / 128;
+    std::ifstream in(st_path, std::ios::binary);
+    if (!in) return false;
+    std::vector<uint8_t> qsub(static_cast<size_t>(n_chk) * static_cast<size_t>(hidden));
+    in.seekg(static_cast<std::streamoff>(sf.data_off + we.off0), std::ios::beg);
+    in.read(reinterpret_cast<char *>(qsub.data()), static_cast<std::streamsize>(qsub.size()));
+    if (!in) return false;
+
+    std::vector<float> ssub(static_cast<size_t>(sc_rows) * static_cast<size_t>(n_kb));
+    const size_t sbpe = (se.dtype == "F32") ? 4u : 2u;
+    std::vector<uint8_t> sraw(ssub.size() * sbpe);
+    in.seekg(static_cast<std::streamoff>(sf.data_off + se.off0), std::ios::beg);
+    in.read(reinterpret_cast<char *>(sraw.data()), static_cast<std::streamsize>(sraw.size()));
+    if (!in) return false;
+    if (se.dtype == "F32") {
+      std::memcpy(ssub.data(), sraw.data(), sraw.size());
+    } else if (se.dtype == "BF16") {
+      const auto *u = reinterpret_cast<const uint16_t *>(sraw.data());
+      for (size_t i = 0; i < ssub.size(); ++i) ssub[i] = bf16_bits_to_f32(u[i]);
+    } else {
+      return false;
+    }
+
+    float lut[256];
+    for (int i = 0; i < 256; ++i) lut[i] = fp8_e4m3fn_decode_inline(static_cast<uint8_t>(i));
+
+    double dot = 0.0, n1 = 0.0, n2 = 0.0;
+    for (int r = 0; r < n_chk; ++r) {
+      const int rb = r / 128;
+      const uint8_t *qr = qsub.data() + static_cast<size_t>(r) * static_cast<size_t>(hidden);
+      const uint16_t *tr = target_ref_rows_bf16 + static_cast<size_t>(r) * static_cast<size_t>(hidden);
+      for (int kb = 0; kb < n_kb; ++kb) {
+        const float sc = ssub[static_cast<size_t>(rb) * static_cast<size_t>(n_kb) + static_cast<size_t>(kb)];
+        const int c0 = kb * 128;
+        for (int i = 0; i < 128; ++i) {
+          const double dv = static_cast<double>(lut[qr[c0 + i]] * sc);
+          const double tv = static_cast<double>(bf16_bits_to_f32(tr[c0 + i]));
+          dot += dv * tv;
+          n1 += dv * dv;
+          n2 += tv * tv;
+        }
+      }
+    }
+    if (n1 <= 1e-12 || n2 <= 1e-12) return false;
+    const double cos = dot / std::sqrt(n1 * n2);
+    return std::isfinite(cos) && cos >= min_cos;
+  } catch (...) {
+    return false;
+  }
+}
+
 Hy41Dfly21Drafter::Hy41Dfly21Drafter(sycl::queue *gpu_q, const std::string &pack_dir,
-                                     bool cpu_mode, int threads, bool int4_weights)
+                                     bool cpu_mode, int threads, bool int4_weights,
+                                     const Dfly21SharedLmHead *shared_lm_head)
     : impl_(std::make_unique<Impl>()) {
   impl_->use_int4_weights = int4_weights;
   const auto t0 = std::chrono::steady_clock::now();
@@ -3260,7 +3411,18 @@ Hy41Dfly21Drafter::Hy41Dfly21Drafter(sycl::queue *gpu_q, const std::string &pack
   impl_->load_f32_vec(sf, pfx + "mtp_fusion.gate", H, impl_->mtp_gate, impl_->d_mtp_gate, true);
   impl_->load_f32_vec(sf, pfx + "mtp_fusion.gate1", H, impl_->mtp_gate1, impl_->d_mtp_gate1, true);
   impl_->load_f32_vec(sf, pfx + "mtp_fusion.gate2", H, impl_->mtp_gate2, impl_->d_mtp_gate2, true);
-  impl_->load_bf16_lin(sf, pfx + "mtp_fusion.eh_proj.weight", H, 2 * H, impl_->mtp_eh_proj, true, /*pack_vnni=*/true, /*keep_host=*/true);
+  const bool squeeze_attn_i4 = int4_weights && []() {
+    const char *e = std::getenv("XEN_HY41_DFLY_SQUEEZE_ATTN_I4");
+    return !e || !*e || (std::string_view(e) != "0" && std::string_view(e) != "off" && std::string_view(e) != "false");
+  }();
+  const bool squeeze_bf16_i4 = int4_weights && []() {
+    const char *e = std::getenv("XEN_HY41_DFLY_SQUEEZE_BF16_I4");
+    return !e || !*e || (std::string_view(e) != "0" && std::string_view(e) != "off" && std::string_view(e) != "false");
+  }();
+  impl_->stats.squeeze_int4 = squeeze_attn_i4;
+
+  impl_->load_bf16_lin(sf, pfx + "mtp_fusion.eh_proj.weight", H, 2 * H, impl_->mtp_eh_proj, true,
+                       /*pack_vnni=*/true, /*keep_host=*/true, /*allow_int4=*/squeeze_bf16_i4);
 
   // 2. 5 Decoder layers
   impl_->layers.resize(static_cast<size_t>(c.num_layers));
@@ -3274,38 +3436,66 @@ Hy41Dfly21Drafter::Hy41Dfly21Drafter(sycl::queue *gpu_q, const std::string &pack
     impl_->load_f32_vec(sf, lp + "self_attn.post_proj_norm.weight", H, L.h_post_proj_norm, L.d_post_proj_norm, true);
     impl_->load_f32_vec(sf, lp + "self_attn.learnable_sink_param", nh, L.h_sinks, L.d_sinks, true);
 
-    impl_->load_bf16_lin(sf, lp + "self_attn.q_a_proj.weight", ql, H, L.q_a_proj, true, /*pack_vnni=*/true);
-    impl_->load_bf16_lin(sf, lp + "self_attn.kv_a_proj_with_mqa.weight", ldim, H, L.kv_a_proj, true, /*pack_vnni=*/true);
-    impl_->load_bf16_lin(sf, lp + "self_attn.kv_b_proj.weight", nh * (qkn + vd), kvl, L.kv_b_proj, true, /*pack_vnni=*/false);
-    if (!cpu_mode) {
-      // Pre-transpose W_kc [nh, qkn, kvl] -> [nh, kvl, qkn] BF16 for 100% coalesced multi-row gpu_absorb_q_fast!
+    impl_->load_bf16_lin(sf, lp + "self_attn.q_a_proj.weight", ql, H, L.q_a_proj, true,
+                         /*pack_vnni=*/true, /*keep_host=*/false, /*allow_int4=*/squeeze_bf16_i4);
+    impl_->load_bf16_lin(sf, lp + "self_attn.kv_a_proj_with_mqa.weight", ldim, H, L.kv_a_proj, true,
+                         /*pack_vnni=*/true, /*keep_host=*/false, /*allow_int4=*/squeeze_bf16_i4);
+    if (cpu_mode) {
+      impl_->load_bf16_lin(sf, lp + "self_attn.kv_b_proj.weight", nh * (qkn + vd), kvl, L.kv_b_proj, false, /*pack_vnni=*/false);
+    } else {
+      // Tier A2 (bit-exact, -30 MiB): single read of kv_b_proj -> split into transposed W_kc (30 MiB) + compact W_vc (40 MiB),
+      // eliminating the duplicate 30 MiB W_kc copy previously uploaded inside full kv_b_proj!
+      const auto &ke = sf.at(lp + "self_attn.kv_b_proj.weight");
+      if (ke.shape.size() != 2 || ke.shape[0] != nh * (qkn + vd) || ke.shape[1] != kvl)
+        dfail("BF16 linear shape mismatch for " + lp + "self_attn.kv_b_proj.weight");
       auto kvb_u16 = sf.read_bf16_u16(lp + "self_attn.kv_b_proj.weight");
+      ++impl_->stats.bf16_tensors;
       std::vector<uint16_t> wkc_t(static_cast<size_t>(nh) * kvl * qkn);
+      std::vector<uint16_t> wvc_c(static_cast<size_t>(nh) * vd * kvl);
       const int kvb_h_stride = (qkn + vd) * kvl;
       for (int hi = 0; hi < nh; ++hi) {
         const uint16_t *src_h = kvb_u16.data() + static_cast<size_t>(hi) * kvb_h_stride;
-        uint16_t *dst_h = wkc_t.data() + static_cast<size_t>(hi) * kvl * qkn;
+        uint16_t *dst_kc = wkc_t.data() + static_cast<size_t>(hi) * kvl * qkn;
         for (int d = 0; d < qkn; ++d) {
           for (int col = 0; col < kvl; ++col) {
-            dst_h[static_cast<size_t>(col) * qkn + d] = src_h[static_cast<size_t>(d) * kvl + col];
+            dst_kc[static_cast<size_t>(col) * qkn + d] = src_h[static_cast<size_t>(d) * kvl + col];
           }
         }
+        uint16_t *dst_vc = wvc_c.data() + static_cast<size_t>(hi) * vd * kvl;
+        std::memcpy(dst_vc, src_h + static_cast<size_t>(qkn) * kvl, static_cast<size_t>(vd) * kvl * sizeof(uint16_t));
       }
       L.d_wkc_t = impl_->alloc_gpu<bf16>(wkc_t.size());
-      impl_->gpu_q->memcpy(L.d_wkc_t, wkc_t.data(), wkc_t.size() * sizeof(uint16_t)).wait();
+      L.d_wvc = impl_->alloc_gpu<bf16>(wvc_c.size());
+      impl_->gpu_q->memcpy(L.d_wkc_t, wkc_t.data(), wkc_t.size() * sizeof(uint16_t));
+      impl_->gpu_q->memcpy(L.d_wvc, wvc_c.data(), wvc_c.size() * sizeof(uint16_t));
+      impl_->gpu_q->wait();
     }
 
-    impl_->load_fp8_lin(sf, lp + "self_attn.q_b_proj", nh * qkd, ql, L.q_b_proj);
-    impl_->load_fp8_lin(sf, lp + "self_attn.linear_gate", nh * vd, H, L.linear_gate);
-    impl_->load_fp8_lin(sf, lp + "self_attn.o_proj", H, nh * vd, L.o_proj);
+    impl_->load_fp8_lin(sf, lp + "self_attn.q_b_proj", nh * qkd, ql, L.q_b_proj, /*allow_int4=*/squeeze_attn_i4);
+    impl_->load_fp8_lin(sf, lp + "self_attn.linear_gate", nh * vd, H, L.linear_gate, /*allow_int4=*/squeeze_attn_i4);
+    impl_->load_fp8_lin(sf, lp + "self_attn.o_proj", H, nh * vd, L.o_proj, /*allow_int4=*/squeeze_attn_i4);
     impl_->load_fp8_lin(sf, lp + "mlp.gate_proj", I, H, L.mlp_gate, /*allow_int4=*/true);
     impl_->load_fp8_lin(sf, lp + "mlp.up_proj", I, H, L.mlp_up, /*allow_int4=*/true);
     impl_->load_fp8_lin(sf, lp + "mlp.down_proj", H, I, L.mlp_down, /*allow_int4=*/true);
   }
 
-  // 3. Final norm + private FP8 lm_head
+  // 3. Final norm + lm_head (Tier B: alias target Card-0 Q8_G32 VNNI lm_head on TP=1 if provenance & 64-row cosine verified!)
   impl_->load_f32_vec(sf, pfx + "final_norm.weight", H, impl_->h_final_norm, impl_->d_final_norm, true);
-  impl_->load_fp8_lin(sf, pfx + "lm_head", V, H, impl_->lm_head, /*allow_int4=*/true);
+  bool did_share_lm = false;
+  if (!cpu_mode && shared_lm_head != nullptr && shared_lm_head->d_vnni_w != nullptr &&
+      shared_lm_head->d_vnni_sc_u16 != nullptr && shared_lm_head->vocab == V && shared_lm_head->hidden == H &&
+      probe_can_share_base_lm_head(pack_dir, shared_lm_head->h_ref_rows_bf16, shared_lm_head->h_ref_n_rows, V, H)) {
+    impl_->lm_head.n = V;
+    impl_->lm_head.k = H;
+    // Non-owning external pointers (NOT pushed to impl_->gpu_ptrs; target CardWeights outlives Hy41Dfly21Drafter!)
+    impl_->lm_head.d_vnni_w = const_cast<int8_t *>(shared_lm_head->d_vnni_w);
+    impl_->lm_head.d_vnni_sc = reinterpret_cast<bf16 *>(const_cast<uint16_t *>(shared_lm_head->d_vnni_sc_u16));
+    impl_->stats.shared_lm_head = true;
+    did_share_lm = true;
+  }
+  if (!did_share_lm) {
+    impl_->load_fp8_lin(sf, pfx + "lm_head", V, H, impl_->lm_head, /*allow_int4=*/true);
+  }
 
   // 4. Logit correction (INT4-g128) + Confidence head (also uploaded to GPU for zero-D2H LC!)
   float *dummy = nullptr;

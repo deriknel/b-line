@@ -76,6 +76,19 @@ struct Dfly21Stats {
   int bf16_tensors = 0;
   bool has_v4_tail = false;
   size_t v4_tail_gpu_bytes = 0;
+  bool shared_lm_head = false;
+  bool squeeze_int4 = false;
+};
+
+// Optional non-owning view of target Card-0 Q8_G32 VNNI lm_head (TP=1 only) for Tier-B zero-duplicate aliasing.
+// Strictly fail-closed: only aliased when dfly_config.json provenance.source=="base" AND 64-row cosine >= 0.995!
+struct Dfly21SharedLmHead {
+  const int8_t *d_vnni_w = nullptr;
+  const uint16_t *d_vnni_sc_u16 = nullptr;
+  int vocab = 0;
+  int hidden = 0;
+  const uint16_t *h_ref_rows_bf16 = nullptr;
+  int h_ref_n_rows = 0;
 };
 
 // Host-side view of target layers [25, 29, 33, 37, 41] compressed MLA KV caches & sparse index lists.
@@ -118,7 +131,15 @@ class Hy41Dfly21Drafter {
   // gpu_q may be nullptr when cpu_mode == true (0.000 GiB GPU VRAM).
   // pack_dir may be a directory containing dfly21.safetensors + dfly_config.json or direct path to dfly21.safetensors.
   Hy41Dfly21Drafter(sycl::queue *gpu_q, const std::string &pack_dir, bool cpu_mode = false, int threads = 16,
-                    bool int4_weights = false);
+                    bool int4_weights = false, const Dfly21SharedLmHead *shared_lm_head = nullptr);
+
+  // Fail-closed check: returns true ONLY when pack_dir's dfly_config.json has
+  // dfly_lm_head_provenance.source=="base" AND dfly21.safetensors lm_head matches
+  // target_ref_rows_bf16 ([ref_rows, hidden]) with cosine >= min_cos!
+  static bool probe_can_share_base_lm_head(const std::string &pack_dir,
+                                           const uint16_t *target_ref_rows_bf16,
+                                           int ref_rows, int vocab, int hidden,
+                                           double min_cos = 0.995);
   ~Hy41Dfly21Drafter();
   Hy41Dfly21Drafter(const Hy41Dfly21Drafter &) = delete;
   Hy41Dfly21Drafter &operator=(const Hy41Dfly21Drafter &) = delete;
