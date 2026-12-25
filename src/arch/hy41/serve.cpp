@@ -284,12 +284,12 @@ class Backend final : public serve::Backend {
   explicit Backend(const serve::Options &o) : model_(make_opts(o)) {
     if (o.vision != 0 || o.vision_cpu != 0) {
       const auto vdec = serve::decide_vision_cpu_fallback(
-          o.vision_cpu, o.vision_cpu_explicit, serve::card0_vram_free_gib(o.tp == 1 ? o.card : 0), 0.8);
+          o.vision_cpu, o.vision_cpu_explicit, serve::card0_vram_free_gib(o.tp == 1 ? o.card : (o.tp > 0 ? o.tp : 4) - 1), 0.8);
       serve::log_vision_cpu_fallback(vdec);
       const bool cpu_offload = vdec.use_cpu;
       const std::string vdir = resolve_hy41_vision_dir(o.model_dir, o.vision_model);
       auto enc = std::make_unique<vision::Hy41VisionEncoder>(
-          cpu_offload ? nullptr : &model_.rank0_queue(), vdir, cpu_offload, 16);
+          cpu_offload ? nullptr : &model_.vision_queue(), vdir, cpu_offload, 16);
       const auto vst = enc->stats();
       const int64_t mpix = (o.vision_max_pixels > 0) ? o.vision_max_pixels : int64_t(2048) * 2048;
       vision_store_ = std::make_unique<Hy41VisionStore>(
@@ -340,7 +340,7 @@ class Backend final : public serve::Backend {
     mo.kv_mode = (o.kv_explicit && o.kv == "int8") ? 0 : 1;  // default int4-g32 (3.80 GiB @ 1M!)
     if (o.hot > 0) mo.hot_experts_override = static_cast<int>(o.hot);
     if (o.reserve_explicit) mo.reserve_vram_gib = std::max(0.0, o.reserve_gib);
-    if (o.vision != 0 && o.vision_cpu == 0) mo.reserve_vram_gib += 0.85;
+    if (o.vision != 0 && o.vision_cpu == 0) mo.vision_vram_gib = 0.85;
 
     // DFly2.1 speculative drafter: enabled when --drafter-model is passed OR when --drafter 1 (default) and ../DFly2.1 exists
     // (explicit --drafter 0 always disables it!)

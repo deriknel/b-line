@@ -467,7 +467,9 @@ struct Model::Impl {
       dfly_path = resolve_dfly_dir(opt.model_dir, opt.drafter_dir);
     }
     const bool dfly_gpu = !dfly_path.empty() && !opt.drafter_cpu && !env_flag_on("XEN_HY41_DFLY_CPU", false);
-    const double total_reserve_gib = opt.reserve_vram_gib + (dfly_gpu ? 1.35 : 0.0);
+    const double dfly_gib = dfly_gpu ? 1.35 : 0.0;  // card 0; the vision tower is on the last card, and one hot count serves all cards
+    const double total_reserve_gib =
+        opt.reserve_vram_gib + (tp > 1 ? std::max(dfly_gib, opt.vision_vram_gib) : dfly_gib + opt.vision_vram_gib);
 
     // Open checkpoint index first so we know whether this is Wave 1 INT4-Main or Wave 2 pure-VRAM IQ!
     const auto ck = model::Checkpoint::open(opt.model_dir);
@@ -1888,7 +1890,7 @@ Model::~Model() = default;
 
 const Config &Model::config() const { return m_->cfg; }
 std::vector<server::Device> Model::devices() const { return m_->devs; }
-sycl::queue &Model::rank0_queue() { return *m_->qs[0]; }
+sycl::queue &Model::vision_queue() { return *m_->qs.back(); }
 std::string Model::drafter_name() const { return m_->dfly21 ? std::string("dfly2.1") : std::string("none"); }
 void Model::set_vision_hook(VisionHook *hook) { m_->vision_hook = hook; }
 
