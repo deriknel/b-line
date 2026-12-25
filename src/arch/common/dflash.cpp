@@ -392,7 +392,9 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
       }
     }
     const int vpc = head_n_ > 0 ? head_n_ : tcfg.lm[static_cast<size_t>(c)].n;
-    cd.feat_step = static_cast<bf16 *>(dev(R * fcols_ * 2));
+    // submit() multiplies context rows that start at ctx_row0 > 0 when a step is drafted in several passes, and dense_gemm
+    // reads whole row shapes (9-16 rows as 16, 17-32 as 32): up to 15 rows past the last live one. They must be readable.
+    cd.feat_step = static_cast<bf16 *>(dev((R + k::kStepRows16) * fcols_ * 2));
     cd.feat_save = static_cast<bf16 *>(dev(R * fcols_ * 2));
     cd.feat_pf = static_cast<bf16 *>(dev(static_cast<size_t>(opt.prefill_rows) * fcols_ * 2));
     for (bf16 **pp : {&cd.t, &cd.tn, &cd.res, &cd.xn, &cd.xc, &cd.mix, &cd.mlp, &cd.hout}) *pp = static_cast<bf16 *>(dev(R * H * 2));
@@ -426,7 +428,7 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
     q.memcpy(cd.sin, sn.data(), sn.size() * 2);
     // GEMM inputs past the live rows stay finite: zero every activation once
     for (bf16 *p : {cd.t, cd.tn, cd.res, cd.xn, cd.xc, cd.mix, cd.mlp, cd.hout}) q.memset(p, 0, R * H * 2);
-    q.memset(cd.feat_step, 0, R * fcols_ * 2);
+    q.memset(cd.feat_step, 0, (R + k::kStepRows16) * fcols_ * 2);
     q.memset(cd.attn, 0, R * hq_ * D * 2);
     q.memset(cd.h, 0, R * ipc_ * 2);
     q.memset(cd.rec, 0, k::kMaxSegs * k::kSegRec * 4);
