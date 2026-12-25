@@ -5,6 +5,7 @@
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
 #include "xenithium/arch/common/gpu_sample.hpp"
+#include "xenithium/arch/qwen35/host_prefill.hpp"
 #include "xenithium/arch/qwen35/trained_qsa_device.hpp"
 
 #include "xenithium/arch/common/vision.hpp"
@@ -83,6 +84,7 @@ struct Model::Card {
   k::GqaRowsScratch pf_gqa;  // many-row attention
   uint8_t *pf_arena = nullptr;  // pf_gdn's / pf_gqa's (not q) / the MLP's h chunk scratch, shared
   k::PairRowsWire pf_wire;   // the many-row mixers' two-card sum
+  std::unique_ptr<k::SplitHost> pf_host;  // Card 0 owns both Qwen TP2 host staging lanes when XEN_QWEN35_HOST_PREFILL=split.
   k::PairSplit pf_split;     // the split sum: recv + flags on this card
   std::optional<sycl::queue> side;  // the split's copies beside the compute queue (beta)
   // v1.4.5 Wave-3: Level-Zero BCS 3-stage pipelined INT8-g32 prefill AllReduce state (TP2).
@@ -520,12 +522,14 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
         if (opt_.prefill_select > 0)  // the row blocks' page sets, sized for the smallest row block
           k::gqa_page_sets_bind(as, R, kPfSelectBlockRows, static_cast<int>(cap_), dev(k::gqa_page_sets_bytes(as, R, kPfSelectBlockRows, static_cast<int>(cap_))), a.sel);
         if (C > 1) {  // the two-card sums: split sum (recv, flags, side queue) and the chunk mailbox
-          cd->pf_split.recv = static_cast<float *>(dev(k::pair_split_recv_elems(R, H) * 4));
+          if (!fab.host_staged()) {
+            cd->pf_split.recv = static_cast<float *>(dev(k::pair_split_recv_elems(R, H) * 4));
+            cd->pf_split.flags = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::kPairSplitFlagBytes));
+            cd->mem.push_back(cd->pf_split.flags);
+            q.memset(cd->pf_split.flags, 0, k::kPairSplitFlagBytes);
+          }
           cd->pf_split.stage = static_cast<bf16 *>(dev(k::pair_split_recv_elems(R, H) * 2));  // the bf16 wire's stage
           cd->pf_split.bf16 = opt_.prefill_wire_bf16;
-          cd->pf_split.flags = static_cast<uint32_t *>(fab.alloc_mailbox(static_cast<size_t>(c), k::kPairSplitFlagBytes));
-          cd->mem.push_back(cd->pf_split.flags);
-          q.memset(cd->pf_split.flags, 0, k::kPairSplitFlagBytes);
           cd->pf_split.rows_max = R;
           cd->pf_split.n_max = H;
           {
@@ -565,6 +569,40 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
       cards_[c]->pf_split.error = cards_[c]->wire.error;
       k::pair_rows_wire_init(fab.compute(static_cast<size_t>(c)), opt.prefill_chunk, H, cards_[c]->pf_wire.inbox).wait();
     }
+  }
+  if (C == 2 && fab.host_staged()) {
+    // The bulk BCS path requires peer DMA. Use the stock shared-host mailbox
+    // or, when selected, the existing double-buffered SplitHost wire.
+    opt_.prefill_bcs = false;
+    if (parse_host_prefill_split(std::getenv("XEN_QWEN35_HOST_PREFILL")) && cards_[0]->pf_wire.inbox) {
+      auto &owner = *cards_[0];
+      auto host_zeroed = [&](size_t bytes) {
+        bytes = std::max<size_t>(4096, bytes);
+        void *p = fab.alloc_host(bytes);
+        owner.mem.push_back(p);
+        std::memset(p, 0, bytes);
+        return p;
+      };
+      const int rows = owner.pf_split.rows_max;
+      owner.pf_host = std::make_unique<k::SplitHost>();
+      auto &sh = *owner.pf_host;
+      const size_t bytes = k::pair_split_host_part_elems(rows, H, 2) * sizeof(float);
+      sh.share_bytes = static_cast<size_t>(rows) * H * 2 + 512;  // residual or int8 codes + scales and padding
+      for (int s = 0; s < k::SplitHost::kSlots; ++s) {
+        for (int c = 0; c < 2; ++c) sh.part[s][c] = static_cast<float *>(host_zeroed(bytes));
+        sh.share[s] = host_zeroed(sh.share_bytes);
+      }
+      auto *flags = static_cast<uint32_t *>(host_zeroed(k::kPairSplitHostFlagBytes));
+      for (int c = 0; c < 2; ++c) {
+        auto &sp = cards_[c]->pf_split;
+        sp.card = c;
+        sp.flags = flags;
+        sp.host = &sh;
+        sp.spin_backoff = fab.spin_backoff();
+      }
+    }
+    std::fprintf(stderr, "qwen35: TP2 host-staged prefill, %s, peer BCS off\n",
+                 cards_[0]->pf_split.host ? "pinned split" : "row mailbox");
   }
   pf_ready_peer_targets();
   // v1.4.5 Wave-3: Level-Zero BCS 3-stage pipelined INT8-g32 prefill AllReduce (TP2).
@@ -3432,7 +3470,8 @@ bool Model::pf_step(int layers) {
   std::vector<const bf16 *> xs(C);
   k::GqaEvents ae;
   k::GdnEvents ge;
-  const bool split = rows_mode && opt_.prefill_split && C == 2 && m >= kPfSplitMinRows;
+  const bool split = rows_mode && opt_.prefill_split && C == 2 && m >= kPfSplitMinRows
+                     && (!fab_.host_staged() || cards_[0]->pf_split.host);
   // diagnostics (lhash_on): a summed [m][H] bf16 buffer's rows that are valid on card c (its own rows when split), and
   // a norm's outputs (xn unless the norm wrote only its W4A8 codes; the codes and row-major scales with W4A8 on)
   const int lh = lh_.level;
