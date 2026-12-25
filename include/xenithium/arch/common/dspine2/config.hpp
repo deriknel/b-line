@@ -31,6 +31,8 @@ struct CausalTailConfig {
   int k_cand = 256;                   // Pass-1 candidate shortlist (256..1024)
   float rms_norm_eps = 1e-6f;
   bool use_innov = true;              // true w/ SDCB (Qwen4), false standalone (Hy4.1 V4 Stage-1)
+  bool use_self_attn = true;          // false in upstream Qwen4-DSpine2-b8 (tail_use_self_attn=false)
+  bool use_lm_head_emb = true;        // false in upstream Qwen4-DSpine2-b8 (tail_use_lm_head_emb=false)
   int spine_dim = 512;                // SDCB spine dim when use_innov == true
   int int4_group_size = 128;          // INT4-g128 packing group size
 
@@ -137,8 +139,14 @@ struct DSpine2Config {
   bool qsa_use_qo_adapter = true;
   int qsa_adapter_rank = 256;
   int qsa_sparse_budget = 1536;
+  int qsa_rotary_dim = 64;             // partial_rotary_factor=0.25 * 256 = 64
+  int qsa_k_sel = 2048;                // sparse selection budget (k_sel)
   int qsa_local_window = 512;
   int qsa_block_size = 4;
+  int mask_token_id = 248077;          // dflash_config.mask_token_id
+  int aux_fusion_rank = 512;           // dspine2_config.aux_fusion_rank
+  int ctx_slot_rank = 512;             // dspine2_config.ctx_slot_rank
+  std::vector<int> qsp_hop_layers = {3, 4};
   std::vector<int> aux_target_layers = {19, 23, 27, 31, 35};
   std::vector<int> qsa_target_layers = {23, 27, 31, 35, 39};
   std::vector<int> gdn_layer_map = {-1, -1, 34, 34, 38};
@@ -195,18 +203,34 @@ struct DSpine2Config {
 
 inline DSpine2Config parse_dspine2_config(const json::Value &root) {
   DSpine2Config c;
+  // Support BOTH upstream nested config.json (dspine2_config / dflash_config) AND flat keys.
+  const json::Value *ds2 = root.get("dspine2_config");
+  if (ds2 && !ds2->is_object()) ds2 = nullptr;
+  const json::Value *df = root.get("dflash_config");
+  if (df && !df->is_object()) df = nullptr;
+
+  auto find_val = [&](const char *k) -> const json::Value * {
+    if (ds2) {
+      if (const json::Value *v = ds2->get(k)) return v;
+    }
+    if (df) {
+      if (const json::Value *v = df->get(k)) return v;
+    }
+    return root.get(k);
+  };
   auto gi = [&](const char *k, int def) {
-    const json::Value *v = root.get(k);
+    const json::Value *v = find_val(k);
     return (v && v->is_number()) ? static_cast<int>(v->num) : def;
   };
   auto gf = [&](const char *k, float def) {
-    const json::Value *v = root.get(k);
+    const json::Value *v = find_val(k);
     return (v && v->is_number()) ? static_cast<float>(v->num) : def;
   };
   auto gb = [&](const char *k, bool def) {
-    const json::Value *v = root.get(k);
+    const json::Value *v = find_val(k);
     return (v && v->is_bool()) ? v->b : def;
   };
+
   if (const json::Value *archs = root.get("architectures"); archs && archs->is_array() && !archs->arr.empty()) {
     if (const json::Value &a0 = archs->arr[0]; a0.is_string()) c.architecture = a0.str;
   }
@@ -215,32 +239,52 @@ inline DSpine2Config parse_dspine2_config(const json::Value &root) {
   c.intermediate_size = gi("intermediate_size", c.intermediate_size);
   c.vocab_size = gi("vocab_size", c.vocab_size);
   c.block_size = gi("block_size", c.block_size);
-  c.num_q_heads = gi("num_attention_heads", c.num_q_heads);
-  c.num_kv_heads = gi("num_key_value_heads", c.num_kv_heads);
-  c.head_dim = gi("head_dim", c.head_dim);
+  c.num_q_heads = gi("qsa_num_heads", gi("num_attention_heads", c.num_q_heads));
+  c.num_kv_heads = gi("qsa_num_kv_heads", gi("num_key_value_heads", c.num_kv_heads));
+  c.head_dim = gi("qsa_head_dim", gi("head_dim", c.head_dim));
+  c.qsa_rotary_dim = gi("qsa_rotary_dim", c.qsa_rotary_dim);
+  c.qsa_k_sel = gi("k_sel", c.qsa_k_sel);
+  c.qsa_local_window = gi("w_loc", c.qsa_local_window);
+  c.mask_token_id = gi("mask_token_id", c.mask_token_id);
+  c.aux_fusion_rank = gi("aux_fusion_rank", c.aux_fusion_rank);
+  c.ctx_slot_rank = gi("ctx_slot_rank", c.ctx_slot_rank);
   c.rms_norm_eps = gf("rms_norm_eps", c.rms_norm_eps);
   c.rope_theta = gf("rope_theta", c.rope_theta);
   c.zero_draft_kv = gb("zero_draft_kv", c.zero_draft_kv);
   c.use_sublayer_conv = gb("use_sublayer_conv", c.use_sublayer_conv);
   c.qsa_use_qo_adapter = gb("qsa_use_qo_adapter", c.qsa_use_qo_adapter);
-  c.enable_sdcb = gb("enable_sdcb", c.enable_sdcb);
+  c.enable_sdcb = gb("enable_qsp_bridge", gb("enable_sdcb", c.enable_sdcb));
   c.enable_causal_tail = gb("enable_causal_tail", c.enable_causal_tail);
-  if (const json::Value *tm = root.get("tail_mode"); tm && tm->is_string()) c.tail_mode = tm->str;
+  if (const json::Value *tm = find_val("tail_mode"); tm && tm->is_string()) c.tail_mode = tm->str;
 
-  if (const json::Value *ql = root.get("qsa_target_layers"); ql && ql->is_array() && !ql->arr.empty()) {
+  c.sdcb_k_core = gi("qsp_core_k", gi("sdcb_k_core", c.sdcb_k_core));
+  c.sdcb_read_rank = gi("qsp_translator_rank", gi("sdcb_read_rank", c.sdcb_read_rank));
+  c.sdcb_spine_dim = gi("qsp_spine_dim", gi("sdcb_spine_dim", c.sdcb_spine_dim));
+  c.sdcb_spine_heads = gi("qsp_num_heads", gi("sdcb_spine_heads", c.sdcb_spine_heads));
+
+  if (const json::Value *tl = find_val("target_layer_ids"); tl && tl->is_array() && !tl->arr.empty()) {
+    c.aux_target_layers.clear();
+    for (const auto &el : tl->arr) c.aux_target_layers.push_back(el.is_number() ? static_cast<int>(el.num) : -1);
+  }
+  if (const json::Value *hl = find_val("qsp_hop_layers"); hl && hl->is_array() && !hl->arr.empty()) {
+    c.qsp_hop_layers.clear();
+    for (const auto &el : hl->arr) c.qsp_hop_layers.push_back(el.is_number() ? static_cast<int>(el.num) : -1);
+    c.sdcb_n_hops = static_cast<int>(c.qsp_hop_layers.size());
+  }
+  if (const json::Value *ql = find_val("qsa_target_layers"); ql && ql->is_array() && !ql->arr.empty()) {
     c.qsa_target_layers.clear();
     for (size_t i = 0; i < ql->arr.size(); ++i) {
       c.qsa_target_layers.push_back(ql->arr[i].is_number() ? static_cast<int>(ql->arr[i].num) : -1);
     }
   }
-  if (const json::Value *gl = root.get("gdn_layer_map"); gl && gl->is_array() && !gl->arr.empty()) {
+  if (const json::Value *gl = find_val("gdn_layer_map"); gl && gl->is_array() && !gl->arr.empty()) {
     c.gdn_layer_map.clear();
     for (size_t i = 0; i < gl->arr.size(); ++i) {
       const json::Value &el = gl->arr[i];
       c.gdn_layer_map.push_back(el.is_number() ? static_cast<int>(el.num) : -1);
     }
   }
-  if (const json::Value *gm = root.get("gdn_modes"); gm && gm->is_array() && !gm->arr.empty()) {
+  if (const json::Value *gm = find_val("gdn_modes"); gm && gm->is_array() && !gm->arr.empty()) {
     c.gdn_modes.clear();
     for (size_t i = 0; i < gm->arr.size(); ++i) {
       const std::string ms = gm->arr[i].is_string() ? gm->arr[i].str : "none";
@@ -256,8 +300,10 @@ inline DSpine2Config parse_dspine2_config(const json::Value &root) {
   c.tail.tail_intermediate_size = gi("tail_intermediate_size", c.hidden_size == 3072 ? 1024 : c.tail.tail_intermediate_size);
   c.tail.tail_pfx_dim = gi("tail_pfx_dim", c.hidden_size == 3072 ? 1024 : c.tail.tail_pfx_dim);
   c.tail.tail_num_heads = gi("tail_num_heads", c.tail.tail_pfx_dim / std::max(1, c.tail.tail_head_dim));
-  c.tail.k_cand = gi("tail_k_cand", c.tail.k_cand);
+  c.tail.k_cand = gi("pass1_topk_cand", gi("tail_k_cand", c.tail.k_cand));
   c.tail.use_innov = gb("tail_use_innov", c.enable_sdcb);
+  c.tail.use_self_attn = gb("tail_use_self_attn", c.tail.use_self_attn);
+  c.tail.use_lm_head_emb = gb("tail_use_lm_head_emb", c.tail.use_lm_head_emb);
   return c;
 }
 

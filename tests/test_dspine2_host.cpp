@@ -31,6 +31,7 @@
 #include "xenithium/arch/common/dspine2/engine.hpp"
 #include "xenithium/arch/common/dspine2/sdcb_bridge.hpp"
 #include "xenithium/arch/common/dspine2/target_adapter.hpp"
+#include "xenithium/model/checkpoint.hpp"
 #include "xenithium/util/gumbel.hpp"
 #include "xenithium/util/json.hpp"
 
@@ -427,8 +428,103 @@ void test_coupled_gumbel_and_tail_innov() {
 
 }  // namespace
 
-int main() {
+void test_upstream_nested_config_schema() {
+  const std::string upstream_json = R"({
+    "architectures": ["Qwen4DSpine2DraftModel"],
+    "hidden_size": 2048,
+    "vocab_size": 248320,
+    "num_hidden_layers": 5,
+    "intermediate_size": 6144,
+    "rms_norm_eps": 1e-06,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 2,
+    "head_dim": 256,
+    "rope_theta": 10000000,
+    "block_size": 8,
+    "dflash_config": {
+      "target_layer_ids": [19, 23, 27, 31, 35],
+      "mask_token_id": 248077,
+      "zero_draft_kv": true
+    },
+    "dspine2_config": {
+      "qsa_target_layers": [23, 27, 31, 35, 39],
+      "qsa_head_dim": 256,
+      "qsa_rotary_dim": 64,
+      "qsa_num_heads": 16,
+      "qsa_num_kv_heads": 2,
+      "qsa_use_qo_adapter": true,
+      "use_sublayer_conv": true,
+      "aux_fusion_rank": 512,
+      "ctx_slot_rank": 512,
+      "gdn_layer_map": [null, null, 34, 34, 38],
+      "gdn_modes": ["none", "none", "readonly", "inblock_wy", "inblock_wy"],
+      "enable_qsp_bridge": true,
+      "qsp_core_k": 8192,
+      "qsp_hop_layers": [3, 4],
+      "qsp_translator_rank": 384,
+      "qsp_spine_dim": 512,
+      "qsp_num_heads": 8,
+      "tail_mode": "causal_dual",
+      "tail_intermediate_size": 4096,
+      "tail_num_heads": 16,
+      "tail_use_self_attn": false,
+      "tail_use_lm_head_emb": false,
+      "k_sel": 2048,
+      "w_loc": 512,
+      "pass1_topk_cand": 1024
+    }
+  })";
+  xenithium::json::Value root;
+  check(xenithium::json::parse(upstream_json, root), "upstream nested config JSON parses");
+  const auto c = ds2::parse_dspine2_config(root);
+  check(c.architecture == "Qwen4DSpine2DraftModel" && c.zero_draft_kv, "nested arch + zero_draft_kv");
+  check(c.qsa_rotary_dim == 64 && c.qsa_k_sel == 2048 && c.qsa_local_window == 512 && c.mask_token_id == 248077,
+        "nested qsa_rotary_dim / k_sel / w_loc / mask_token_id");
+  check(c.gdn_layer_map.size() == 5u && c.gdn_layer_map[0] == -1 && c.gdn_layer_map[1] == -1 &&
+            c.gdn_layer_map[2] == 34 && c.gdn_layer_map[3] == 34 && c.gdn_layer_map[4] == 38,
+        "nested null -> -1 gdn_layer_map");
+  check(c.gdn_modes[2] == ds2::GdnReaderMode::readonly && c.gdn_modes[3] == ds2::GdnReaderMode::inblock_wy &&
+            c.gdn_modes[4] == ds2::GdnReaderMode::inblock_wy,
+        "nested gdn_modes");
+  check(c.qsp_hop_layers.size() == 2u && c.qsp_hop_layers[0] == 3 && c.qsp_hop_layers[1] == 4 && c.sdcb_n_hops == 2,
+        "nested qsp_hop_layers=[3,4]");
+  check(c.tail.tail_intermediate_size == 4096 && c.tail.k_cand == 1024 && !c.tail.use_self_attn && !c.tail.use_lm_head_emb,
+        "nested tail_corrector shape & flags");
+  std::printf("[PASS] test_upstream_nested_config_schema (exact Qwen4-35B-A3B-DSpine2-b8 config.json)\n");
+}
+
+int verify_converted_pack_dir(const std::string &dir) {
+  const auto info = ds2::detect_dspine2_dir(dir);
+  check(info.is_dspine2 && info.architecture == "Qwen4DSpine2DraftModel", "pack dir detects Qwen4DSpine2DraftModel");
+  const auto ck = xenithium::model::Checkpoint::open(dir, false);
+  const auto *cid = ck.find("bridge.core_ids");
+  check(cid != nullptr && cid->dtype == xenithium::model::DType::i32 && cid->shape.size() == 1u &&
+            cid->shape[0] == info.cfg.sdcb_k_core,
+        "bridge.core_ids converted to I32 [k_core]");
+  const auto *cq2 = ck.find("layers.2.gdn_reader.conv_q_tapmajor");
+  check(cq2 != nullptr && cq2->shape.size() == 2u && cq2->shape[0] == 4 && cq2->shape[1] == info.cfg.hidden_size,
+        "layers.2.gdn_reader.conv_q_tapmajor [4, H] present");
+  for (int l : {3, 4}) {
+    const std::string k = "layers." + std::to_string(l) + ".gdn_reader.conv_qkv_tapmajor";
+    const auto *ckv = ck.find(k);
+    check(ckv != nullptr && ckv->shape.size() == 2u && ckv->shape[0] == 4 && ckv->shape[1] == 4 * info.cfg.hidden_size,
+          "layers.{3,4}.gdn_reader.conv_qkv_tapmajor [4, 4*H] present");
+  }
+  check(ck.find("tail_corrector.gate_proj.weight") != nullptr &&
+            ck.find("tail_corrector.down_proj.weight") != nullptr &&
+            ck.find("layers.0.qsa_reader.sink_logits") != nullptr &&
+            ck.find("aux_fusion.down.weight") != nullptr,
+        "core DSpine2 tensors present in converted pack");
+  std::printf("verify_converted_pack_dir: PASS (%zu tensors verified in %s)\n", ck.size(), dir.c_str());
+  return 0;
+}
+
+int main(int argc, char **argv) {
+  if (argc >= 3 && std::string(argv[1]) == "--verify-pack") {
+    return verify_converted_pack_dir(argv[2]);
+  }
   test_config_autodetect_and_vram();
+  test_upstream_nested_config_schema();
   test_clsm_qsa_plan_tp4_and_math();
   test_clsm_gdn_wy7_ring_snapshot_and_eager();
   test_sdcb_bridge_and_rollback();
