@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "xenithium/kernels/encoder/vit.hpp"
+#include "xenithium/kernels/encoder/vit_cpu_fallback.hpp"
 
 namespace xenithium::kernels {
 
@@ -195,85 +196,6 @@ void vit_release_queue(sycl::queue &q) {
   }
 }
 
-namespace {
-
-void vit_linear_cpu_fallback(int m, int n, int k, const float *a, int lda, const float *w, const float *bias,
-                             VitAct act, const float *res, float *out, int ldo) {
-  constexpr float kInvSqrt2 = 0.7071067811865475244f;
-  constexpr float kSqrt2OverPi = 0.7978845608028654f;
-  const size_t a_span = static_cast<size_t>(m - 1) * static_cast<size_t>(lda) + static_cast<size_t>(k);
-  const size_t o_span = static_cast<size_t>(m - 1) * static_cast<size_t>(ldo) + static_cast<size_t>(n);
-  std::vector<float> a_copy;
-  const float *a_src = a;
-  if (out < a + a_span && a < out + o_span) {
-    a_copy.assign(a, a + a_span);
-    a_src = a_copy.data();
-  }
-  const int nblocks = (n + 7) / 8;
-  const int hw = static_cast<int>(std::thread::hardware_concurrency());
-  const int n_threads = std::min(m, std::max(1, std::min(16, hw > 0 ? hw : 4)));
-  std::atomic<int> next_row{0};
-  auto worker = [&]() {
-    for (;;) {
-      const int r = next_row.fetch_add(1, std::memory_order_relaxed);
-      if (r >= m) break;
-      const float *ar = a_src + static_cast<size_t>(r) * static_cast<size_t>(lda);
-      const float *rrow = res ? (res + static_cast<size_t>(r) * static_cast<size_t>(ldo)) : nullptr;
-      float *orow = out + static_cast<size_t>(r) * static_cast<size_t>(ldo);
-      for (int nb = 0; nb < nblocks; ++nb) {
-        const int c0 = nb * 8;
-        const int cmax = std::min(8, n - c0);
-        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-        if (cmax == 8) {
-          const float *w0 = w + static_cast<size_t>(c0 + 0) * static_cast<size_t>(k);
-          const float *w1 = w + static_cast<size_t>(c0 + 1) * static_cast<size_t>(k);
-          const float *w2 = w + static_cast<size_t>(c0 + 2) * static_cast<size_t>(k);
-          const float *w3 = w + static_cast<size_t>(c0 + 3) * static_cast<size_t>(k);
-          const float *w4 = w + static_cast<size_t>(c0 + 4) * static_cast<size_t>(k);
-          const float *w5 = w + static_cast<size_t>(c0 + 5) * static_cast<size_t>(k);
-          const float *w6 = w + static_cast<size_t>(c0 + 6) * static_cast<size_t>(k);
-          const float *w7 = w + static_cast<size_t>(c0 + 7) * static_cast<size_t>(k);
-          for (int j = 0; j < k; ++j) {
-            const float av = ar[j];
-            acc[0] += av * w0[j];
-            acc[1] += av * w1[j];
-            acc[2] += av * w2[j];
-            acc[3] += av * w3[j];
-            acc[4] += av * w4[j];
-            acc[5] += av * w5[j];
-            acc[6] += av * w6[j];
-            acc[7] += av * w7[j];
-          }
-        } else {
-          for (int c = 0; c < cmax; ++c) {
-            const float *wc = w + static_cast<size_t>(c0 + c) * static_cast<size_t>(k);
-            float sum = 0.0f;
-            for (int j = 0; j < k; ++j) sum += ar[j] * wc[j];
-            acc[c] = sum;
-          }
-        }
-        for (int c = 0; c < cmax; ++c) {
-          float v = acc[c] + (bias ? bias[c0 + c] : 0.0f);
-          if (act == VitAct::gelu_erf) {
-            v = 0.5f * v * (1.0f + std::erff(v * kInvSqrt2));
-          } else if (act == VitAct::gelu_tanh) {
-            v = 0.5f * v * (1.0f + std::tanhf(kSqrt2OverPi * (v + 0.044715f * v * v * v)));
-          }
-          if (rrow) v += rrow[c0 + c];
-          orow[c0 + c] = v;
-        }
-      }
-    }
-  };
-  std::vector<std::thread> threads;
-  threads.reserve(static_cast<size_t>(n_threads - 1));
-  for (int t = 1; t < n_threads; ++t) threads.emplace_back(worker);
-  worker();
-  for (auto &th : threads) th.join();
-}
-
-}  // namespace
-
 void vit_linear_cpu(int m, int n, int k, const float *a, int lda, const float *w, const float *bias, VitAct act,
                     const float *res, float *out, int ldo) {
   if (m <= 0 || n <= 0 || k <= 0) return;
@@ -292,7 +214,7 @@ void vit_linear_cpu(int m, int n, int k, const float *a, int lda, const float *w
     return false;
   }();
   if (skip_onednn_cpu) {
-    vit_linear_cpu_fallback(m, n, k, a, lda, w, bias, act, res, out, ldo);
+    xenithium::kernels::vit_linear_cpu_fallback(m, n, k, a, lda, w, bias, static_cast<int>(act), res, out, ldo);
     return;
   }
   static std::mutex cpu_mu;
@@ -350,7 +272,7 @@ void vit_linear_cpu(int m, int n, int k, const float *a, int lda, const float *w
       }
     }
   }
-  vit_linear_cpu_fallback(m, n, k, a, lda, w, bias, act, res, out, ldo);
+  xenithium::kernels::vit_linear_cpu_fallback(m, n, k, a, lda, w, bias, static_cast<int>(act), res, out, ldo);
 }
 
 }  // namespace xenithium::kernels

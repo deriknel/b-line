@@ -356,3 +356,5 @@ target_include_directories(xenithium-test-suffix-drafter-v5-host PRIVATE ${PROJE
 
 xenithium_test(ze-tree-exactness-host SOURCE test_ze_tree_exactness_host.cpp LIBS xenithium_util)
 target_include_directories(xenithium-test-ze-tree-exactness-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
+
+xenithium_test(vit-cpu-fallback-host SOURCE test_vit_cpu_fallback_host.cpp LIBS Threads::Threads)
