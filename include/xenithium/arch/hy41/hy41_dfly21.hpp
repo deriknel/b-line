@@ -126,7 +126,7 @@ class Hy41Dfly21Drafter {
 
   static constexpr int kDefaultRingCap = 2048;
   static constexpr int kRingSink = 16;
-  static constexpr int kRingMargin = 8;
+  static constexpr int kRingMargin = 16;  // rollback-safe margin for 16-row copy-lookup / BurstEdit verify
 
   // Resident Card-0 BF16 KV ring buffer (0 host<->GPU latent traffic, O(1) attention from ctx=1..1M!)
   void init_gpu_kv_ring(int slots, int ring_cap = kDefaultRingCap);

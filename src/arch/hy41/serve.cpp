@@ -333,6 +333,7 @@ class Backend final : public serve::Backend {
                    static_cast<double>(vst.host_bytes) / 1073741824.0, vst.load_seconds,
                    static_cast<long long>(mpix), std::max(4, o.vision_images));
     }
+    serve::log_prefix_cache(model_.snap_capacity(), static_cast<double>(model_.snapshot_bytes()), 0.0, o, /*first_use=*/true);
     if (!o.kv_spill_dir.empty()) {
       std::string serr;
       const uint64_t cap = o.kv_spill_gib > 0.0 ? static_cast<uint64_t>(o.kv_spill_gib * 1073741824.0) : 0ULL;
@@ -419,9 +420,11 @@ std::string plan_fn(const serve::Options &o, const model::ModelConfig &mc, std::
   const int tp = o.tp > 0 ? o.tp : 4;
   const int64_t ctx = o.context > 0 ? o.context : 32768;
   const int slots = o.slots > 0 ? o.slots : 8;
+  const int chunk = o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 1024) : 512;
+  const int swa_cap = ((c.sliding_window + std::max(chunk, 16) + 32 + 15) / 16) * 16;
   const bool i4 = !(o.kv_explicit && o.kv == "int8");
   const double kv_gib = (static_cast<double>(c.n_dsa_layers()) * slots * ctx * 576.0 * (i4 ? 0.5625 : 1.0625) +
-                         static_cast<double>(c.n_swa_layers()) * slots * (c.sliding_window + 16) * 576.0 * 2.0) /
+                         static_cast<double>(c.n_swa_layers()) * slots * swa_cap * 576.0 * 2.0) /
                         1073741824.0;
   const double exp_gib = 71.35 / static_cast<double>(tp);
   std::ostringstream ss;

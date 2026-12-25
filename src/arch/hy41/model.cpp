@@ -18,6 +18,7 @@
 #include <iomanip>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -2879,7 +2880,7 @@ void Model::verify(const std::vector<SpecSeg> &segs) {
   for (const auto &seg : segs) {
     if (seg.slot < 0 || seg.slot >= m_->opt.slots)
       throw std::invalid_argument("hy41::verify: invalid slot " + std::to_string(seg.slot));
-    const int row_lim = m_->opt.copy_lookup ? kMaxP2pRows : kSwaSafetySlots;
+    const int row_lim = m_->opt.copy_lookup ? 16 : kSwaSafetySlots;
     if (seg.rows < 0 || seg.rows > row_lim)
       throw std::invalid_argument("hy41::verify: segment rows exceed rollback safety margin");
     VerifySegState st;
@@ -3238,6 +3239,15 @@ void Model::kv_trim(int slot, int64_t tokens) {
 int64_t Model::kv_held_tokens(int slot) const {
   if (slot < 0 || slot >= m_->opt.slots) return 0;
   return static_cast<int64_t>(m_->slot_pos[static_cast<size_t>(slot)]);
+}
+
+int64_t Model::kv_fill_tokens() const {
+  return std::accumulate(m_->slot_pos.begin(), m_->slot_pos.end(), int64_t{0});
+}
+
+size_t Model::snapshot_bytes() const {
+  return static_cast<size_t>(m_->cfg.n_swa_layers()) * static_cast<size_t>(m_->swa_ring_cap) * 576u * sizeof(bf16) +
+         static_cast<size_t>(m_->cfg.n_dsa_layers()) * 16u * 128u * sizeof(bf16);
 }
 
 // ---- Tier-2 KV Spill (PR #82: --kv-spill-dir ram | /nvme/path, C12) -------------------------------------------------

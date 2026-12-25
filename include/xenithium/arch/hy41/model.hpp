@@ -112,6 +112,8 @@ class Model final : public core::StepModel {
   void resume(int slot) override;
   void kv_trim(int slot, int64_t tokens) override;
   int64_t kv_held_tokens(int slot) const override;
+  int64_t kv_fill_tokens() const override;
+  size_t snapshot_bytes() const;
 
   // Tier-2 KV spill (PR #82: --kv-spill-dir ram | /nvme/path)
   bool spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err = nullptr);
