@@ -103,7 +103,7 @@ sycl::event k_ling33_moe_int4_g128_esimd(
     const uint32_t *dn_pk_soa16, const uint16_t *dn_sc_soa16,
     const uint32_t *cold_gu_pk_host, const uint16_t *cold_gu_sc_host,
     const uint32_t *cold_dn_pk_host, const uint16_t *cold_dn_sc_host,
-    bf16 *act_scratch, float *out_f32_accum, float swiglu_limit);
+    bf16 *act_scratch, float *out_f32_accum, float swiglu_limit, int hadamard_block = 0);
 
 // SOA-16 IQ3_S / IQ2_S / IQ2_XS / IQ2_XXS routed MoE expert matmul (128-GRF zero-spill ESIMD).
 // Supports optional pinned-host cold experts (`cold_*`, indexed [hot_count .. total_count)) over USM PCIe!
@@ -114,7 +114,7 @@ sycl::event k_ling33_moe_iq_esimd(
     const uint16_t *gu_iq_soa16, const uint16_t *dn_iq_soa16,
     const uint16_t *cold_gu_iq_host, const uint16_t *cold_dn_iq_host,
     const Ling33IqTablesDev &tables,
-    bf16 *act_scratch, float *out_f32_accum, float swiglu_limit);
+    bf16 *act_scratch, float *out_f32_accum, float swiglu_limit, int hadamard_block = 0);
 
 // Multi-token Chunked KDA Prefill for one slot (`n_tok` consecutive tokens in ONE kernel launch per layer!).
 sycl::event k_ling33_kda_prefill_esimd(
@@ -183,7 +183,7 @@ sycl::event k_ling33_moe_verify_binned_int4_esimd(
     const uint32_t *dn_pk_soa16, const uint16_t *dn_sc_soa16,
     const uint32_t *cold_gu_pk_host, const uint16_t *cold_gu_sc_host,
     const uint32_t *cold_dn_pk_host, const uint16_t *cold_dn_sc_host,
-    bf16 *act_scratch, float *out_f32_accum, float swiglu_limit);
+    bf16 *act_scratch, float *out_f32_accum, float swiglu_limit, int hadamard_block = 0);
 
 // C08: KDA Speculative Verify Tape (`spec_ssm_log`, read-only on committed state!) + Single-Launch State Commit!
 sycl::event k_ling33_kda_spec_tape_esimd(

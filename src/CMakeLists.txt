@@ -105,10 +105,15 @@ target_include_directories(xenithium_hy41_cpu_moe PUBLIC ${PROJECT_SOURCE_DIR}/i
 target_compile_options(xenithium_hy41_cpu_moe PRIVATE -mavx2 -mfma)
 target_link_libraries(xenithium_hy41_cpu_moe PUBLIC Threads::Threads)
 
+add_library(xenithium_hadamard STATIC kernels/gemm/hadamard.cpp)
+xenithium_sycl(xenithium_hadamard)
+target_include_directories(xenithium_hadamard PUBLIC ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(xenithium_hadamard PUBLIC xenithium_rt)
+
 add_library(xenithium_hy41_moe_esimd STATIC arch/hy41/hy41_moe_esimd.cpp arch/hy41/hy41_iq_loader.cpp)
 xenithium_sycl(xenithium_hy41_moe_esimd)
 target_include_directories(xenithium_hy41_moe_esimd PUBLIC ${PROJECT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/arch)
-target_link_libraries(xenithium_hy41_moe_esimd PUBLIC xenithium_rt xenithium_model Threads::Threads)
+target_link_libraries(xenithium_hy41_moe_esimd PUBLIC xenithium_rt xenithium_model xenithium_hadamard Threads::Threads)
 
 add_library(xenithium_arch STATIC ${XENITHIUM_ARCH_DEVICE} load/dense_store.cpp)
 xenithium_sycl(xenithium_arch)

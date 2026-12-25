@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 nxtlvltech. B-Line, built on Niluthon's Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #include "xenithium/arch/hy41/hy41_cpu_moe.hpp"
+#include "xenithium/kernels/hadamard.hpp"
 #include "../nemochonk/iq_grids.hpp"
 
 #include <algorithm>
@@ -694,7 +695,7 @@ struct Hy41CpuMoePool::Impl {
   void run_sync(int total_rows, int moe_hidden, int moe_inter, float swiglu_limit,
                 const uint16_t *lat_in_bf16,
                 const Hy41CpuExpertJob *jobs, int n_jobs,
-                float *lat_out_f32, bool zero_out) {
+                float *lat_out_f32, bool zero_out, int hadamard_block = 0) {
     if (total_rows <= 0 || moe_hidden <= 0 || moe_inter <= 0 || (moe_hidden % 128) != 0 || (moe_inter % 128) != 0) {
       throw std::invalid_argument("Hy41CpuMoePool: invalid dims (must be multiples of 128)");
     }
@@ -747,11 +748,20 @@ struct Hy41CpuMoePool::Impl {
     if ((any_gu_iq && (moe_hidden % 256) != 0) || (any_dn_iq && (moe_inter % 256) != 0)) {
       throw std::invalid_argument("Hy41CpuMoePool: IQ format requires dims multiples of 256");
     }
+    std::vector<uint16_t> lat_rot_buf;
+    const uint16_t *lat_in_use = lat_in_bf16;
+    if (hadamard_block > 0) {
+      kernels::validate_hadamard_block(hadamard_block, moe_hidden, "hy41 cpu_moe hidden");
+      kernels::validate_hadamard_block(hadamard_block, moe_inter, "hy41 cpu_moe inter");
+      lat_rot_buf.resize(static_cast<size_t>(total_rows) * static_cast<size_t>(moe_hidden));
+      kernels::hadamard_transform_bf16_host(lat_in_bf16, lat_rot_buf.data(), total_rows, moe_hidden, hadamard_block);
+      lat_in_use = lat_rot_buf.data();
+    }
     if (any_gu_int4) {
       x_even_buf.resize(static_cast<size_t>(total_rows) * static_cast<size_t>(h_half));
       x_odd_buf.resize(static_cast<size_t>(total_rows) * static_cast<size_t>(h_half));
       for (int r = 0; r < total_rows; ++r) {
-        split_even_odd_bf16(lat_in_bf16 + static_cast<size_t>(r) * static_cast<size_t>(moe_hidden),
+        split_even_odd_bf16(lat_in_use + static_cast<size_t>(r) * static_cast<size_t>(moe_hidden),
                             moe_hidden,
                             x_even_buf.data() + static_cast<size_t>(r) * static_cast<size_t>(h_half),
                             x_odd_buf.data() + static_cast<size_t>(r) * static_cast<size_t>(h_half));
@@ -760,7 +770,7 @@ struct Hy41CpuMoePool::Impl {
     if (any_gu_iq) {
       x_f32_buf.resize(static_cast<size_t>(total_rows) * static_cast<size_t>(moe_hidden));
       for (int r = 0; r < total_rows; ++r) {
-        const uint16_t *src = lat_in_bf16 + static_cast<size_t>(r) * static_cast<size_t>(moe_hidden);
+        const uint16_t *src = lat_in_use + static_cast<size_t>(r) * static_cast<size_t>(moe_hidden);
         float *dst = x_f32_buf.data() + static_cast<size_t>(r) * static_cast<size_t>(moe_hidden);
         for (int c = 0; c < moe_hidden; ++c) dst[c] = bf16_bits_to_f32(src[c]);
       }
@@ -833,6 +843,30 @@ struct Hy41CpuMoePool::Impl {
         }
       }
     });
+
+    if (hadamard_block > 0) {
+      std::vector<float> tmp_act(static_cast<size_t>(moe_inter));
+      for (int sj_idx = 0; sj_idx < n_sub; ++sj_idx) {
+        const SubJob &sj = sub_jobs[static_cast<size_t>(sj_idx)];
+        const bool dn_iq = (0u != sj.dn_fmt);
+        for (int t = 0; t < sj.k; ++t) {
+          if (dn_iq) {
+            float *af = act_f32_buf.data() + (static_cast<size_t>(sj_idx) * 8u + static_cast<size_t>(t)) * static_cast<size_t>(moe_inter);
+            kernels::hadamard_transform_f32(af, af, 1, moe_inter, hadamard_block);
+            for (int c = 0; c < moe_inter; ++c) af[c] = bf16_bits_to_f32(f32_to_bf16_rne(af[c]));
+          } else {
+            float *ae = act_even_buf.data() + (static_cast<size_t>(sj_idx) * 8u + static_cast<size_t>(t)) * static_cast<size_t>(i_half);
+            float *ao = act_odd_buf.data() + (static_cast<size_t>(sj_idx) * 8u + static_cast<size_t>(t)) * static_cast<size_t>(i_half);
+            for (int h = 0; h < i_half; ++h) { tmp_act[static_cast<size_t>(2 * h)] = ae[h]; tmp_act[static_cast<size_t>(2 * h + 1)] = ao[h]; }
+            kernels::hadamard_transform_f32(tmp_act.data(), tmp_act.data(), 1, moe_inter, hadamard_block);
+            for (int h = 0; h < i_half; ++h) {
+              ae[h] = bf16_bits_to_f32(f32_to_bf16_rne(tmp_act[static_cast<size_t>(2 * h)]));
+              ao[h] = bf16_bits_to_f32(f32_to_bf16_rne(tmp_act[static_cast<size_t>(2 * h + 1)]));
+            }
+          }
+        }
+      }
+    }
 
     // 3. Stage B: down_proj * tok_w -> per-subjob partial buffers (100% deterministic!)
     const int dn_tiles = (moe_hidden + kTile - 1) / kTile;
@@ -920,9 +954,9 @@ bool Hy41CpuMoePool::using_avx2() const {
 void Hy41CpuMoePool::execute(int total_rows, int moe_hidden, int moe_inter, float swiglu_limit,
                              const uint16_t *lat_in_bf16,
                              const Hy41CpuExpertJob *jobs, int n_jobs,
-                             float *lat_out_f32, bool zero_out) {
+                             float *lat_out_f32, bool zero_out, int hadamard_block) {
   impl_->wait_async();
-  impl_->run_sync(total_rows, moe_hidden, moe_inter, swiglu_limit, lat_in_bf16, jobs, n_jobs, lat_out_f32, zero_out);
+  impl_->run_sync(total_rows, moe_hidden, moe_inter, swiglu_limit, lat_in_bf16, jobs, n_jobs, lat_out_f32, zero_out, hadamard_block);
 }
 
 void Hy41CpuMoePool::submit_async(int total_rows, int moe_hidden, int moe_inter, float swiglu_limit,

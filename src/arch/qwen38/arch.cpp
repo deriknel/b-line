@@ -1,5 +1,6 @@
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/arch/qwen38/arch.hpp"
+#include "xenithium/kernels/hadamard.hpp"
 #include "xenithium/arch/qwen38/experts.hpp"  // check_expert_files
 #include "xenithium/kernels/attention/qsa_ref.hpp"  // kQsaV4Scales (host-only constants)
 #include "xenithium/kernels/moe/moe_topk_norm.hpp"  // moe_topk_plan (pure C++)
@@ -150,6 +151,7 @@ Config Config::parse(const ModelConfig &mc) {
     c.w_unquantized = true;
   }
 
+  c.hadamard_block = kernels::parse_hadamard_block_json(mc.root(), "qwen38");
   c.bos = ModelConfig::int_or(t, "bos_token_id", -1);
   if (const json::Value *e = t.get("eos_token_id")) {
     if (e->is_array())
@@ -175,6 +177,12 @@ Config Config::parse(const ModelConfig &mc) {
     if (c.w_bits != 4 || c.w_group != 128 || !c.w_sym) invariant("experts must be symmetric int4, group 128");
     if (c.w_packing != "auto_round:auto_gptq") invariant("packing_format '" + c.w_packing + "' (want auto_round:auto_gptq)");
     if (c.hidden % c.w_group || c.moe_inter % c.w_group) invariant("hidden / moe_intermediate_size not multiples of the group");
+  }
+  if (c.hadamard_block > 0) {
+    if (c.w_rotate) invariant("quantization_config: hadamard_block cannot be combined with legacy xenithium_rotation");
+    if (c.wfmt == ExpertFormat::w8r1) invariant("w8r1 experts do not use hadamard_block pre-rotation");
+    kernels::validate_hadamard_block(c.hadamard_block, c.hidden, "qwen38 hidden");
+    kernels::validate_hadamard_block(c.hadamard_block, c.moe_inter, "qwen38 moe_inter");
   }
   if (c.ngram < 2 || c.ple_heads() * c.ple_head_dim() != c.ple_dim) invariant("ple_embed_dim is not heads x head_dim");
   if (c.ple_layer_ids.size() != 1) invariant("exactly one PLE layer is supported");

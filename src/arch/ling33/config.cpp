@@ -1,4 +1,5 @@
 #include "xenithium/arch/ling33/config.hpp"
+#include "xenithium/kernels/hadamard.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -112,6 +113,11 @@ Config Config::parse(const model::ModelConfig &mc) {
     if (const auto *wb = qc->get("weight_block_size"); wb && wb->is_array() && !wb->arr.empty()) {
       c.fp8_block_size = static_cast<int>(wb->arr[0].num);
     }
+  }
+  c.hadamard_block = kernels::parse_hadamard_block_json(root, "ling33");
+  if (c.hadamard_block > 0) {
+    kernels::validate_hadamard_block(c.hadamard_block, c.hidden, "ling33 hidden");
+    kernels::validate_hadamard_block(c.hadamard_block, c.moe_intermediate, "ling33 moe_intermediate");
   }
   return c;
 }

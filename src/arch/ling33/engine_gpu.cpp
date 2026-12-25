@@ -1,6 +1,7 @@
 // B-Line · Native multi-card Battlemage SYCL/ESIMD GPU Engine for inclusionAI/Ling-3.3-flash.
 #include "xenithium/arch/ling33/engine_gpu.hpp"
 #include "xenithium/util/page_cache.hpp"
+#include "xenithium/kernels/hadamard.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -183,7 +184,7 @@ Ling33GpuEngine::~Ling33GpuEngine() noexcept {
       rel(rs.parent_dev);
       rel(rs.d_attn_split); rel(rs.part_m); rel(rs.part_l);
       rel(rs.bins_dev);
-      rel(rs.h_cur); rel(rs.h_norm); rel(rs.kda_out);
+      rel(rs.h_cur); rel(rs.h_norm); rel(rs.h_norm_rot); rel(rs.kda_out);
       rel(rs.q_buf); rel(rs.k_buf); rel(rs.v_buf); rel(rs.f_buf); rel(rs.g_buf);
       rel(rs.b_bf16); rel(rs.b_f32);
       rel(rs.csa_q_lat); rel(rs.csa_q_b); rel(rs.csa_q_abs); rel(rs.csa_q_pe);
@@ -354,6 +355,9 @@ void Ling33GpuEngine::load_weights(const model::Checkpoint &ck) {
 
     rs.h_cur = static_cast<bf16 *>(fab_.alloc(ur, R * H * sizeof(bf16)));
     rs.h_norm = static_cast<bf16 *>(fab_.alloc(ur, R * H * sizeof(bf16)));
+    if (cfg_.hadamard_block > 0) {
+      rs.h_norm_rot = static_cast<bf16 *>(fab_.alloc(ur, R * H * sizeof(bf16)));
+    }
     rs.kda_out = static_cast<bf16 *>(fab_.alloc(ur, R * P * sizeof(bf16)));
     rs.q_buf = static_cast<bf16 *>(fab_.alloc(ur, R * P * sizeof(bf16)));
     rs.k_buf = static_cast<bf16 *>(fab_.alloc(ur, R * P * sizeof(bf16)));
@@ -751,6 +755,12 @@ void Ling33GpuEngine::enqueue_decode_layer_local(int r, int l, int rows, int spl
 
     k_ling33_dense_q8_gemv_esimd(q, rows, cfg_.n_routed_experts, cfg_.hidden, rs.h_norm, ld.router_w.q8, ld.router_w.sc, rs.router_logits, false, true);
 
+    const bf16 *moe_x = rs.h_norm;
+    if (cfg_.hadamard_block > 0) {
+      if (!q.is_in_order()) throw std::invalid_argument("ling33: hadamard_block requires an in-order SYCL queue");
+      kernels::hadamard_transform_bf16(q, rs.h_norm, rs.h_norm_rot, rows, cfg_.hidden, cfg_.hadamard_block);
+      moe_x = rs.h_norm_rot;
+    }
     const float exp_lim = cfg_.expert_limit(l);
     const int exp_tot = ld.exp_hot_count + ld.exp_cold_count;
     if (ld.fmt.gu_fmt == Ling33ExpertFmt::int4_g128 && rows >= 2 && rows <= 16) {
@@ -759,28 +769,28 @@ void Ling33GpuEngine::enqueue_decode_layer_local(int r, int l, int rows, int spl
                                    ld.exp_begin, exp_tot, cfg_.norm_topk_prob, cfg_.routed_scaling_factor,
                                    rs.router_logits, ld.router_bias, rs.topk_ids, rs.topk_w, rs.bins_dev);
       k_ling33_moe_verify_binned_int4_esimd(q, rows, cfg_.topk, cfg_.hidden, cfg_.moe_intermediate,
-                                            ld.exp_begin, ld.exp_hot_count, exp_tot, rs.h_norm, rs.bins_dev,
+                                            ld.exp_begin, ld.exp_hot_count, exp_tot, moe_x, rs.bins_dev,
                                             rs.topk_ids, rs.topk_w,
                                             ld.gu_int4_pk, ld.gu_int4_sc, ld.dn_int4_pk, ld.dn_int4_sc,
                                             ld.cold_gu_int4_pk_host, ld.cold_gu_int4_sc_host,
                                             ld.cold_dn_int4_pk_host, ld.cold_dn_int4_sc_host,
-                                            rs.moe_act, rs.moe_part, exp_lim);
+                                            rs.moe_act, rs.moe_part, exp_lim, cfg_.hadamard_block);
     } else {
       k_ling33_route_noaux_tc_esimd(q, rows, cfg_.n_routed_experts, cfg_.n_group, cfg_.topk_group, cfg_.topk,
                                     cfg_.norm_topk_prob, cfg_.routed_scaling_factor,
                                     rs.router_logits, ld.router_bias, rs.topk_ids, rs.topk_w);
       if (ld.fmt.gu_fmt == Ling33ExpertFmt::int4_g128) {
         k_ling33_moe_int4_g128_esimd(q, rows, cfg_.topk, cfg_.hidden, cfg_.moe_intermediate,
-                                     ld.exp_begin, ld.exp_hot_count, exp_tot, rs.h_norm, rs.topk_ids, rs.topk_w,
+                                     ld.exp_begin, ld.exp_hot_count, exp_tot, moe_x, rs.topk_ids, rs.topk_w,
                                      ld.gu_int4_pk, ld.gu_int4_sc, ld.dn_int4_pk, ld.dn_int4_sc,
                                      ld.cold_gu_int4_pk_host, ld.cold_gu_int4_sc_host,
                                      ld.cold_dn_int4_pk_host, ld.cold_dn_int4_sc_host,
-                                     rs.moe_act, rs.moe_part, exp_lim);
+                                     rs.moe_act, rs.moe_part, exp_lim, cfg_.hadamard_block);
       } else if (ling33_fmt_is_iq(ld.fmt.gu_fmt)) {
         k_ling33_moe_iq_esimd(q, ld.fmt.gu_fmt, rows, cfg_.topk, cfg_.hidden, cfg_.moe_intermediate,
-                              ld.exp_begin, ld.exp_hot_count, exp_tot, rs.h_norm, rs.topk_ids, rs.topk_w,
+                              ld.exp_begin, ld.exp_hot_count, exp_tot, moe_x, rs.topk_ids, rs.topk_w,
                               ld.gu_iq_soa16, ld.dn_iq_soa16, ld.cold_gu_iq_host, ld.cold_dn_iq_host,
-                              rs.iq_tables, rs.moe_act, rs.moe_part, exp_lim);
+                              rs.iq_tables, rs.moe_act, rs.moe_part, exp_lim, cfg_.hadamard_block);
       }
     }
   }
@@ -1030,20 +1040,26 @@ void Ling33GpuEngine::run_prefill_chunk(int slot, const int32_t *tokens, int chu
                                       cfg_.norm_topk_prob, cfg_.routed_scaling_factor,
                                       rs.router_logits, ld.router_bias, rs.topk_ids, rs.topk_w);
 
+        const bf16 *moe_x = rs.h_norm;
+        if (cfg_.hadamard_block > 0) {
+          if (!q.is_in_order()) throw std::invalid_argument("ling33: hadamard_block requires an in-order SYCL queue");
+          kernels::hadamard_transform_bf16(q, rs.h_norm, rs.h_norm_rot, chunk, cfg_.hidden, cfg_.hadamard_block);
+          moe_x = rs.h_norm_rot;
+        }
         const float exp_lim = cfg_.expert_limit(l);
         const int exp_tot = ld.exp_hot_count + ld.exp_cold_count;
         if (ld.fmt.gu_fmt == Ling33ExpertFmt::int4_g128) {
           k_ling33_moe_int4_g128_esimd(q, chunk, cfg_.topk, cfg_.hidden, cfg_.moe_intermediate,
-                                       ld.exp_begin, ld.exp_hot_count, exp_tot, rs.h_norm, rs.topk_ids, rs.topk_w,
+                                       ld.exp_begin, ld.exp_hot_count, exp_tot, moe_x, rs.topk_ids, rs.topk_w,
                                        ld.gu_int4_pk, ld.gu_int4_sc, ld.dn_int4_pk, ld.dn_int4_sc,
                                        ld.cold_gu_int4_pk_host, ld.cold_gu_int4_sc_host,
                                        ld.cold_dn_int4_pk_host, ld.cold_dn_int4_sc_host,
-                                       rs.moe_act, rs.moe_part, exp_lim);
+                                       rs.moe_act, rs.moe_part, exp_lim, cfg_.hadamard_block);
         } else if (ling33_fmt_is_iq(ld.fmt.gu_fmt)) {
           k_ling33_moe_iq_esimd(q, ld.fmt.gu_fmt, chunk, cfg_.topk, cfg_.hidden, cfg_.moe_intermediate,
-                                ld.exp_begin, ld.exp_hot_count, exp_tot, rs.h_norm, rs.topk_ids, rs.topk_w,
+                                ld.exp_begin, ld.exp_hot_count, exp_tot, moe_x, rs.topk_ids, rs.topk_w,
                                 ld.gu_iq_soa16, ld.dn_iq_soa16, ld.cold_gu_iq_host, ld.cold_dn_iq_host,
-                                rs.iq_tables, rs.moe_act, rs.moe_part, exp_lim);
+                                rs.iq_tables, rs.moe_act, rs.moe_part, exp_lim, cfg_.hadamard_block);
         }
       }
     }

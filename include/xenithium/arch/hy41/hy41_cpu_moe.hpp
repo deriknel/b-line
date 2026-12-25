@@ -69,7 +69,7 @@ class Hy41CpuMoePool {
   void execute(int total_rows, int moe_hidden, int moe_inter, float swiglu_limit,
                const uint16_t *lat_in_bf16,
                const Hy41CpuExpertJob *jobs, int n_jobs,
-               float *lat_out_f32, bool zero_out = true);
+               float *lat_out_f32, bool zero_out = true, int hadamard_block = 0);
 
   // Launch cold expert jobs asynchronously on the pool so the caller can dispatch GPU hot experts
   // concurrently, then call wait_async() before adding lat_out_f32 onto the GPU result.

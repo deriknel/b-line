@@ -1,6 +1,7 @@
 // Xenithium · MoE decode block.
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/kernels/moe/moe.hpp"
+#include "xenithium/kernels/hadamard.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -2098,7 +2099,11 @@ void decode_x16(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x, cons
     dks = std::max(1, std::min(dks, s.inter_local() / kGroup));
   }
   const bf16 *xr = x;
-  if (!W8 && s.rot) {  // the routed experts' input in the rotated basis
+  if (!W8 && s.hadamard_block > 0) {
+    if (!q.is_in_order()) throw std::invalid_argument("moe_decode: hadamard_block requires an in-order SYCL queue");
+    hadamard_transform_bf16(q, x, sc.xr, rows, s.hidden, s.hadamard_block);
+    xr = sc.xr;
+  } else if (!W8 && s.rot) {  // the routed experts' input in the rotated basis
     moe_hadamard_rows(q, rows, s.hidden, s.hidden, x, sc.xr, kGroup);
     xr = sc.xr;
   }
@@ -2125,7 +2130,9 @@ void decode_x16(sycl::queue &q, const MoeShape &s, int rows, const bf16 *x, cons
     if (mc == 7) e.gate_up = gu.template operator()<7>(), done = true;
   }
   if (!done) e.gate_up = gu.template operator()<kM>();
-  if (!W8 && s.rot)  // the routed slots' h, this card's inter_local columns ([slot][row][max(inter, shared_inter)])
+  if (!W8 && s.hadamard_block > 0)
+    hadamard_transform_bf16(q, sc.h, sc.h, hrows, s.inter_local(), s.hadamard_block, HW, HW);
+  else if (!W8 && s.rot)  // the routed slots' h, this card's inter_local columns ([slot][row][max(inter, shared_inter)])
     moe_hadamard_rows(q, hrows, s.inter_local(), HW, sc.h, sc.h, kHalf);
   done = false;
   if constexpr (kM == 4) {

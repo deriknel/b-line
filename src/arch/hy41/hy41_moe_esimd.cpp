@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 nxtlvltech. B-Line, built on Niluthon's Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #include "xenithium/arch/hy41/hy41_moe_esimd.hpp"
+#include "xenithium/kernels/hadamard.hpp"
 #include "../nemochonk/iq_grids.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
@@ -506,7 +507,7 @@ void submit_int4_reduce_stage(sycl::queue &q, int total_rows, int n_jobs, int mo
 void k_hy41_moe_int4_batched_esimd(sycl::queue &q, int total_rows, int n_jobs, int moe_hidden, int moe_inter,
                                    const bf16 *lat_in, const Hy41Int4BatchedJob *jobs_dev,
                                    float swiglu_limit, bf16 *act_scratch, float *part_scratch,
-                                   float *lat_out_f32, bool zero_out) {
+                                   float *lat_out_f32, bool zero_out, int hadamard_block) {
   if (total_rows <= 0) return;
   sycl::event ev_zero;
   bool has_zero = false;
@@ -519,6 +520,7 @@ void k_hy41_moe_int4_batched_esimd(sycl::queue &q, int total_rows, int n_jobs, i
     throw std::invalid_argument("k_hy41_moe_int4_batched_esimd: dims must be multiples of 128");
   }
   sycl::event ev_gu = submit_int4_gu_stage(q, n_jobs, nullptr, moe_hidden, moe_inter, lat_in, jobs_dev, swiglu_limit, act_scratch, 8);
+  if (hadamard_block > 0) ev_gu = kernels::hadamard_transform_bf16(q, act_scratch, act_scratch, n_jobs * 8, moe_inter, hadamard_block, 0, 0, &ev_gu);
   sycl::event ev_dn = submit_int4_dn_stage(q, n_jobs, nullptr, moe_hidden, moe_inter, act_scratch, jobs_dev, part_scratch, ev_gu, 8);
   submit_int4_reduce_stage(q, total_rows, n_jobs, moe_hidden, jobs_dev, part_scratch, lat_out_f32, ev_dn, has_zero, ev_zero, 8);
 }
@@ -673,12 +675,13 @@ void k_hy41_moe_int4_batched_esimd_bf16(sycl::queue &q, int total_rows, int max_
                                         const int32_t *n_jobs_dev, int moe_hidden, int moe_inter,
                                         const bf16 *lat_in, const Hy41Int4BatchedJob *jobs_dev,
                                         float swiglu_limit, bf16 *act_scratch, float *part_scratch,
-                                        bf16 *lat_out_bf16, int out_row_stride) {
+                                        bf16 *lat_out_bf16, int out_row_stride, int hadamard_block) {
   if (total_rows <= 0 || max_jobs <= 0) return;
   if ((moe_hidden % 128) != 0 || (moe_inter % 128) != 0) {
     throw std::invalid_argument("k_hy41_moe_int4_batched_esimd_bf16: dims must be multiples of 128");
   }
   sycl::event ev_gu = submit_int4_gu_stage(q, max_jobs, n_jobs_dev, moe_hidden, moe_inter, lat_in, jobs_dev, swiglu_limit, act_scratch, 8);
+  if (hadamard_block > 0) ev_gu = kernels::hadamard_transform_bf16(q, act_scratch, act_scratch, max_jobs * 8, moe_inter, hadamard_block, 0, 0, &ev_gu);
   sycl::event ev_dn = submit_int4_dn_stage(q, max_jobs, n_jobs_dev, moe_hidden, moe_inter, act_scratch, jobs_dev, part_scratch, ev_gu, 8);
   submit_int4_reduce_bf16_stage(q, total_rows, max_jobs, n_jobs_dev, moe_hidden, jobs_dev, part_scratch, lat_out_bf16, ev_dn, 8, out_row_stride);
 }
@@ -2340,7 +2343,7 @@ void k_hy41_moe_int4_soa16_xmx_batched_esimd(sycl::queue &q, int total_rows, int
                                              int moe_hidden, int moe_inter,
                                              const bf16 *lat_in, const Hy41Int4BatchedJob *jobs_dev,
                                              float swiglu_limit, bf16 *act_scratch, float *part_scratch,
-                                             float *lat_out_f32, bool zero_out, int max_nt_hint) {
+                                             float *lat_out_f32, bool zero_out, int max_nt_hint, int hadamard_block) {
   if (total_rows <= 0) return;
   sycl::event ev_zero;
   bool has_zero = false;
@@ -2358,6 +2361,7 @@ void k_hy41_moe_int4_soa16_xmx_batched_esimd(sycl::queue &q, int total_rows, int
   const int hint = (max_nt_hint > 0) ? max_nt_hint : 8;
   const int m_cap = (hint <= 1) ? 1 : (hint <= 4 ? 4 : 8);
   sycl::event ev_gu = dispatch_int4_xmx_gu(q, n_jobs, nullptr, moe_hidden, moe_inter, lat_in, jobs_dev, swiglu_limit, act_scratch, m_cap);
+  if (hadamard_block > 0) ev_gu = kernels::hadamard_transform_bf16(q, act_scratch, act_scratch, n_jobs * m_cap, moe_inter, hadamard_block, 0, 0, &ev_gu);
   sycl::event ev_dn = dispatch_int4_xmx_dn(q, n_jobs, nullptr, moe_hidden, moe_inter, act_scratch, jobs_dev, part_scratch, ev_gu, m_cap);
   submit_int4_reduce_stage(q, total_rows, n_jobs, moe_hidden, jobs_dev, part_scratch, lat_out_f32, ev_dn, has_zero, ev_zero, m_cap);
 }
@@ -2366,7 +2370,7 @@ void k_hy41_moe_int4_soa16_xmx_batched_esimd_bf16(sycl::queue &q, int total_rows
                                                   const int32_t *n_jobs_dev, int moe_hidden, int moe_inter,
                                                   const bf16 *lat_in, const Hy41Int4BatchedJob *jobs_dev,
                                                   float swiglu_limit, bf16 *act_scratch, float *part_scratch,
-                                                  bf16 *lat_out_bf16, int max_nt_hint, int out_row_stride) {
+                                                  bf16 *lat_out_bf16, int max_nt_hint, int out_row_stride, int hadamard_block) {
   if (total_rows <= 0 || max_jobs <= 0) return;
   if ((moe_hidden % 128) != 0 || (moe_inter % 128) != 0) {
     throw std::invalid_argument("k_hy41_moe_int4_soa16_xmx_batched_esimd_bf16: dims must be multiples of 128");
@@ -2383,23 +2387,28 @@ void k_hy41_moe_int4_soa16_xmx_batched_esimd_bf16(sycl::queue &q, int total_rows
     if (use_ksplit6) {
       if (use_m1_direct) {
         sycl::event ev_gu = submit_int4_gu_compact1<true, 6>(q, max_jobs, n_jobs_dev, moe_hidden, moe_inter, lat_in, jobs_dev, swiglu_limit, act_scratch);
+        if (hadamard_block > 0) ev_gu = kernels::hadamard_transform_bf16(q, act_scratch, act_scratch, max_jobs, moe_inter, hadamard_block, 0, 0, &ev_gu);
         submit_int4_dn_reduce1_bf16<true, 6>(q, max_jobs, n_jobs_dev, moe_hidden, moe_inter, act_scratch, jobs_dev, lat_out_bf16, ev_gu);
       } else {
         sycl::event ev_gu = submit_int4_gu_compact1<false, 6>(q, max_jobs, n_jobs_dev, moe_hidden, moe_inter, lat_in, jobs_dev, swiglu_limit, act_scratch);
+        if (hadamard_block > 0) ev_gu = kernels::hadamard_transform_bf16(q, act_scratch, act_scratch, max_jobs, moe_inter, hadamard_block, 0, 0, &ev_gu);
         submit_int4_dn_reduce1_bf16<false, 6>(q, max_jobs, n_jobs_dev, moe_hidden, moe_inter, act_scratch, jobs_dev, lat_out_bf16, ev_gu);
       }
     } else {
       if (use_m1_direct) {
         sycl::event ev_gu = submit_int4_gu_compact1<true, 4>(q, max_jobs, n_jobs_dev, moe_hidden, moe_inter, lat_in, jobs_dev, swiglu_limit, act_scratch);
+        if (hadamard_block > 0) ev_gu = kernels::hadamard_transform_bf16(q, act_scratch, act_scratch, max_jobs, moe_inter, hadamard_block, 0, 0, &ev_gu);
         submit_int4_dn_reduce1_bf16<true, 4>(q, max_jobs, n_jobs_dev, moe_hidden, moe_inter, act_scratch, jobs_dev, lat_out_bf16, ev_gu);
       } else {
         sycl::event ev_gu = submit_int4_gu_compact1<false, 4>(q, max_jobs, n_jobs_dev, moe_hidden, moe_inter, lat_in, jobs_dev, swiglu_limit, act_scratch);
+        if (hadamard_block > 0) ev_gu = kernels::hadamard_transform_bf16(q, act_scratch, act_scratch, max_jobs, moe_inter, hadamard_block, 0, 0, &ev_gu);
         submit_int4_dn_reduce1_bf16<false, 4>(q, max_jobs, n_jobs_dev, moe_hidden, moe_inter, act_scratch, jobs_dev, lat_out_bf16, ev_gu);
       }
     }
     return;
   }
   sycl::event ev_gu = dispatch_int4_xmx_gu(q, max_jobs, n_jobs_dev, moe_hidden, moe_inter, lat_in, jobs_dev, swiglu_limit, act_scratch, m_cap);
+  if (hadamard_block > 0) ev_gu = kernels::hadamard_transform_bf16(q, act_scratch, act_scratch, max_jobs * m_cap, moe_inter, hadamard_block, 0, 0, &ev_gu);
   sycl::event ev_dn = dispatch_int4_xmx_dn(q, max_jobs, n_jobs_dev, moe_hidden, moe_inter, act_scratch, jobs_dev, part_scratch, ev_gu, m_cap);
   submit_int4_reduce_bf16_stage(q, total_rows, max_jobs, n_jobs_dev, moe_hidden, jobs_dev, part_scratch, lat_out_bf16, ev_dn, m_cap, out_row_stride);
 }
@@ -2533,7 +2542,7 @@ void k_hy41_moe_mixed_batched_esimd(sycl::queue &q, int total_rows, int n_jobs, 
                                     const Hy41IqTablesDev *tables, const bf16 *lat_in,
                                     const Hy41Int4BatchedJob *int4_jobs_dev, const Hy41IqBatchedJob *iq_jobs_dev,
                                     float swiglu_limit, bf16 *act_scratch, float *part_scratch,
-                                    float *lat_out_f32, bool zero_out, int max_nt_hint, bool int4_soa16) {
+                                    float *lat_out_f32, bool zero_out, int max_nt_hint, bool int4_soa16, int hadamard_block) {
   if (total_rows <= 0) return;
   sycl::event ev_zero;
   bool has_zero = false;
@@ -2577,6 +2586,7 @@ void k_hy41_moe_mixed_batched_esimd(sycl::queue &q, int total_rows, int n_jobs, 
       ev_gu = dispatch_iq_gu<1>(q, n_jobs, nullptr, moe_hidden, moe_inter, *tables, lat_in, iq_jobs_dev, swiglu_limit, act_scratch, eff_cap);
       break;
   }
+  if (hadamard_block > 0) ev_gu = kernels::hadamard_transform_bf16(q, act_scratch, act_scratch, n_jobs * eff_cap, moe_inter, hadamard_block, 0, 0, &ev_gu);
 
   sycl::event ev_dn;
   switch (dn_fmt) {
@@ -2610,7 +2620,7 @@ void k_hy41_moe_mixed_batched_esimd_bf16(sycl::queue &q, int total_rows, int max
                                          const Hy41Int4BatchedJob *int4_jobs_dev, const Hy41IqBatchedJob *iq_jobs_dev,
                                          float swiglu_limit, bf16 *act_scratch, float *part_scratch,
                                          bf16 *lat_out_bf16, int max_nt_hint, bool int4_soa16,
-                                         int out_row_stride) {
+                                         int out_row_stride, int hadamard_block) {
   if (total_rows <= 0 || max_jobs <= 0) return;
   if ((moe_hidden % 256) != 0 || (moe_inter % 256) != 0) {
     throw std::invalid_argument("k_hy41_moe_mixed_batched_esimd_bf16: dims must be multiples of 256");
@@ -2660,6 +2670,7 @@ void k_hy41_moe_mixed_batched_esimd_bf16(sycl::queue &q, int total_rows, int max
                      : dispatch_iq_gu<1>(q, max_jobs, n_jobs_dev, moe_hidden, moe_inter, *tables, lat_in, iq_jobs_dev, swiglu_limit, act_scratch, eff_cap);
       break;
   }
+  if (hadamard_block > 0) ev_gu = kernels::hadamard_transform_bf16(q, act_scratch, act_scratch, max_jobs * eff_cap, moe_inter, hadamard_block, 0, 0, &ev_gu);
 
   if (fused1) {
     switch (dn_fmt) {
@@ -2983,7 +2994,7 @@ void k_hy41_moe_int4_soa16_prefill_xmx(sycl::queue &q, int total_rows, int n_job
                                        const bf16 *lat_in, const Hy41Int4PrefillJob *jobs_dev,
                                        float swiglu_limit, bf16 *act_scratch, float *part_scratch,
                                        float *lat_out_f32, bool zero_out,
-                                       bf16 *lat_out_bf16, int out_row_stride) {
+                                       bf16 *lat_out_bf16, int out_row_stride, int hadamard_block) {
   if (total_rows <= 0) return;
   const bool direct_bf16 = (lat_out_bf16 != nullptr);
   sycl::event ev_zero;
@@ -3090,6 +3101,9 @@ void k_hy41_moe_int4_soa16_prefill_xmx(sycl::queue &q, int total_rows, int n_job
     });
   });
 
+    if (hadamard_block > 0) {
+      ev_gu = kernels::hadamard_transform_bf16(q, act_scratch, act_scratch, n_jobs * 16, moe_inter, hadamard_block, 0, 0, &ev_gu);
+    }
     ev_dn = hy41_moe_dispatch_stream(q, [&](auto st_tag) {
     constexpr bool StreamL2 = decltype(st_tag)::value;
     return q.submit([&](sycl::handler &h) {
@@ -3189,6 +3203,9 @@ void k_hy41_moe_int4_soa16_prefill_xmx(sycl::queue &q, int total_rows, int n_job
     });
   });
 
+    if (hadamard_block > 0) {
+      ev_gu = kernels::hadamard_transform_bf16(q, act_scratch, act_scratch, n_jobs * 16, moe_inter, hadamard_block, 0, 0, &ev_gu);
+    }
     ev_dn = hy41_moe_dispatch_stream(q, [&](auto st_tag) {
     constexpr bool StreamL2 = decltype(st_tag)::value;
     return q.submit([&](sycl::handler &h) {
@@ -3423,7 +3440,7 @@ void k_hy41_moe_int4_soa16_prefill32_xmx(sycl::queue &q, int total_rows, int n_j
                                          const bf16 *lat_in, const Hy41Int4Prefill32Job *jobs_dev,
                                          float swiglu_limit, bf16 *act_scratch, float *part_scratch,
                                          float *lat_out_f32, bool zero_out,
-                                         bf16 *lat_out_bf16, int out_row_stride) {
+                                         bf16 *lat_out_bf16, int out_row_stride, int hadamard_block) {
   if (total_rows <= 0) return;
   const bool direct_bf16 = (lat_out_bf16 != nullptr);
   sycl::event ev_zero;
@@ -3544,6 +3561,7 @@ void k_hy41_moe_int4_soa16_prefill32_xmx(sycl::queue &q, int total_rows, int n_j
   });
   });
 
+  if (hadamard_block > 0) ev_gu = kernels::hadamard_transform_bf16(q, act_scratch, act_scratch, n_jobs * 32, moe_inter, hadamard_block, 0, 0, &ev_gu);
   sycl::event ev_dn = hy41_moe_dispatch_stream(q, [&](auto st_tag) {
     constexpr bool StreamL2 = decltype(st_tag)::value;
     return q.submit([&](sycl::handler &h) {

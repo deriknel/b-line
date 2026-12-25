@@ -65,6 +65,7 @@ struct Config {
 
   float rms_eps = 1e-6f;
   int fp8_block_size = 128;
+  int hadamard_block = 0;  // bline-quant V3 pre-rotated weights (0 = off, 128 or 256)
 
   // Special tokens & context
   int max_position_embeddings = 1048576;

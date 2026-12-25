@@ -244,6 +244,7 @@ class Ling33GpuEngine final : public core::StepModel {
     // Batched step/prefill activations & scratch
     bf16 *h_cur = nullptr;
     bf16 *h_norm = nullptr;
+    bf16 *h_norm_rot = nullptr;  // allocated ONLY when cfg_.hadamard_block > 0
     bf16 *kda_out = nullptr;
     bf16 *q_buf = nullptr;
     bf16 *k_buf = nullptr;

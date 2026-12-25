@@ -1,6 +1,7 @@
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include <cstdlib>
 #include "xenithium/arch/qwen38/model.hpp"
+#include "xenithium/kernels/hadamard.hpp"
 #include "xenithium/arch/common/gpu_sample.hpp"
 #include "xenithium/arch/qwen38/decode_profile.hpp"
 #include "xenithium/arch/qwen38/decode_tuning.hpp"
@@ -241,11 +242,19 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   ms_ = MoeSet::from(*dense_, cfg_, nc_, opt.moe_tp);
   ms_.shape.down_bf16 = opt.moe_down_bf16;
   ms_.shape.rot = cfg_.w_rotate || opt.moe_rotate;  // experts baked in a block-Hadamard basis
+  ms_.shape.hadamard_block = cfg_.hadamard_block;
+  if (cfg_.hadamard_block > 0) {
+    if (ms_.shape.rot) throw std::invalid_argument("qwen38 model: hadamard_block cannot be combined with moe_rotate");
+    if (opt.prefill_moe_a8) throw std::invalid_argument("qwen38 model: hadamard_block packs use BF16 activations (disable --prefill-moe w4a8)");
+    if (opt.decode_moe_a8 == 1) throw std::invalid_argument("qwen38 model: hadamard_block packs use BF16 activations (disable --decode-moe w4a8)");
+    kernels::validate_hadamard_block(cfg_.hadamard_block, cfg_.hidden, "qwen38 hidden");
+    kernels::validate_hadamard_block(cfg_.hadamard_block, ms_.shape.inter_local(), "qwen38 inter_local");
+  }
   ms_.shape.w4_bias = opt.prefill_moe_bias;  // read only by the prefill W4A16 block gate_up
   // decode W4A8 (the prefill path's numerics; tp only); by default as the checkpoint was tuned
-  ms_.shape.a8 = (opt.decode_moe_a8 < 0 ? cfg_.act_bits == 8 : opt.decode_moe_a8 != 0) && opt.moe_tp;
+  ms_.shape.a8 = (cfg_.hadamard_block == 0) && (opt.decode_moe_a8 < 0 ? cfg_.act_bits == 8 : opt.decode_moe_a8 != 0) && opt.moe_tp;
   ms_.shape.rows_cap = step_cap_;  // the MoE's scratch by the largest step
-  if (step_cap_ > k::kStepRows32 && (ms_.shape.rot || ms_.shape.a8 || !opt.moe_tp || opt.moe_cpu.mode != "off"))
+  if (step_cap_ > k::kStepRows32 && (ms_.shape.rot || ms_.shape.hadamard_block > 0 || ms_.shape.a8 || !opt.moe_tp || opt.moe_cpu.mode != "off"))
     throw std::invalid_argument("qwen38 model: steps above 32 rows run the W4A16 experts tensor-parallel, without rotation and without the CPU path");
   gs_ = GdnSet::from(*dense_, cfg_, nc_);
   if (opt.w4_rot && ls_.w4_overrides > 0) {

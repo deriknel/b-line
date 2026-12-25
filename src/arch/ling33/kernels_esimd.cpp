@@ -6,6 +6,7 @@
 //   - Zero FP64 ops on GPU; interleaved RoPE uses host-FP64-exact cos/sin tables (ZERO native/esimd sin/cos!).
 //   - Compact SIMD-16 working sets to guarantee 0 BMG register spills.
 #include "xenithium/arch/ling33/kernels_esimd.hpp"
+#include "xenithium/kernels/hadamard.hpp"
 #include "../nemochonk/iq_grids.hpp"
 #include "../nemotron_h/iq2xs_grid.hpp"
 
@@ -1379,10 +1380,11 @@ sycl::event k_ling33_moe_int4_g128_esimd(
     const uint32_t *dn_pk_soa16, const uint16_t *dn_sc_soa16,
     const uint32_t *cold_gu_pk_host, const uint16_t *cold_gu_sc_host,
     const uint32_t *cold_dn_pk_host, const uint16_t *cold_dn_sc_host,
-    bf16 *act_scratch, float *out_f32_accum, float swiglu_limit) {
+    bf16 *act_scratch, float *out_f32_accum, float swiglu_limit, int hadamard_block) {
   if (rows <= 0 || topk <= 0 || (hidden % 128) != 0 || (moe_inter % 128) != 0 || total_count <= 0 || hot_count < 0 || hot_count > total_count) {
     throw std::invalid_argument("k_ling33_moe_int4_g128_esimd: invalid dims");
   }
+  if (hadamard_block > 0) kernels::validate_hadamard_block(hadamard_block, moe_inter, "ling33 int4 moe_inter");
   const bool use_stuc = ling33_allow_stream_l2(q, true);
   const MoeInt4GuArgs ga{x_in, topk_ids, gu_pk_soa16, gu_sc_soa16, cold_gu_pk_host, cold_gu_sc_host, act_scratch,
                          rows, topk, hidden, moe_inter, expert_begin, hot_count, total_count, swiglu_limit};
@@ -1449,6 +1451,9 @@ sycl::event k_ling33_moe_int4_g128_esimd(
           });
     });
 
+    if (hadamard_block > 0) {
+      ev_gu = kernels::hadamard_transform_bf16(q, act_scratch, act_scratch, rows * topk, moe_inter, hadamard_block, 0, 0, &ev_gu);
+    }
     const size_t dn_work = static_cast<size_t>(rows) * static_cast<size_t>(hidden);
     return q.submit([&](sycl::handler &h) {
       h.depends_on(ev_gu);
@@ -1508,10 +1513,11 @@ sycl::event k_ling33_moe_iq_esimd(
     const uint16_t *gu_iq_soa16, const uint16_t *dn_iq_soa16,
     const uint16_t *cold_gu_iq_host, const uint16_t *cold_dn_iq_host,
     const Ling33IqTablesDev &tables,
-    bf16 *act_scratch, float *out_f32_accum, float swiglu_limit) {
+    bf16 *act_scratch, float *out_f32_accum, float swiglu_limit, int hadamard_block) {
   if (!ling33_fmt_is_iq(fmt) || rows <= 0 || topk <= 0 || (hidden % 256) != 0 || (moe_inter % 256) != 0 || total_count <= 0 || hot_count < 0 || hot_count > total_count) {
     throw std::invalid_argument("k_ling33_moe_iq_esimd: invalid IQ format or dims");
   }
+  if (hadamard_block > 0) kernels::validate_hadamard_block(hadamard_block, moe_inter, "ling33 iq moe_inter");
   const int bb = ling33_iq_block_bytes(fmt);
   const uint64_t *grid = nullptr;
   int kind = 0;
@@ -1572,6 +1578,9 @@ sycl::event k_ling33_moe_iq_esimd(
           });
     });
 
+    if (hadamard_block > 0) {
+      ev_gu = kernels::hadamard_transform_bf16(q, act_scratch, act_scratch, rows * topk, moe_inter, hadamard_block, 0, 0, &ev_gu);
+    }
     const size_t dn_work = static_cast<size_t>(rows) * static_cast<size_t>(hidden);
     return q.submit([&](sycl::handler &h) {
       h.depends_on(ev_gu);
@@ -2307,10 +2316,11 @@ sycl::event k_ling33_moe_verify_binned_int4_esimd(
     const uint32_t *dn_pk_soa16, const uint16_t *dn_sc_soa16,
     const uint32_t *cold_gu_pk_host, const uint16_t *cold_gu_sc_host,
     const uint32_t *cold_dn_pk_host, const uint16_t *cold_dn_sc_host,
-    bf16 *act_scratch, float *out_f32_accum, float swiglu_limit) {
+    bf16 *act_scratch, float *out_f32_accum, float swiglu_limit, int hadamard_block) {
   if (rows <= 0 || rows > 16 || topk <= 0 || (hidden % 128) != 0 || (moe_inter % 128) != 0 || total_count <= 0) {
     throw std::invalid_argument("k_ling33_moe_verify_binned_int4_esimd: invalid dims");
   }
+  if (hadamard_block > 0) kernels::validate_hadamard_block(hadamard_block, moe_inter, "ling33 binned moe_inter");
   const bool use_stuc = ling33_allow_stream_l2(q, true);
   const MoeBinnedInt4GuArgs ga{x_in, bins_dev, gu_pk_soa16, gu_sc_soa16, cold_gu_pk_host, cold_gu_sc_host,
                                act_scratch, topk, hidden, moe_inter, expert_begin, hot_count, total_count, swiglu_limit};
@@ -2381,6 +2391,9 @@ sycl::event k_ling33_moe_verify_binned_int4_esimd(
           });
     });
 
+    if (hadamard_block > 0) {
+      ev_gu = kernels::hadamard_transform_bf16(q, act_scratch, act_scratch, rows * topk, moe_inter, hadamard_block, 0, 0, &ev_gu);
+    }
     const size_t dn_work = static_cast<size_t>(rows) * static_cast<size_t>(hidden);
     return q.submit([&](sycl::handler &h) {
       h.depends_on(ev_gu);

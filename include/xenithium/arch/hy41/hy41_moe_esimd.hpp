@@ -53,7 +53,7 @@ void k_hy41_moe_int4_multirow_esimd(sycl::queue &q, int n_tok, int moe_hidden, i
 void k_hy41_moe_int4_batched_esimd(sycl::queue &q, int total_rows, int n_jobs, int moe_hidden, int moe_inter,
                                    const bf16 *lat_in, const Hy41Int4BatchedJob *jobs_dev,
                                    float swiglu_limit, bf16 *act_scratch, float *part_scratch,
-                                   float *lat_out_f32, bool zero_out = true);
+                                   float *lat_out_f32, bool zero_out = true, int hadamard_block = 0);
 
 // Graph-optimized pure-VRAM overload: ZERO q.memset, direct BF16 output (eliminates k_f32_to_bf16!),
 // and device-side *n_jobs_dev early exit so static SYCL graphs skip empty slots on rows=1..8!
@@ -61,7 +61,7 @@ void k_hy41_moe_int4_batched_esimd_bf16(sycl::queue &q, int total_rows, int max_
                                         const int32_t *n_jobs_dev, int moe_hidden, int moe_inter,
                                         const bf16 *lat_in, const Hy41Int4BatchedJob *jobs_dev,
                                         float swiglu_limit, bf16 *act_scratch, float *part_scratch,
-                                        bf16 *lat_out_bf16, int out_row_stride = 0);
+                                        bf16 *lat_out_bf16, int out_row_stride = 0, int hadamard_block = 0);
 
 // Lossless on-load SOA-16 tile repack for Wave 1 INT4-g128 (+0 bytes VRAM, exact 64B cache-line loads):
 // Input  pk: [n_exp, out_dim, cols/8] uint32_t, sc: [n_exp, out_dim, cols/128] uint16_t (BF16 bits)
@@ -76,13 +76,15 @@ void k_hy41_moe_int4_soa16_xmx_batched_esimd(sycl::queue &q, int total_rows, int
                                              int moe_hidden, int moe_inter,
                                              const bf16 *lat_in, const Hy41Int4BatchedJob *jobs_dev,
                                              float swiglu_limit, bf16 *act_scratch, float *part_scratch,
-                                             float *lat_out_f32, bool zero_out = true, int max_nt_hint = 8);
+                                             float *lat_out_f32, bool zero_out = true, int max_nt_hint = 8,
+                                             int hadamard_block = 0);
 
 void k_hy41_moe_int4_soa16_xmx_batched_esimd_bf16(sycl::queue &q, int total_rows, int max_jobs,
                                                   const int32_t *n_jobs_dev, int moe_hidden, int moe_inter,
                                                   const bf16 *lat_in, const Hy41Int4BatchedJob *jobs_dev,
                                                   float swiglu_limit, bf16 *act_scratch, float *part_scratch,
-                                                  bf16 *lat_out_bf16, int max_nt_hint = 8, int out_row_stride = 0);
+                                                  bf16 *lat_out_bf16, int max_nt_hint = 8, int out_row_stride = 0,
+                                                  int hadamard_block = 0);
 
 // M=16 Single-Read-Per-Expert Grouped XMX MoE Prefill (reads each 3.65 MiB expert ONCE per 16 tokens -> 2x faster MoE prefill!)
 struct Hy41Int4PrefillJob {
@@ -102,7 +104,8 @@ void k_hy41_moe_int4_soa16_prefill_xmx(sycl::queue &q, int total_rows, int n_job
                                        const bf16 *lat_in, const Hy41Int4PrefillJob *jobs_dev,
                                        float swiglu_limit, bf16 *act_scratch, float *part_scratch,
                                        float *lat_out_f32, bool zero_out = true,
-                                       bf16 *lat_out_bf16 = nullptr, int out_row_stride = 0);
+                                       bf16 *lat_out_bf16 = nullptr, int out_row_stride = 0,
+                                       int hadamard_block = 0);
 
 // M=32 Single-Read-Per-Expert Cooperative SLM s4x8 XMX MoE Prefill (2x less DRAM @ batch=1024, -30% jobs @ batch=512!)
 struct Hy41Int4Prefill32Job {
@@ -122,7 +125,8 @@ void k_hy41_moe_int4_soa16_prefill32_xmx(sycl::queue &q, int total_rows, int n_j
                                          const bf16 *lat_in, const Hy41Int4Prefill32Job *jobs_dev,
                                          float swiglu_limit, bf16 *act_scratch, float *part_scratch,
                                          float *lat_out_f32, bool zero_out = true,
-                                         bf16 *lat_out_bf16 = nullptr, int out_row_stride = 0);
+                                         bf16 *lat_out_bf16 = nullptr, int out_row_stride = 0,
+                                         int hadamard_block = 0);
 
 // ---------------------------------------------------------------------------
 // 2) Wave 2 SOA-16 IQ3_S / IQ2_S / IQ2_XXS Multi-Row (k=1..8) ESIMD Kernels
@@ -262,7 +266,7 @@ void k_hy41_moe_mixed_batched_esimd(sycl::queue &q, int total_rows, int n_jobs, 
                                     const Hy41IqBatchedJob *iq_jobs_dev,
                                     float swiglu_limit, bf16 *act_scratch, float *part_scratch,
                                     float *lat_out_f32, bool zero_out = true, int max_nt_hint = 8,
-                                    bool int4_soa16 = false);
+                                    bool int4_soa16 = false, int hadamard_block = 0);
 
 // Graph-optimized pure-VRAM Wave 1+2 mixed-matrix overload: ZERO q.memset, direct BF16 output,
 // device-side *n_jobs_dev early exit -> 100% capturable inside L0-42L-single SYCL graph!
@@ -275,6 +279,7 @@ void k_hy41_moe_mixed_batched_esimd_bf16(sycl::queue &q, int total_rows, int max
                                          const Hy41IqBatchedJob *iq_jobs_dev,
                                          float swiglu_limit, bf16 *act_scratch, float *part_scratch,
                                          bf16 *lat_out_bf16, int max_nt_hint = 8,
-                                         bool int4_soa16 = false, int out_row_stride = 0);
+                                         bool int4_soa16 = false, int out_row_stride = 0,
+                                         int hadamard_block = 0);
 
 }  // namespace xenithium::arch::hy41

@@ -83,6 +83,8 @@ struct MoeShape {
   // W_dn H_64 along inter). Their input is then bf16(H_128 x) (x itself stays for the router and the
   // shared expert) and their h is bf16(H_64 h) before the down projection (or its int8 quant).
   bool rot = false;
+  // bline-quant V3 block-Hadamard pre-rotated experts (0 = off, 128 or 256; mutually exclusive with legacy rot).
+  int hadamard_block = 0;
   // Decode W4A8 (moe_decode only; moe_rows takes its own a8 argument). The routed experts'
   // input x (bf16(H x) under rot) is quantised to int8 per (row, 128-group) and h (bf16(H h) under rot)
   // per (slot row, 64-group), with row_quant.hpp's rule, into MoeScratch xq / xs / hq / hs; gate_up and

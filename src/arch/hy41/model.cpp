@@ -35,6 +35,7 @@
 #include "xenithium/arch/hy41/sparse_verify_reuse.hpp"
 #include "xenithium/util/page_cache.hpp"
 #include "xenithium/arch/hy41/hy41_moe_esimd.hpp"
+#include "xenithium/kernels/hadamard.hpp"
 #include "xenithium/arch/hy41/weights.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/hybrid_kv.hpp"
@@ -193,6 +194,7 @@ struct CardScratch {
   int32_t *topk_idx = nullptr;      // [max_rows, 16]
   float *topk_w = nullptr;          // [max_rows, 16]
   bf16 *lat_in = nullptr;           // [max_rows, 1536]
+  bf16 *lat_in_rot = nullptr;       // [max_rows, 1536], allocated ONLY when cfg.hadamard_block > 0
   float *lat_out_f32 = nullptr;     // [max_rows, 1536]
   bf16 *lat_out_bf16 = nullptr;     // [max_rows, 1536]
   bf16 *routed_out = nullptr;       // [max_rows, H]
@@ -762,6 +764,9 @@ struct Model::Impl {
       s.topk_idx = s.alloc_dev<int32_t>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.topk));
       s.topk_w = s.alloc_dev<float>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.topk));
       s.lat_in = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.moe_hidden));
+      if (cfg.hadamard_block > 0) {
+        s.lat_in_rot = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.moe_hidden));
+      }
       s.lat_out_f32 = s.alloc_dev<float>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.moe_hidden));
       s.lat_out_bf16 = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.moe_hidden));
       s.routed_out = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.hidden));
@@ -1222,7 +1227,8 @@ struct Model::Impl {
     // 2) Concurrently dispatch ALL hot VRAM experts on ALL `tp` GPUs:
     // Prefer batched INT4-SOA16-XMX ESIMD (0 oneDNN, 0 BF16 weight dequant, 3 launches/layer!) over serial oneDNN loop;
     // keep XEN_HY41_MOE_PF_ONEDNN=1 opt-in fallback for legacy non-SOA16 weights.
-    static const bool use_moe_pf_onednn = env_flag_on("XEN_HY41_MOE_PF_ONEDNN", false);
+    static const bool use_moe_pf_onednn_env = env_flag_on("XEN_HY41_MOE_PF_ONEDNN", false);
+    const bool use_moe_pf_onednn = use_moe_pf_onednn_env && (cfg.hadamard_block == 0);
     static const bool use_moe_pf_m32 = env_flag_on("XEN_HY41_MOE_PF_M32", true);
     static const bool use_moe_pf_s8 = env_flag_on("XEN_HY41_MOE_PF_S8", true);
     const bool allow_xmx = use_moe_pf_onednn && (rows >= 32) && (rows <= 512);
@@ -1254,6 +1260,12 @@ struct Model::Impl {
       auto &s = cs[static_cast<size_t>(rank)];
       auto &wcard = cw[static_cast<size_t>(rank)];
       const auto &lw = wcard.layers[static_cast<size_t>(lid)];
+      const bf16 *lat_in_moe = s.lat_in;
+      if (cfg.hadamard_block > 0) {
+        if (!q.is_in_order()) throw std::invalid_argument("hy41: hadamard_block requires an in-order SYCL queue");
+        kernels::hadamard_transform_bf16(q, s.lat_in, s.lat_in_rot, rows, cfg.moe_hidden, cfg.hadamard_block);
+        lat_in_moe = s.lat_in_rot;
+      }
 
       struct XmxExpertSpan {
         int slot;
@@ -1316,10 +1328,10 @@ struct Model::Impl {
             }
             k_hy41_moe_mixed_batched_esimd(
                 q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
-                lw.gu_fmt, lw.dn_fmt, &wcard.iq_tables, s.lat_in,
+                lw.gu_fmt, lw.dn_fmt, &wcard.iq_tables, lat_in_moe,
                 need_int4 ? s.jobs_dev : nullptr, s.iq_jobs_dev,
                 cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.lat_out_f32,
-                /*zero_out=*/(w0 == 0), /*max_nt_hint=*/(rows <= 8 ? rows : 8), lw.int4_is_soa16);
+                /*zero_out=*/(w0 == 0), /*max_nt_hint=*/(rows <= 8 ? rows : 8), lw.int4_is_soa16, cfg.hadamard_block);
             if (w0 + static_cast<size_t>(nj) < iq_jobs.size()) q.wait();
           }
         }
@@ -1361,9 +1373,9 @@ struct Model::Impl {
           }
           k_hy41_moe_int4_soa16_prefill32_xmx(
               q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
-              s.lat_in, s.pf_i4_jobs32_dev, cfg.swiglu_limit,
+              lat_in_moe, s.pf_i4_jobs32_dev, cfg.swiglu_limit,
               s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/false,
-              s.moe_post_in, post_stride);
+              s.moe_post_in, post_stride, cfg.hadamard_block);
         } else if (pf32_jobs_buf.empty()) {
           q.memset(s.lat_out_f32, 0, static_cast<size_t>(rows) * static_cast<size_t>(cfg.moe_hidden) * 4);
         } else {
@@ -1373,8 +1385,9 @@ struct Model::Impl {
             q.memcpy(s.pf_i4_jobs32_dev, s.pf_i4_jobs32_host, static_cast<size_t>(nj) * sizeof(Hy41Int4Prefill32Job));
             k_hy41_moe_int4_soa16_prefill32_xmx(
                 q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
-                s.lat_in, s.pf_i4_jobs32_dev, cfg.swiglu_limit,
-                s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/(w0 == 0));
+                lat_in_moe, s.pf_i4_jobs32_dev, cfg.swiglu_limit,
+                s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/(w0 == 0),
+                nullptr, 0, cfg.hadamard_block);
             if (w0 + static_cast<size_t>(nj) < pf32_jobs_buf.size()) q.wait();
           }
         }
@@ -1416,9 +1429,9 @@ struct Model::Impl {
           }
           k_hy41_moe_int4_soa16_prefill_xmx(
               q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
-              s.lat_in, s.pf_i4_jobs_dev, cfg.swiglu_limit,
+              lat_in_moe, s.pf_i4_jobs_dev, cfg.swiglu_limit,
               s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/false,
-              s.moe_post_in, post_stride);
+              s.moe_post_in, post_stride, cfg.hadamard_block);
         } else if (pf16_jobs_buf.empty()) {
           q.memset(s.lat_out_f32, 0, static_cast<size_t>(rows) * static_cast<size_t>(cfg.moe_hidden) * 4);
         } else {
@@ -1428,8 +1441,9 @@ struct Model::Impl {
             q.memcpy(s.pf_i4_jobs_dev, s.pf_i4_jobs_host, static_cast<size_t>(nj) * sizeof(Hy41Int4PrefillJob));
             k_hy41_moe_int4_soa16_prefill_xmx(
                 q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
-                s.lat_in, s.pf_i4_jobs_dev, cfg.swiglu_limit,
-                s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/(w0 == 0));
+                lat_in_moe, s.pf_i4_jobs_dev, cfg.swiglu_limit,
+                s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/(w0 == 0),
+                nullptr, 0, cfg.hadamard_block);
             if (w0 + static_cast<size_t>(nj) < pf16_jobs_buf.size()) q.wait();
           }
         }
@@ -1500,14 +1514,15 @@ struct Model::Impl {
           if (lw.int4_is_soa16) {
             k_hy41_moe_int4_soa16_xmx_batched_esimd(
                 q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
-                s.lat_in, s.jobs_dev, cfg.swiglu_limit,
+                lat_in_moe, s.jobs_dev, cfg.swiglu_limit,
                 s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/(!zeroed_out && w0 == 0),
-                /*max_nt_hint=*/(rows <= 8 ? rows : 8));
+                /*max_nt_hint=*/(rows <= 8 ? rows : 8), cfg.hadamard_block);
           } else {
             k_hy41_moe_int4_batched_esimd(
                 q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
-                s.lat_in, s.jobs_dev, cfg.swiglu_limit,
-                s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/(!zeroed_out && w0 == 0));
+                lat_in_moe, s.jobs_dev, cfg.swiglu_limit,
+                s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/(!zeroed_out && w0 == 0),
+                cfg.hadamard_block);
           }
           if (w0 + static_cast<size_t>(nj) < gpu_jobs.size()) q.wait();
         }
@@ -1515,6 +1530,9 @@ struct Model::Impl {
 
       // Legacy PCIe-bounce fallback ONLY if XEN_HY41_CPU_MOE=0 and cold experts exist
       if (!cpu_moe && lw.hot_experts < lw.e_local) {
+        if (cfg.hadamard_block > 0) {
+          throw std::runtime_error("hy41: hadamard_block > 0 cold experts require CPU MoE pool (do not set XEN_HY41_CPU_MOE=0)");
+        }
         for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
           const int slot = lw.local_to_slot[static_cast<size_t>(loc_e)];
           if (slot < lw.hot_experts) continue;
@@ -1546,7 +1564,7 @@ struct Model::Impl {
     if (cpu_moe && !cpu_jobs.empty()) {
       cpu_moe->execute(rows, cfg.moe_hidden, cfg.moe_intermediate, cfg.swiglu_limit,
                        cs[0].cpu_lat_in_host, cpu_jobs.data(), static_cast<int>(cpu_jobs.size()),
-                       cs[0].cpu_lat_out_host, /*zero_out=*/true);
+                       cs[0].cpu_lat_out_host, /*zero_out=*/true, cfg.hadamard_block);
       const size_t n_lat = static_cast<size_t>(rows) * static_cast<size_t>(cfg.moe_hidden);
       qs[0]->memcpy(cs[0].cpu_lat_out_dev, cs[0].cpu_lat_out_host, n_lat * 4);
       k_add_f32_into_f32(*qs[0], static_cast<int>(n_lat), cs[0].cpu_lat_out_dev, cs[0].lat_out_f32);
@@ -1979,6 +1997,11 @@ struct Model::Impl {
       const int si = lw.shared_inter_local;
       const int post_stride = cfg.moe_hidden + si;
       const bf16 *lat_ptr = (rows == 1) ? s.moe_in_out : s.lat_in;
+      if (cfg.hadamard_block > 0) {
+        if (!q.is_in_order()) throw std::invalid_argument("hy41: hadamard_block requires an in-order SYCL queue");
+        kernels::hadamard_transform_bf16(q, lat_ptr, s.lat_in_rot, rows, cfg.moe_hidden, cfg.hadamard_block);
+        lat_ptr = s.lat_in_rot;
+      }
       const bool layer_has_iq = hy41_fmt_is_iq(lw.gu_fmt) || hy41_fmt_is_iq(lw.dn_fmt);
       const bool need_int4 = (lw.gu_fmt == Hy41MatrixFmt::int4) || (lw.dn_fmt == Hy41MatrixFmt::int4);
       if (!layer_has_iq) {
@@ -1986,19 +2009,21 @@ struct Model::Impl {
           k_hy41_moe_int4_soa16_xmx_batched_esimd_bf16(q, rows, max_jobs, s.n_jobs_dev, cfg.moe_hidden, cfg.moe_intermediate,
                                                        lat_ptr, s.jobs_dev, cfg.swiglu_limit,
                                                        s.moe_act_batch, s.moe_part_batch, s.moe_post_in,
-                                                       /*max_nt_hint=*/std::min(rows, 8), /*out_row_stride=*/post_stride);
+                                                       /*max_nt_hint=*/std::min(rows, 8), /*out_row_stride=*/post_stride,
+                                                       cfg.hadamard_block);
         } else {
           k_hy41_moe_int4_batched_esimd_bf16(q, rows, max_jobs, s.n_jobs_dev, cfg.moe_hidden, cfg.moe_intermediate,
                                              lat_ptr, s.jobs_dev, cfg.swiglu_limit,
                                              s.moe_act_batch, s.moe_part_batch, s.moe_post_in,
-                                             /*out_row_stride=*/post_stride);
+                                             /*out_row_stride=*/post_stride, cfg.hadamard_block);
         }
       } else {
         k_hy41_moe_mixed_batched_esimd_bf16(q, rows, max_jobs, s.n_jobs_dev, cfg.moe_hidden, cfg.moe_intermediate,
                                             lw.gu_fmt, lw.dn_fmt, &wcard.iq_tables, lat_ptr,
                                             need_int4 ? s.jobs_dev : nullptr, s.iq_jobs_dev,
                                             cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.moe_post_in,
-                                            /*max_nt_hint=*/std::min(rows, 8), lw.int4_is_soa16, /*out_row_stride=*/post_stride);
+                                            /*max_nt_hint=*/std::min(rows, 8), lw.int4_is_soa16, /*out_row_stride=*/post_stride,
+                                            cfg.hadamard_block);
       }
     }
   }
