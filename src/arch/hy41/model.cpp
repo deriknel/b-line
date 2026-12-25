@@ -1898,7 +1898,8 @@ int64_t Model::capacity() const { return m_->opt.max_ctx; }
 int64_t Model::vocab() const { return m_->cfg.vocab; }
 int Model::slots() const { return m_->opt.slots; }
 int Model::max_rows() const { return std::max(m_->opt.slots, kMaxP2pRows); }
-int Model::lookup_seg_rows_max() const { return m_->opt.copy_lookup ? kMaxP2pRows : 0; }
+// Rows a rollback can undo: the step graphs stop at 8, the drafter's ring keeps 8 to spare, the indexer's tail 16.
+int Model::lookup_seg_rows_max() const { return m_->opt.copy_lookup ? 8 : 0; }
 int Model::prefill_chunk() const { return m_->opt.batch; }
 
 void Model::begin(int slot) {
