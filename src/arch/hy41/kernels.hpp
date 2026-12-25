@@ -249,8 +249,15 @@ void k_split_moe_in_silu_bf16(sycl::queue &q, int rows, int moe_hidden, int si,
                               const bf16 *src, bf16 *lat_out, bf16 *shared_act_out,
                               int shared_out_stride = 0, int shared_out_offset = 0);
 
-// Fused 1-WG parallel SLM top-16 router + canonical ascending-loc_e cross-row expert-dedup job builder
-// (build_expert_bins) + shared_act SiLU*Up + lat_in extract! Replaces 3 kernels & kills serial single_task!
+// Fused [router_w (512) ; moe_in_proj (1536 + 2*si)] single-launch Q8_G32 VNNI XMX GEMV (-41 launches/step!).
+// Writes FP32 router_lg [rows, n_router], BF16 lat_in [rows, moe_hidden] (if non-null), and BF16 moe_in_out.
+void k_hy41_route_moe_in_q8(sycl::queue &q, int rows, int n_router, int moe_hidden, int si, int K,
+                            const bf16 *X, const LinearW &W_fused,
+                            const LinearW &W_router, const LinearW &W_moe_in,
+                            float *router_lg_f32, bf16 *lat_in_bf16, bf16 *moe_in_out_bf16);
+
+// Fused 1-WG ESIMD top-16 router + canonical ascending-loc_e cross-row expert-dedup job builder
+// (build_expert_bins) + shared_act SiLU*Up + optional lat_in extract! Replaces 3 kernels & kills serial single_task!
 void k_hy41_route_bin_silu_fused(
     sycl::queue &q, int rows, int topk, int e_begin, int hot_experts, int max_jobs,
     const float *router_logits, const float *e_bias, bool norm_topk, float scaling_factor,

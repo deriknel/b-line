@@ -74,11 +74,12 @@ struct LayerWeights {
   bf16 *post_fc2_norm = nullptr;       // [H]
 
   // LatentMoE (L1..L41)
-  LinearW router_w;                    // [512, H] (Q8_G32 VNNI-2 XMX with FP32 logits)
+  // Fused [router_w (512) ; routed_down_proj (1536) ; shared_gate (si) ; shared_up (si)] -> 1 launch (-41 GEMVs, 0 extra VRAM!)
+  LinearW route_moe_in_proj;           // [512 + 1536 + 2 * shared_inter_local, H] (owns GPU buffers)
+  LinearW router_w;                    // [512, H] zero-copy view into route_moe_in_proj (rows 0..511)
   float *router_bias = nullptr;        // [512] F32
-  // Fused [routed_down_proj (1536) ; shared_gate (si) ; shared_up (si)] -> 1 launch instead of 3!
   int shared_inter_local = 0;          // 1536 / tp (exact multiple of 128 for TP=1,2,3,4!)
-  LinearW moe_in_proj;                 // [1536 + 2 * shared_inter_local, H]
+  LinearW moe_in_proj;                 // [1536 + 2 * shared_inter_local, H] zero-copy view into route_moe_in_proj
   LinearW moe_out_proj;                // [H, 1536 + shared_inter_local] fused [routed_up_proj | shared_down] (-41 GEMVs!)
   bf16 *combine_out_norm = nullptr;    // [H]
 

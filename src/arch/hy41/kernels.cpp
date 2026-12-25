@@ -379,9 +379,7 @@ void launch_hy41_q8_vnni_small(sycl::queue &q, const Hy41Q8VnniArgs &args) {
           esimd::simd<float, kAcc> acc(0.0f);
           for (int g = g_begin; g < g_end; ++g) {
             const size_t blk = static_cast<size_t>(tile) * static_cast<size_t>(args.ng) + static_cast<size_t>(g);
-            esimd::simd<bf16, 256> b0, b1;
-            load_q8_vnni_blk<STREAM>(args.wdata, blk, b0, b1);
-
+            const int8_t *wp = args.wdata + blk * 512u;
             esimd::simd<bf16, kM * 16> a0, a1;
 #pragma unroll
             for (int r = 0; r < kM; ++r) {
@@ -392,8 +390,18 @@ void launch_hy41_q8_vnni_small(sycl::queue &q, const Hy41Q8VnniArgs &args) {
             }
 
             esimd::simd<float, kAcc> gsum(0.0f);
-            gsum = xmx::dpas<8, kM, float, float, bf16, bf16>(gsum, b0, a0);
-            gsum = xmx::dpas<8, kM, float, float, bf16, bf16>(gsum, b1, a1);
+            {
+              esimd::simd<int8_t, 256> q0 = STREAM ? esimd::block_load<int8_t, 256>(wp, kPastL2)
+                                                   : esimd::block_load<int8_t, 256>(wp);
+              esimd::simd<bf16, 256> b0 = esimd::simd<float, 256>(q0);
+              gsum = xmx::dpas<8, kM, float, float, bf16, bf16>(gsum, b0, a0);
+            }
+            {
+              esimd::simd<int8_t, 256> q1 = STREAM ? esimd::block_load<int8_t, 256>(wp + 256, kPastL2)
+                                                   : esimd::block_load<int8_t, 256>(wp + 256);
+              esimd::simd<bf16, 256> b1 = esimd::simd<float, 256>(q1);
+              gsum = xmx::dpas<8, kM, float, float, bf16, bf16>(gsum, b1, a1);
+            }
             const esimd::simd<float, 16> sc = esimd::block_load<bf16, 16>(args.wscale + blk * 16u);
 #pragma unroll
             for (int r = 0; r < kM; ++r) {
@@ -731,6 +739,181 @@ void k_q8_vnni_linear(sycl::queue &q, int rows, int N, int K,
   if (out_f32) {
     const Hy41Q8VnniArgs a{W_i8_vnni, W_sc_vnni, bias, X, out_f32, rows, N, K, N / 16, K / 32, 0};
     dispatch_hy41_q8_vnni_out<float>(q, a, stream_l2);
+  }
+}
+
+namespace {
+
+struct Hy41RouteMoeInArgs {
+  const int8_t *wdata;
+  const bf16 *wscale;
+  const bf16 *x;
+  float *router_lg;
+  bf16 *lat_in;
+  bf16 *moe_in_out;
+  int rows;
+  int n_router;
+  int moe_hidden;
+  int in_stride;
+  int K;
+  int ntiles;
+  int r_tiles;
+  int lat_tiles;
+  int ng;
+};
+static_assert(sizeof(Hy41RouteMoeInArgs) <= 96, "compact route+moe_in ESIMD payload");
+
+template <int kM, int KS, bool STREAM>
+class Hy41RouteMoeInQ8K;
+
+template <int kM, int KS, bool STREAM>
+void launch_hy41_route_moe_in_small(sycl::queue &q, const Hy41RouteMoeInArgs &args) {
+  constexpr int kAcc = kM * 16;
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41RouteMoeInQ8K<kM, KS, STREAM>>(
+        sycl::nd_range<1>(static_cast<size_t>(args.ntiles) * KS, KS),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          if constexpr (KS > 1) esimd::slm_init<KS * kAcc * sizeof(float)>();
+          const int tile = static_cast<int>(it.get_group(0));
+          const int part = static_cast<int>(it.get_local_id(0));
+          const int g_begin = part * args.ng / KS;
+          const int g_end = (part + 1) * args.ng / KS;
+
+          esimd::simd<float, kAcc> acc(0.0f);
+          for (int g = g_begin; g < g_end; ++g) {
+            const size_t blk = static_cast<size_t>(tile) * static_cast<size_t>(args.ng) + static_cast<size_t>(g);
+            const int8_t *wp = args.wdata + blk * 512u;
+            esimd::simd<bf16, kM * 16> a0, a1;
+#pragma unroll
+            for (int r = 0; r < kM; ++r) {
+              const int rs = (r < args.rows) ? r : (args.rows - 1);
+              const bf16 *xp = args.x + static_cast<size_t>(rs) * static_cast<size_t>(args.K) + g * 32;
+              a0.template select<16, 1>(r * 16) = esimd::block_load<bf16, 16>(xp);
+              a1.template select<16, 1>(r * 16) = esimd::block_load<bf16, 16>(xp + 16);
+            }
+
+            esimd::simd<float, kAcc> gsum(0.0f);
+            {
+              esimd::simd<int8_t, 256> q0 = STREAM ? esimd::block_load<int8_t, 256>(wp, kPastL2)
+                                                   : esimd::block_load<int8_t, 256>(wp);
+              esimd::simd<bf16, 256> b0 = esimd::simd<float, 256>(q0);
+              gsum = xmx::dpas<8, kM, float, float, bf16, bf16>(gsum, b0, a0);
+            }
+            {
+              esimd::simd<int8_t, 256> q1 = STREAM ? esimd::block_load<int8_t, 256>(wp + 256, kPastL2)
+                                                   : esimd::block_load<int8_t, 256>(wp + 256);
+              esimd::simd<bf16, 256> b1 = esimd::simd<float, 256>(q1);
+              gsum = xmx::dpas<8, kM, float, float, bf16, bf16>(gsum, b1, a1);
+            }
+            const esimd::simd<float, 16> sc = esimd::block_load<bf16, 16>(args.wscale + blk * 16u);
+#pragma unroll
+            for (int r = 0; r < kM; ++r) {
+              acc.template select<16, 1>(r * 16) += gsum.template select<16, 1>(r * 16) * sc;
+            }
+          }
+
+          auto store_row = [&](int r, esimd::simd<float, 16> v) SYCL_ESIMD_FUNCTION {
+            if (tile < args.r_tiles) {
+              esimd::block_store<float, 16>(
+                  args.router_lg + static_cast<size_t>(r) * static_cast<size_t>(args.n_router) + tile * 16, v);
+            } else {
+              const int m_off = (tile - args.r_tiles) * 16;
+              if (args.lat_in != nullptr && tile < args.r_tiles + args.lat_tiles) {
+                esimd::block_store<bf16, 16>(
+                    args.lat_in + static_cast<size_t>(r) * static_cast<size_t>(args.moe_hidden) + m_off,
+                    esimd::simd<bf16, 16>(v));
+              } else {
+                esimd::block_store<bf16, 16>(
+                    args.moe_in_out + static_cast<size_t>(r) * static_cast<size_t>(args.in_stride) + m_off,
+                    esimd::simd<bf16, 16>(v));
+              }
+            }
+          };
+
+          if constexpr (KS == 1) {
+#pragma unroll
+            for (int r = 0; r < kM; ++r) {
+              if (r < args.rows) store_row(r, acc.template select<16, 1>(r * 16));
+            }
+          } else {
+            esimd::slm_block_store<float, kAcc>(static_cast<uint32_t>(part * kAcc * sizeof(float)), acc);
+            esimd::barrier();
+            for (int r = part; r < args.rows; r += KS) {
+              esimd::simd<float, 16> sum(0.0f);
+#pragma unroll
+              for (int p = 0; p < KS; ++p) {
+                sum += esimd::slm_block_load<float, 16>(
+                    static_cast<uint32_t>((p * kAcc + r * 16) * sizeof(float)));
+              }
+              store_row(r, sum);
+            }
+          }
+        });
+  });
+}
+
+template <int kM, bool STREAM>
+void dispatch_route_moe_in_ks(sycl::queue &q, const Hy41RouteMoeInArgs &a) {
+  // TP4: ntiles=176, ng=96 -> KS=8 gives 1,408 threads (12 groups/thread, exact match to moe_in_proj!)
+  // TP1/2: ntiles=224..320 -> KS=4 or 8 keeps full 32-Xe-core occupancy!
+  const int ks = (a.ntiles >= 256) ? ((a.ng >= 32) ? 4 : 1) : ((a.ng >= 32) ? 8 : ((a.ng >= 8) ? 4 : 1));
+  if (ks >= 8) { launch_hy41_route_moe_in_small<kM, 8, STREAM>(q, a); return; }
+  if (ks >= 4) { launch_hy41_route_moe_in_small<kM, 4, STREAM>(q, a); return; }
+  launch_hy41_route_moe_in_small<kM, 1, STREAM>(q, a);
+}
+
+void dispatch_route_moe_in_chunk(sycl::queue &q, const Hy41RouteMoeInArgs &a, bool stream_l2) {
+  if (a.rows == 1) {
+    if (stream_l2) dispatch_route_moe_in_ks<1, true>(q, a);
+    else dispatch_route_moe_in_ks<1, false>(q, a);
+  } else if (a.rows <= 2) {
+    if (stream_l2) dispatch_route_moe_in_ks<2, true>(q, a);
+    else dispatch_route_moe_in_ks<2, false>(q, a);
+  } else if (a.rows <= 4) {
+    if (stream_l2) dispatch_route_moe_in_ks<4, true>(q, a);
+    else dispatch_route_moe_in_ks<4, false>(q, a);
+  } else {
+    if (stream_l2) dispatch_route_moe_in_ks<8, true>(q, a);
+    else dispatch_route_moe_in_ks<8, false>(q, a);
+  }
+}
+
+}  // namespace
+
+void k_hy41_route_moe_in_q8(sycl::queue &q, int rows, int n_router, int moe_hidden, int si, int K,
+                            const bf16 *X, const LinearW &W_fused,
+                            const LinearW &W_router, const LinearW &W_moe_in,
+                            float *router_lg_f32, bf16 *lat_in_bf16, bf16 *moe_in_out_bf16) {
+  if (rows <= 0) return;
+  const int in_stride = moe_hidden + 2 * si;
+  const int n_tot = n_router + in_stride;
+  if (W_fused.vnni && W_fused.i8_w && rows <= 16 &&
+      (n_router % 16) == 0 && (moe_hidden % 16) == 0 && (si % 16) == 0 && (K % 32) == 0) {
+    bool stream_l2 = W_fused.stream_l2;
+    if (stream_l2 && q.get_device().has(sycl::aspect::ext_oneapi_is_integrated_gpu)) stream_l2 = false;
+    for (int r0 = 0; r0 < rows; r0 += 8) {
+      const int chunk = std::min(8, rows - r0);
+      const Hy41RouteMoeInArgs a{
+          W_fused.i8_w, W_fused.i8_sc,
+          X + static_cast<size_t>(r0) * static_cast<size_t>(K),
+          router_lg_f32 + static_cast<size_t>(r0) * static_cast<size_t>(n_router),
+          lat_in_bf16 ? (lat_in_bf16 + static_cast<size_t>(r0) * static_cast<size_t>(moe_hidden)) : nullptr,
+          moe_in_out_bf16 + static_cast<size_t>(r0) * static_cast<size_t>(in_stride),
+          chunk, n_router, moe_hidden, in_stride, K,
+          n_tot / 16, n_router / 16, moe_hidden / 16, K / 32};
+      dispatch_route_moe_in_chunk(q, a, stream_l2);
+    }
+    return;
+  }
+  k_linear(q, rows, n_router, K, X, W_router, nullptr, nullptr, router_lg_f32);
+  k_linear(q, rows, in_stride, K, X, W_moe_in, nullptr, moe_in_out_bf16);
+  if (lat_in_bf16) {
+    // Copy lat_in slice if caller expects lat_in_bf16 populated directly
+    for (int r = 0; r < rows; ++r) {
+      q.memcpy(lat_in_bf16 + static_cast<size_t>(r) * static_cast<size_t>(moe_hidden),
+               moe_in_out_bf16 + static_cast<size_t>(r) * static_cast<size_t>(in_stride),
+               static_cast<size_t>(moe_hidden) * sizeof(bf16));
+    }
   }
 }
 
@@ -2148,22 +2331,25 @@ template <bool STREAM>
 class Hy41MlaMergeProjVGatedK;
 
 // Fused Stage-2 Split-K Softmax Merge + Q8_G32 V-Projection + Sigmoid Gate (-42 launches + 0 o_lat DRAM roundtrips!)
-// 1 WG = (1 row, 1 head), 16 ESIMD threads = 16 output tiles (tile 0..15):
-//   Prologue: each thread merges 32 latent dims into 1 KiB SLM o_lat[512] BF16!
-//   Main loop: each thread multiplies 1 KiB SLM o_lat[512] against its 16-col tile of kv_b_uv_i8 + sigmoid(gate)!
+// 2 WGs per (row, head) -> 32 WGs on 4x B70 (100% of all 32 Xe-cores!), 16 ESIMD threads/WG:
+//   Prologue: all 16 threads collaboratively merge 32 latent dims each -> 1 KiB SLM o_lat[512] BF16!
+//   Main loop: 8 output tiles (half*8 + t_loc) x Split-K=2 (k_part=0: g=0..7, k_part=1: g=8..15) -> 512 B SLM reduce + sigmoid(gate)!
 template <bool STREAM>
 static void launch_mla_merge_proj_v_gated_q8(sycl::queue &q, const Hy41MlaMergeProjVArgs &a) {
   const size_t total_heads = static_cast<size_t>(a.rows) * static_cast<size_t>(a.n_heads);
   q.submit([&](sycl::handler &h) {
     h.parallel_for<Hy41MlaMergeProjVGatedK<STREAM>>(
-        sycl::nd_range<1>(total_heads * 16u, 16u),
+        sycl::nd_range<1>(total_heads * 2u * 16u, 16u),
         [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
-          esimd::slm_init<512u * sizeof(bf16)>();  // 1,024 B SLM for o_lat[512] BF16!
-          const size_t rh = it.get_group(0);
-          const int tile = static_cast<int>(it.get_local_id(0));  // 0..15
+          // SLM: [0..1023] = o_lat[512] BF16; [1024..1535] = 8 x 16 F32 Split-K=2 partials (disjoint!)
+          esimd::slm_init<1536u>();
+          const size_t wg = it.get_group(0);
+          const size_t rh = wg >> 1;
+          const int half = static_cast<int>(wg & 1u);
+          const int lid = static_cast<int>(it.get_local_id(0));  // 0..15
           const int hd = static_cast<int>(rh % static_cast<size_t>(a.n_heads));
 
-          // 1. Collaboratively merge n_splits for 32 latent dims (tile*32 .. tile*32+31) -> 1 KiB SLM!
+          // 1. Collaboratively merge n_splits for 32 latent dims (lid*32 .. lid*32+31) -> 1 KiB SLM!
           float m_tot = a.sinks[hd];
           float l_tot = 1.0f;
           esimd::simd<float, 32> o_acc(0.0f);
@@ -2176,19 +2362,24 @@ static void launch_mla_merge_proj_v_gated_q8(sycl::queue &q, const Hy41MlaMergeP
             const float a_tot = esimd::exp(esimd::simd<float, 1>(m_tot - m_new))[0];
             const float a_s = esimd::exp(esimd::simd<float, 1>(m_s - m_new))[0];
             l_tot = l_tot * a_tot + l_s * a_s;
-            const float *src = a.split_acc + (rh * static_cast<size_t>(a.split_stride) + static_cast<size_t>(sp)) * 512u + tile * 32;
+            const float *src = a.split_acc + (rh * static_cast<size_t>(a.split_stride) + static_cast<size_t>(sp)) * 512u + lid * 32;
             o_acc = o_acc * a_tot + esimd::block_load<float, 32>(src) * a_s;
             m_tot = m_new;
           }
           const float inv_l = 1.0f / l_tot;
-          esimd::slm_block_store<bf16, 32>(static_cast<uint32_t>(tile * 32 * sizeof(bf16)), esimd::simd<bf16, 32>(o_acc * inv_l));
+          esimd::slm_block_store<bf16, 32>(static_cast<uint32_t>(lid * 32 * sizeof(bf16)), esimd::simd<bf16, 32>(o_acc * inv_l));
           esimd::barrier();
 
-          // 2. Direct int8->f32 FMA Q8_G32 V-projection reading o_lat from 1 KiB SLM!
+          // 2. Direct int8->f32 FMA Q8_G32 V-projection (8 tiles x Split-K=2 reading o_lat from 1 KiB SLM!)
+          const int t_loc = lid & 7;
+          const int k_part = lid >> 3;
+          const int tile = half * 8 + t_loc;
+          const int g_begin = k_part * 8;
+          const int g_end = g_begin + 8;
           const int8_t *wd_h = a.wdata + static_cast<size_t>(hd) * 16u * 16u * 512u;
           const bf16 *ws_h = a.wscale + static_cast<size_t>(hd) * 16u * 16u * 16u;
           esimd::simd<float, 16> acc(0.0f);
-          for (int g = 0; g < 16; ++g) {
+          for (int g = g_begin; g < g_end; ++g) {
             const size_t blk = static_cast<size_t>(tile) * 16u + static_cast<size_t>(g);
             const int8_t *wp = wd_h + blk * 512u;
             esimd::simd<int8_t, 256> q0, q1;
@@ -2221,11 +2412,18 @@ static void launch_mla_merge_proj_v_gated_q8(sycl::queue &q, const Hy41MlaMergeP
             acc += gsum * sc;
           }
 
-          // 3. Fused sigmoid(gate) * o_v -> store o_gated[rh, tile*16 .. tile*16+15]!
-          const size_t off = rh * 256u + static_cast<size_t>(tile * 16);
-          const esimd::simd<float, 16> gf = esimd::block_load<bf16, 16>(a.gate_raw + off);
-          const esimd::simd<float, 16> sig = 1.0f / (1.0f + esimd::exp(-gf));
-          esimd::block_store<bf16, 16>(a.o_gated + off, esimd::simd<bf16, 16>(acc * sig));
+          // 3. Split-K=2 SLM reduce + fused sigmoid(gate) * o_v -> store o_gated[rh, tile*16 .. tile*16+15]!
+          if (k_part == 1) {
+            esimd::slm_block_store<float, 16>(1024u + static_cast<uint32_t>(t_loc) * 64u, acc);
+          }
+          esimd::barrier();
+          if (k_part == 0) {
+            acc += esimd::slm_block_load<float, 16>(1024u + static_cast<uint32_t>(t_loc) * 64u);
+            const size_t off = rh * 256u + static_cast<size_t>(tile * 16);
+            const esimd::simd<float, 16> gf = esimd::block_load<bf16, 16>(a.gate_raw + off);
+            const esimd::simd<float, 16> sig = 1.0f / (1.0f + esimd::exp(-gf));
+            esimd::block_store<bf16, 16>(a.o_gated + off, esimd::simd<bf16, 16>(acc * sig));
+          }
         });
   });
 }
@@ -3702,10 +3900,10 @@ void k_hy41_compact_tree_kv(sycl::queue &q, int slot, int base_pos, int n_accept
       const int tid = static_cast<int>(it.get_local_id(0));
       for (int i = 0; i < n_accept; ++i) {
         const int src_rel = path_dev[i];
-        if (src_rel != i) {
+        if (src_rel >= 0 && src_rel != i) {
           const int src_p = base_pos + src_rel;
           const int dst_p = base_pos + i;
-          if (src_p < max_ctx && dst_p < max_ctx) {
+          if (src_p >= 0 && dst_p >= 0 && src_p < max_ctx && dst_p < max_ctx) {
             if (is_swa && swa_kv_bf16 && swa_ring_cap > 0) {
               const size_t sb = static_cast<size_t>(slot) * static_cast<size_t>(swa_ring_cap);
               const bf16 *sptr = swa_kv_bf16 + (sb + static_cast<size_t>(src_p % swa_ring_cap)) * 576u;
@@ -5298,6 +5496,444 @@ void build_expert_bins(
 }
 }  // namespace
 
+
+namespace {
+
+struct Hy41RouteBinArgs {
+  const float *router_logits;
+  const float *e_bias;
+  const bf16 *moe_in_out;
+  bf16 *lat_in_out;
+  bf16 *moe_post_in;
+  int32_t *out_idx;
+  float *out_w;
+  const uint16_t *gu_iq_soa16_dev;
+  const uint16_t *dn_iq_soa16_dev;
+  const uint32_t *gu_packed_dev;
+  const bf16 *gu_scale_dev;
+  const uint32_t *dn_packed_dev;
+  const bf16 *dn_scale_dev;
+  Hy41Int4BatchedJob *jobs_dev;
+  Hy41IqBatchedJob *iq_jobs_dev;
+  int32_t *n_jobs_dev;
+  size_t gu_iq_expert_u16;
+  size_t dn_iq_expert_u16;
+  size_t gu_pk_e;
+  size_t gu_sc_e;
+  size_t dn_pk_e;
+  size_t dn_sc_e;
+  float scaling_factor;
+  int rows;
+  int e_begin;
+  int hot_experts;
+  int max_jobs;
+  int moe_hidden;
+  int si;
+  int flags;  // bit0=norm_topk, bit1=layer_has_iq, bit2=need_int4
+};
+static_assert(sizeof(Hy41RouteBinArgs) <= 256, "compact ESIMD route_bin payload << 512 B");
+
+class Hy41RouteBin1EsimdK;
+class Hy41RouteBinMultiEsimdK;
+
+// Extract top-16 from a 128-element chunk [chunk_base .. chunk_base+127] with exact lowest-index tie-break!
+SYCL_ESIMD_FUNCTION inline void esimd_top16_of_128(
+    const float *logits_128, const float *bias_128, uint32_t chunk_base,
+    esimd::simd<float, 16> &out_ch, esimd::simd<float, 16> &out_sv, esimd::simd<uint32_t, 16> &out_id) {
+  esimd::simd<float, 128> lr = esimd::block_load<float, 128>(logits_128);
+  esimd::simd<float, 128> sv = 1.0f / (1.0f + esimd::exp(-lr));
+  esimd::simd<float, 128> ch = sv;
+  if (bias_128 != nullptr) {
+    ch += esimd::block_load<float, 128>(bias_128);
+  }
+  const esimd::simd<uint32_t, 128> lidx(0u, 1u);
+#pragma unroll
+  for (int k = 0; k < 16; ++k) {
+    const float bc = esimd::hmax<float>(ch);
+    esimd::simd<uint32_t, 128> cand(128u);
+    cand.merge(lidx, ch == bc);
+    uint32_t bi = esimd::hmin<uint32_t>(cand);
+    if (bi >= 128u) bi = 0u;
+    out_ch[k] = bc;
+    out_sv[k] = static_cast<float>(sv[bi]);
+    out_id[k] = chunk_base + bi;
+    ch.merge(esimd::simd<float, 128>(-3.4028234e38f), lidx == bi);
+  }
+}
+
+// Merge 64 candidates (4 x 16) -> exact top-16 with lowest global-id tie-break + normalization!
+SYCL_ESIMD_FUNCTION inline void esimd_top16_of_64(
+    esimd::simd<float, 64> ch64, esimd::simd<float, 64> sv64, esimd::simd<uint32_t, 64> id64,
+    bool norm_topk, float scaling_factor,
+    esimd::simd<int32_t, 16> &top_ids, esimd::simd<float, 16> &top_w) {
+  const esimd::simd<uint32_t, 64> sidx(0u, 1u);
+  float sum_w = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 16; ++k) {
+    const float bc = esimd::hmax<float>(ch64);
+    esimd::simd<uint32_t, 64> cand_id(1024u);
+    cand_id.merge(id64, ch64 == bc);
+    const uint32_t win_id = esimd::hmin<uint32_t>(cand_id);
+    esimd::simd<uint32_t, 64> slot_m(64u);
+    slot_m.merge(sidx, id64 == win_id);
+    uint32_t slot = esimd::hmin<uint32_t>(slot_m);
+    if (slot >= 64u) slot = 0u;
+    const float ws = static_cast<float>(sv64[slot]);
+    top_ids[k] = static_cast<int32_t>(win_id);
+    top_w[k] = ws;
+    sum_w += ws;
+    ch64.merge(esimd::simd<float, 64>(-3.4028234e38f), sidx == slot);
+  }
+  const float inv = (norm_topk && sum_w > 1e-20f) ? (scaling_factor / sum_w) : scaling_factor;
+  top_w *= inv;
+}
+
+void launch_route_bin_silu_1_esimd(sycl::queue &q, const Hy41RouteBinArgs &a) {
+  // 16 ESIMD threads in 1 WG:
+  //   - Threads 0..3:  parallel SIMD-128 sigmoid+bias+top16 across all 512 experts
+  //   - Threads 4..15: simultaneously compute SiLU(shared_gate)*shared_up -> moe_post_in (100% overlapped!)
+  //   - 1 single barrier -> Thread 0 merges 64->16, sorts <=16 local experts in registers (ZERO 128-loop!), emits jobs!
+  constexpr uint32_t kOffCh = 0u;    // 64 * 4 = 256 B
+  constexpr uint32_t kOffSv = 256u;  // 64 * 4 = 256 B
+  constexpr uint32_t kOffId = 512u;  // 64 * 4 = 256 B
+  constexpr uint32_t kSlmBytes = 768u;
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41RouteBin1EsimdK>(
+        sycl::nd_range<1>(16, 16),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<kSlmBytes>();
+          const int tid = static_cast<int>(it.get_local_id(0));
+          if (tid < 4) {
+            esimd::simd<float, 16> c16, s16;
+            esimd::simd<uint32_t, 16> i16;
+            const uint32_t base = static_cast<uint32_t>(tid) * 128u;
+            esimd_top16_of_128(a.router_logits + base, a.e_bias ? (a.e_bias + base) : nullptr, base, c16, s16, i16);
+            esimd::slm_block_store<float, 16>(kOffCh + static_cast<uint32_t>(tid) * 64u, c16);
+            esimd::slm_block_store<float, 16>(kOffSv + static_cast<uint32_t>(tid) * 64u, s16);
+            esimd::slm_block_store<uint32_t, 16>(kOffId + static_cast<uint32_t>(tid) * 64u, i16);
+          } else {
+            // Threads 4..15 (12 threads x 32 elems = 384 = si on TP4!) compute shared_act = SiLU(gate)*up in parallel!
+            const int wtid = tid - 4;
+            const bf16 *g_ptr = a.moe_in_out + a.moe_hidden;
+            const bf16 *u_ptr = g_ptr + a.si;
+            bf16 *dst = a.moe_post_in + a.moe_hidden;
+            for (int c = wtid * 32; c + 32 <= a.si; c += 12 * 32) {
+              esimd::simd<float, 32> gv = esimd::block_load<bf16, 32>(g_ptr + c);
+              esimd::simd<float, 32> uv = esimd::block_load<bf16, 32>(u_ptr + c);
+              esimd::simd<float, 32> y = (gv / (1.0f + esimd::exp(-gv))) * uv;
+              esimd::block_store<bf16, 32>(dst + c, esimd::simd<bf16, 32>(y));
+            }
+            if (wtid == 0) {
+              for (int c = (a.si & ~31); c < a.si; ++c) {
+                const float gv = static_cast<float>(g_ptr[c]);
+                const float uv = static_cast<float>(u_ptr[c]);
+                const float e = static_cast<float>(esimd::exp(esimd::simd<float, 4>(-gv))[0]);
+                dst[c] = bf16((gv / (1.0f + e)) * uv);
+              }
+            }
+            if (a.lat_in_out != nullptr) {
+              for (int c = wtid * 32; c + 32 <= a.moe_hidden; c += 12 * 32) {
+                esimd::block_store<bf16, 32>(a.lat_in_out + c, esimd::block_load<bf16, 32>(a.moe_in_out + c));
+              }
+            }
+          }
+          esimd::barrier();
+
+          if (tid == 0) {
+            const bool norm_topk = (a.flags & 1) != 0;
+            const bool layer_has_iq = (a.flags & 2) != 0;
+            const bool need_int4 = (a.flags & 4) != 0;
+            esimd::simd<float, 64> ch64 = esimd::slm_block_load<float, 64>(kOffCh);
+            esimd::simd<float, 64> sv64 = esimd::slm_block_load<float, 64>(kOffSv);
+            esimd::simd<uint32_t, 64> id64 = esimd::slm_block_load<uint32_t, 64>(kOffId);
+            esimd::simd<int32_t, 16> top_ids;
+            esimd::simd<float, 16> top_w;
+            esimd_top16_of_64(ch64, sv64, id64, norm_topk, a.scaling_factor, top_ids, top_w);
+            if (a.out_idx) esimd::block_store<int32_t, 16>(a.out_idx, top_ids);
+            if (a.out_w) esimd::block_store<float, 16>(a.out_w, top_w);
+
+            // Filter local experts & insertion-sort into canonical ascending loc_e order (nj <= 16, avg 4 on TP4!)
+            int32_t loc_e_arr[16];
+            float loc_w_arr[16];
+            int nj = 0;
+            for (int k = 0; k < 16; ++k) {
+              const int loc_e = top_ids[k] - a.e_begin;
+              if (loc_e >= 0 && loc_e < a.hot_experts && nj < a.max_jobs) {
+                const float w = top_w[k];
+                int p = nj;
+                while (p > 0 && loc_e_arr[p - 1] > loc_e) {
+                  loc_e_arr[p] = loc_e_arr[p - 1];
+                  loc_w_arr[p] = loc_w_arr[p - 1];
+                  --p;
+                }
+                loc_e_arr[p] = loc_e;
+                loc_w_arr[p] = w;
+                ++nj;
+              }
+            }
+            if (a.n_jobs_dev) a.n_jobs_dev[0] = nj;
+
+            for (int j = 0; j < nj; ++j) {
+              const size_t le = static_cast<size_t>(loc_e_arr[j]);
+              const float wt = loc_w_arr[j];
+              if (!layer_has_iq) {
+                Hy41Int4BatchedJob jb{};
+                jb.gu_packed = a.gu_packed_dev + le * a.gu_pk_e;
+                jb.gu_scale = a.gu_scale_dev + le * a.gu_sc_e;
+                jb.dn_packed = a.dn_packed_dev + le * a.dn_pk_e;
+                jb.dn_scale = a.dn_scale_dev + le * a.dn_sc_e;
+                jb.tok_pos[0] = 0;
+                jb.tok_w[0] = wt;
+                jb.n_tok = 1;
+                jb.pad = 0;
+                a.jobs_dev[j] = jb;
+              } else {
+                Hy41IqBatchedJob qjb{};
+                qjb.gu_soa16 = a.gu_iq_soa16_dev ? (a.gu_iq_soa16_dev + le * a.gu_iq_expert_u16) : nullptr;
+                qjb.dn_soa16 = a.dn_iq_soa16_dev ? (a.dn_iq_soa16_dev + le * a.dn_iq_expert_u16) : nullptr;
+                qjb.tok_pos[0] = 0;
+                qjb.tok_w[0] = wt;
+                qjb.n_tok = 1;
+                qjb.pad = 0;
+                a.iq_jobs_dev[j] = qjb;
+                if (need_int4 && a.jobs_dev) {
+                  Hy41Int4BatchedJob ijb{};
+                  ijb.gu_packed = a.gu_packed_dev ? (a.gu_packed_dev + le * a.gu_pk_e) : nullptr;
+                  ijb.gu_scale = a.gu_scale_dev ? (a.gu_scale_dev + le * a.gu_sc_e) : nullptr;
+                  ijb.dn_packed = a.dn_packed_dev ? (a.dn_packed_dev + le * a.dn_pk_e) : nullptr;
+                  ijb.dn_scale = a.dn_scale_dev ? (a.dn_scale_dev + le * a.dn_sc_e) : nullptr;
+                  ijb.tok_pos[0] = 0;
+                  ijb.tok_w[0] = wt;
+                  ijb.n_tok = 1;
+                  ijb.pad = 0;
+                  a.jobs_dev[j] = ijb;
+                }
+              }
+            }
+          }
+        });
+  });
+}
+
+void launch_route_bin_silu_multi_esimd(sycl::queue &q, const Hy41RouteBinArgs &a) {
+  // 16 ESIMD threads in 1 WG for rows = 2..16 (ZE-8 / ZE-16 tree verify & C=2..16 decode!):
+  //   - Phase 1: Thread r < rows extracts exact top-16 for row r in parallel (4 x SIMD-128 -> 64 -> 16)
+  //   - Barrier 1
+  //   - Phase 2: All 16 threads scan hot_experts using SIMD-16 compare on row_ids -> write exp_need[0..511]
+  //   - Barrier 2
+  //   - Phase 3: Thread 0 runs SIMD-32 exclusive prefix sum over exp_need -> exp_job[0..511], n_jobs_dev[0]
+  //   - Barrier 3
+  //   - Phase 4: All 16 threads emit active deduplicated jobs in parallel + SIMD-32 shared SiLU*Up!
+  constexpr uint32_t kOffRowIds = 0u;      // 16 * 16 * 4 = 1024 B
+  constexpr uint32_t kOffRowW   = 1024u;   // 16 * 16 * 4 = 1024 B
+  constexpr uint32_t kOffNeed   = 2048u;   // 512 * 4     = 2048 B
+  constexpr uint32_t kOffJob    = 4096u;   // 512 * 4     = 2048 B
+  constexpr uint32_t kSlmBytes  = 6144u;
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41RouteBinMultiEsimdK>(
+        sycl::nd_range<1>(16, 16),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<kSlmBytes>();
+          const int tid = static_cast<int>(it.get_local_id(0));
+          const bool norm_topk = (a.flags & 1) != 0;
+          const bool layer_has_iq = (a.flags & 2) != 0;
+          const bool need_int4 = (a.flags & 4) != 0;
+          const int in_stride = a.moe_hidden + 2 * a.si;
+          const int post_stride = a.moe_hidden + a.si;
+
+          // Zero exp_need[0..511] in parallel (16 threads x 32 ints = 1 op!)
+          esimd::slm_block_store<int32_t, 32>(kOffNeed + static_cast<uint32_t>(tid) * 128u, esimd::simd<int32_t, 32>(0));
+          esimd::slm_block_store<int32_t, 32>(kOffJob + static_cast<uint32_t>(tid) * 128u, esimd::simd<int32_t, 32>(-1));
+
+          // Phase 1: Parallel 1-ESIMD-thread-per-row exact top-16 over 512 experts
+          if (tid < a.rows) {
+            const float *lg_r = a.router_logits + static_cast<size_t>(tid) * 512u;
+            esimd::simd<float, 64> ch64, sv64;
+            esimd::simd<uint32_t, 64> id64;
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+              esimd::simd<float, 16> c16, s16;
+              esimd::simd<uint32_t, 16> i16;
+              const uint32_t base = static_cast<uint32_t>(c) * 128u;
+              esimd_top16_of_128(lg_r + base, a.e_bias ? (a.e_bias + base) : nullptr, base, c16, s16, i16);
+              ch64.select<16, 1>(c * 16) = c16;
+              sv64.select<16, 1>(c * 16) = s16;
+              id64.select<16, 1>(c * 16) = i16;
+            }
+            esimd::simd<int32_t, 16> top_ids;
+            esimd::simd<float, 16> top_w;
+            esimd_top16_of_64(ch64, sv64, id64, norm_topk, a.scaling_factor, top_ids, top_w);
+            esimd::slm_block_store<int32_t, 16>(kOffRowIds + static_cast<uint32_t>(tid) * 64u, top_ids);
+            esimd::slm_block_store<float, 16>(kOffRowW + static_cast<uint32_t>(tid) * 64u, top_w);
+            if (a.out_idx) esimd::block_store<int32_t, 16>(a.out_idx + static_cast<size_t>(tid) * 16u, top_ids);
+            if (a.out_w) esimd::block_store<float, 16>(a.out_w + static_cast<size_t>(tid) * 16u, top_w);
+          }
+          esimd::barrier();
+
+          // Phase 2: Parallel expert counting across hot_experts using SIMD-16 row comparisons
+          // Each thread handles [tid * 32 .. (tid+1) * 32) limited to hot_experts (aligned 32-wide SLM store!)
+          const int e_start = tid * 32;
+          if (e_start < a.hot_experts) {
+            esimd::simd<int32_t, 32> need32(0);
+            const esimd::simd<int32_t, 32> lane32(0, 1);
+            const int e_lim = (e_start + 32 < a.hot_experts) ? 32 : (a.hot_experts - e_start);
+            for (int r = 0; r < a.rows; ++r) {
+              const esimd::simd<int32_t, 16> rids = esimd::slm_block_load<int32_t, 16>(kOffRowIds + static_cast<uint32_t>(r) * 64u);
+              for (int k = 0; k < 16; ++k) {
+                const int loc = static_cast<int>(rids[k]) - a.e_begin - e_start;
+                if (loc >= 0 && loc < e_lim) {
+                  need32.merge(need32 + 1, lane32 == loc);
+                }
+              }
+            }
+            // Convert counts -> jobs needed: 0 -> 0, 1..8 -> 1, 9..16 -> 2
+            esimd::simd<int32_t, 32> jneed(0);
+            jneed.merge(esimd::simd<int32_t, 32>(1), need32 > 0);
+            jneed.merge(esimd::simd<int32_t, 32>(2), need32 > 8);
+            esimd::slm_block_store<int32_t, 32>(kOffNeed + static_cast<uint32_t>(e_start) * 4u, jneed);
+          }
+          esimd::barrier();
+
+          // Phase 3: Thread 0 computes canonical ascending exclusive prefix sum in SIMD-32 chunks (4 chunks on TP4!)
+          if (tid == 0) {
+            int32_t running = 0;
+            int32_t emitted = 0;
+            const int n_chunks32 = (a.hot_experts + 31) / 32;
+            for (int c = 0; c < n_chunks32; ++c) {
+              const uint32_t off = static_cast<uint32_t>(c) * 128u;
+              esimd::simd<int32_t, 32> nd = esimd::slm_block_load<int32_t, 32>(kOffNeed + off);
+              const int valid_n = ((c + 1) * 32 <= a.hot_experts) ? 32 : (a.hot_experts - c * 32);
+              if (valid_n < 32) {
+                const esimd::simd<int32_t, 32> lane_idx(0, 1);
+                nd.merge(esimd::simd<int32_t, 32>(0), lane_idx >= valid_n);
+              }
+              // Fast 5-step Hillis-Steele inclusive scan on SIMD-32!
+              esimd::simd<int32_t, 32> inc = nd;
+              inc.select<31, 1>(1) += inc.select<31, 1>(0);
+              inc.select<30, 1>(2) += inc.select<30, 1>(0);
+              inc.select<28, 1>(4) += inc.select<28, 1>(0);
+              inc.select<24, 1>(8) += inc.select<24, 1>(0);
+              inc.select<16, 1>(16) += inc.select<16, 1>(0);
+              esimd::simd<int32_t, 32> exc = (inc - nd) + running;
+              const esimd::simd_mask<32> ok = (nd > 0) & (exc < a.max_jobs);
+              esimd::simd<int32_t, 32> job_out(-1);
+              job_out.merge(exc, ok);
+              esimd::slm_block_store<int32_t, 32>(kOffJob + off, job_out);
+              esimd::simd<int32_t, 32> end_clamped = exc + nd;
+              end_clamped.merge(esimd::simd<int32_t, 32>(a.max_jobs), end_clamped > a.max_jobs);
+              esimd::simd<int32_t, 32> end_j(0);
+              end_j.merge(end_clamped, ok);
+              const int32_t chunk_max = esimd::hmax<int32_t>(end_j);
+              if (chunk_max > emitted) emitted = chunk_max;
+              running += static_cast<int32_t>(inc[31]);
+            }
+            if (a.n_jobs_dev) a.n_jobs_dev[0] = emitted;
+          }
+          esimd::barrier();
+
+          // Phase 4: Parallel deduplicated job emission across all 16 threads
+          if (e_start < a.hot_experts) {
+            const esimd::simd<int32_t, 32> job32 = esimd::slm_block_load<int32_t, 32>(kOffJob + static_cast<uint32_t>(e_start) * 4u);
+            const int e_lim = (e_start + 32 < a.hot_experts) ? 32 : (a.hot_experts - e_start);
+            for (int di = 0; di < e_lim; ++di) {
+              const int j_idx0 = job32[di];
+              if (j_idx0 < 0) continue;
+              const int loc_e = e_start + di;
+              const int g_e = a.e_begin + loc_e;
+              int32_t tp[16];
+              float tw[16];
+              int nt_all = 0;
+              for (int r = 0; r < a.rows && nt_all < 16; ++r) {
+                const esimd::simd<int32_t, 16> rids = esimd::slm_block_load<int32_t, 16>(kOffRowIds + static_cast<uint32_t>(r) * 64u);
+                const esimd::simd_mask<16> eq = (rids == g_e);
+                if (eq.any()) {
+                  const esimd::simd<float, 16> rw = esimd::slm_block_load<float, 16>(kOffRowW + static_cast<uint32_t>(r) * 64u);
+                  for (int k = 0; k < 16; ++k) {
+                    if (rids[k] == g_e) {
+                      tp[nt_all] = r;
+                      tw[nt_all] = rw[k];
+                      ++nt_all;
+                      break;
+                    }
+                  }
+                }
+              }
+              const int n_chunks = (nt_all > 8) ? 2 : 1;
+              const size_t le = static_cast<size_t>(loc_e);
+              for (int ch = 0; ch < n_chunks; ++ch) {
+                const int off = ch * 8;
+                const int nt = (nt_all - off > 8) ? 8 : (nt_all - off);
+                const int j_idx = j_idx0 + ch;
+                if (j_idx >= a.max_jobs) break;
+                if (!layer_has_iq) {
+                  Hy41Int4BatchedJob jb{};
+                  jb.gu_packed = a.gu_packed_dev + le * a.gu_pk_e;
+                  jb.gu_scale = a.gu_scale_dev + le * a.gu_sc_e;
+                  jb.dn_packed = a.dn_packed_dev + le * a.dn_pk_e;
+                  jb.dn_scale = a.dn_scale_dev + le * a.dn_sc_e;
+                  for (int t = 0; t < nt; ++t) { jb.tok_pos[t] = tp[off + t]; jb.tok_w[t] = tw[off + t]; }
+                  jb.n_tok = nt;
+                  jb.pad = 0;
+                  a.jobs_dev[j_idx] = jb;
+                } else {
+                  Hy41IqBatchedJob qjb{};
+                  qjb.gu_soa16 = a.gu_iq_soa16_dev ? (a.gu_iq_soa16_dev + le * a.gu_iq_expert_u16) : nullptr;
+                  qjb.dn_soa16 = a.dn_iq_soa16_dev ? (a.dn_iq_soa16_dev + le * a.dn_iq_expert_u16) : nullptr;
+                  for (int t = 0; t < nt; ++t) { qjb.tok_pos[t] = tp[off + t]; qjb.tok_w[t] = tw[off + t]; }
+                  qjb.n_tok = nt;
+                  qjb.pad = 0;
+                  a.iq_jobs_dev[j_idx] = qjb;
+                  if (need_int4 && a.jobs_dev) {
+                    Hy41Int4BatchedJob ijb{};
+                    ijb.gu_packed = a.gu_packed_dev ? (a.gu_packed_dev + le * a.gu_pk_e) : nullptr;
+                    ijb.gu_scale = a.gu_scale_dev ? (a.gu_scale_dev + le * a.gu_sc_e) : nullptr;
+                    ijb.dn_packed = a.dn_packed_dev ? (a.dn_packed_dev + le * a.dn_pk_e) : nullptr;
+                    ijb.dn_scale = a.dn_scale_dev ? (a.dn_scale_dev + le * a.dn_sc_e) : nullptr;
+                    for (int t = 0; t < nt; ++t) { ijb.tok_pos[t] = tp[off + t]; ijb.tok_w[t] = tw[off + t]; }
+                    ijb.n_tok = nt;
+                    ijb.pad = 0;
+                    a.jobs_dev[j_idx] = ijb;
+                  }
+                }
+              }
+            }
+          }
+
+          // Phase 5: Optional lat_in copy (skipped when k_hy41_route_moe_in_q8 wrote lat_in directly!) + shared SiLU*Up!
+          if (a.lat_in_out != nullptr) {
+            for (int r = 0; r < a.rows; ++r) {
+              const bf16 *src_r = a.moe_in_out + static_cast<size_t>(r) * static_cast<size_t>(in_stride);
+              bf16 *dst_r = a.lat_in_out + static_cast<size_t>(r) * static_cast<size_t>(a.moe_hidden);
+              for (int c = tid * 32; c + 32 <= a.moe_hidden; c += 16 * 32) {
+                esimd::block_store<bf16, 32>(dst_r + c, esimd::block_load<bf16, 32>(src_r + c));
+              }
+            }
+          }
+          for (int r = 0; r < a.rows; ++r) {
+            const bf16 *g_ptr = a.moe_in_out + static_cast<size_t>(r) * static_cast<size_t>(in_stride) + a.moe_hidden;
+            const bf16 *u_ptr = g_ptr + a.si;
+            bf16 *dst = a.moe_post_in + static_cast<size_t>(r) * static_cast<size_t>(post_stride) + a.moe_hidden;
+            for (int c = tid * 32; c + 32 <= a.si; c += 16 * 32) {
+              esimd::simd<float, 32> gv = esimd::block_load<bf16, 32>(g_ptr + c);
+              esimd::simd<float, 32> uv = esimd::block_load<bf16, 32>(u_ptr + c);
+              esimd::simd<float, 32> y = (gv / (1.0f + esimd::exp(-gv))) * uv;
+              esimd::block_store<bf16, 32>(dst + c, esimd::simd<bf16, 32>(y));
+            }
+            if (tid == 0) {
+              for (int c = (a.si & ~31); c < a.si; ++c) {
+                const float gv = static_cast<float>(g_ptr[c]);
+                const float uv = static_cast<float>(u_ptr[c]);
+                const float e = static_cast<float>(esimd::exp(esimd::simd<float, 4>(-gv))[0]);
+                dst[c] = bf16((gv / (1.0f + e)) * uv);
+              }
+            }
+          }
+        });
+  });
+}
+
+}  // namespace
+
 void k_hy41_route_bin_silu_fused(
     sycl::queue &q, int rows, int topk, int e_begin, int hot_experts, int max_jobs,
     const float *router_logits, const float *e_bias, bool norm_topk, float scaling_factor,
@@ -5312,6 +5948,26 @@ void k_hy41_route_bin_silu_fused(
     int moe_inter, Hy41Int4BatchedJob *jobs_dev, Hy41IqBatchedJob *iq_jobs_dev,
     int32_t *n_jobs_dev) {
   if (rows <= 0 || max_jobs <= 0) return;
+  static const bool use_route_esimd = env_flag_on("XEN_HY41_ROUTE_MOE_V2", true);
+  if (use_route_esimd && topk == 16 && rows <= 16 && hot_experts <= 512 && (moe_hidden % 32) == 0) {
+    const Hy41RouteBinArgs a{
+        router_logits, e_bias, moe_in_out, lat_in_out, moe_post_in, out_idx, out_w,
+        gu_iq_soa16_dev, dn_iq_soa16_dev, gu_packed_dev, gu_scale_dev, dn_packed_dev, dn_scale_dev,
+        jobs_dev, iq_jobs_dev, n_jobs_dev,
+        gu_iq_expert_u16, dn_iq_expert_u16,
+        static_cast<size_t>(2 * moe_inter) * static_cast<size_t>(moe_hidden / 8),
+        static_cast<size_t>(2 * moe_inter) * static_cast<size_t>(moe_hidden / 128),
+        static_cast<size_t>(moe_hidden) * static_cast<size_t>(moe_inter / 8),
+        static_cast<size_t>(moe_hidden) * static_cast<size_t>(moe_inter / 128),
+        scaling_factor, rows, e_begin, hot_experts, max_jobs, moe_hidden, si,
+        (norm_topk ? 1 : 0) | (layer_has_iq ? 2 : 0) | (need_int4 ? 4 : 0)};
+    if (rows == 1) {
+      launch_route_bin_silu_1_esimd(q, a);
+    } else {
+      launch_route_bin_silu_multi_esimd(q, a);
+    }
+    return;
+  }
   build_expert_bins(q, rows, topk, e_begin, hot_experts, max_jobs,
                     router_logits, e_bias, norm_topk, scaling_factor,
                     moe_in_out, moe_hidden, si, lat_in_out, moe_post_in,

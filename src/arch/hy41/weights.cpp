@@ -4,8 +4,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cerrno>
+#include <fcntl.h>
 #include <fstream>
 #include <stdexcept>
+#include <unistd.h>
 
 #include "xenithium/arch/hy41/engram.hpp"
 #include "xenithium/arch/hy41/host_ops.hpp"
@@ -20,13 +23,27 @@ std::vector<uint8_t> read_raw_slice(const model::Checkpoint &ck, const model::Te
     throw std::runtime_error("hy41: slice OOB on tensor " + ti.name);
   }
   const auto &sh = ck.shards().at(ti.shard);
-  std::ifstream in(sh.path, std::ios::binary);
-  if (!in) throw std::runtime_error("hy41: cannot open shard " + sh.path);
-  in.seekg(static_cast<std::streamoff>(ti.offset + rel_byte_off), std::ios::beg);
   std::vector<uint8_t> buf(static_cast<size_t>(nbytes));
-  if (nbytes > 0 && !in.read(reinterpret_cast<char *>(buf.data()), static_cast<std::streamsize>(nbytes))) {
-    throw std::runtime_error("hy41: short read on " + ti.name);
+  if (nbytes == 0) return buf;
+  int fd = ::open(sh.path.c_str(), O_RDONLY);
+  if (fd < 0) throw std::runtime_error("hy41: cannot open shard " + sh.path);
+  uint64_t done = 0;
+  const uint64_t base_off = ti.offset + rel_byte_off;
+  while (done < nbytes) {
+    const ssize_t got = ::pread(fd, buf.data() + done, static_cast<size_t>(nbytes - done),
+                                static_cast<off_t>(base_off + done));
+    if (got > 0) {
+      done += static_cast<uint64_t>(got);
+    } else if (got < 0 && errno == EINTR) {
+      continue;
+    } else {
+      const int e = (got < 0) ? errno : 0;
+      ::close(fd);
+      throw std::runtime_error("hy41: short read on " + ti.name + " (got=" + std::to_string(done) +
+                               "/" + std::to_string(nbytes) + ", errno=" + std::to_string(e) + ")");
+    }
   }
+  ::close(fd);
   return buf;
 }
 
@@ -514,23 +531,46 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
                                 cfg.hidden, di);
       lw.post_fc2_norm = up_bf16(read_bf16_vec(ck, mp + ".post_fc2_norm.weight"));
     } else {
-      lw.router_w = up_linear(read_bf16_vec(ck, mp + ".gate.weight"), cfg.n_routed_experts, cfg.hidden);
       lw.router_bias = up_f32(read_f32_tensor(ck, mp + ".gate.e_score_correction_bias"));
-      // Fused [routed_down_proj (1536) ; TP-sharded shared_gate (si) ; TP-sharded shared_up (si)] -> 1 launch instead of 3!
+      // Fused [router_w (512) ; routed_down_proj (1536) ; TP-sharded shared_gate (si) ; TP-sharded shared_up (si)]
+      // -> 1 single Q8_G32 VNNI launch (-41 launches/step, 0 extra VRAM via zero-copy views)!
       // Fused [routed_up_proj (1536) | TP-sharded shared_down (si)] -> 1 launch instead of 2 + AddTo! (0 extra VRAM!)
       {
         const int si = cfg.moe_intermediate / tp;
         const int s0 = rank * si;
         lw.shared_inter_local = si;
+        const auto router_mat = read_bf16_vec(ck, mp + ".gate.weight");
         const auto rd_mat = read_bf16_linear(ck, mp + ".routed_expert_down_proj");
         const auto sg_slice = slice_rows_bf16(read_bf16_linear(ck, mp + ".shared_experts.gate_proj"), cfg.hidden, s0, si);
         const auto su_slice = slice_rows_bf16(read_bf16_linear(ck, mp + ".shared_experts.up_proj"), cfg.hidden, s0, si);
-        std::vector<uint16_t> moe_in;
-        moe_in.reserve(rd_mat.size() + sg_slice.size() + su_slice.size());
-        moe_in.insert(moe_in.end(), rd_mat.begin(), rd_mat.end());
-        moe_in.insert(moe_in.end(), sg_slice.begin(), sg_slice.end());
-        moe_in.insert(moe_in.end(), su_slice.begin(), su_slice.end());
-        lw.moe_in_proj = up_linear(moe_in, cfg.moe_hidden + 2 * si, cfg.hidden);
+        if ((cfg.n_routed_experts % 16) == 0 && (cfg.hidden % 32) == 0) {
+          std::vector<uint16_t> rmi;
+          rmi.reserve(router_mat.size() + rd_mat.size() + sg_slice.size() + su_slice.size());
+          rmi.insert(rmi.end(), router_mat.begin(), router_mat.end());
+          rmi.insert(rmi.end(), rd_mat.begin(), rd_mat.end());
+          rmi.insert(rmi.end(), sg_slice.begin(), sg_slice.end());
+          rmi.insert(rmi.end(), su_slice.begin(), su_slice.end());
+          lw.route_moe_in_proj = up_linear(rmi, cfg.n_routed_experts + cfg.moe_hidden + 2 * si, cfg.hidden);
+          lw.router_w = lw.route_moe_in_proj;
+          lw.moe_in_proj = lw.route_moe_in_proj;
+          if (lw.route_moe_in_proj.vnni && lw.route_moe_in_proj.i8_w) {
+            const size_t r_tiles = static_cast<size_t>(cfg.n_routed_experts / 16);
+            const size_t ng = static_cast<size_t>(cfg.hidden / 32);
+            lw.moe_in_proj.i8_w = lw.route_moe_in_proj.i8_w + r_tiles * ng * 512u;
+            lw.moe_in_proj.i8_sc = lw.route_moe_in_proj.i8_sc + r_tiles * ng * 16u;
+          } else if (lw.route_moe_in_proj.bf16_w) {
+            lw.moe_in_proj.bf16_w =
+                lw.route_moe_in_proj.bf16_w + static_cast<size_t>(cfg.n_routed_experts) * static_cast<size_t>(cfg.hidden);
+          }
+        } else {
+          lw.router_w = up_linear(router_mat, cfg.n_routed_experts, cfg.hidden);
+          std::vector<uint16_t> moe_in;
+          moe_in.reserve(rd_mat.size() + sg_slice.size() + su_slice.size());
+          moe_in.insert(moe_in.end(), rd_mat.begin(), rd_mat.end());
+          moe_in.insert(moe_in.end(), sg_slice.begin(), sg_slice.end());
+          moe_in.insert(moe_in.end(), su_slice.begin(), su_slice.end());
+          lw.moe_in_proj = up_linear(moe_in, cfg.moe_hidden + 2 * si, cfg.hidden);
+        }
 
         const auto ru_mat = read_bf16_linear(ck, mp + ".routed_expert_up_proj");
         const auto full_sd = read_bf16_linear(ck, mp + ".shared_experts.down_proj");

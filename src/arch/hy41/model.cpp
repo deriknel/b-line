@@ -76,8 +76,9 @@ int auto_hot_experts_per_layer(const Config &cfg, int tp, int slots, int max_ctx
                         static_cast<size_t>(static_cast<double>(cfg.kv_lora_rank + cfg.qk_rope_head_dim) * kv_bpe);
   const size_t idx_kv = static_cast<size_t>(cfg.n_dsa_layers()) * static_cast<size_t>(slots) *
                         static_cast<size_t>((max_ctx + 3) / 4) * 128u * 2u + size_t{48} * 1024 * 1024;
+  const size_t swa_cap_est = static_cast<size_t>(((cfg.sliding_window + 512 + kSwaSafetySlots + 15) / 16) * 16);
   const size_t swa_kv = static_cast<size_t>(cfg.n_swa_layers()) * static_cast<size_t>(slots) *
-                        static_cast<size_t>(cfg.sliding_window + kSwaSafetySlots) * 576u * 2u + idx_kv;
+                        swa_cap_est * 576u * 2u + idx_kv;
   const size_t extra_res = static_cast<size_t>(std::max(0.0, extra_reserve_gib) * 1073741824.0);
   if (!pack_fmts.has_any_iq) {
     // Exact Wave 1E INT4-Main formula (unchanged!)
@@ -359,6 +360,7 @@ struct Model::Impl {
   bool use_wire_i8 = true;
   bool use_dense_i8 = true;
   bool use_gpu_route = true;
+  bool use_route_moe_v2 = true;
   bool use_graphs = false;
   bool any_cold = false;
   bool graphs_logged = false;
@@ -458,7 +460,7 @@ struct Model::Impl {
     const auto t0 = std::chrono::steady_clock::now();
     auto mc = model::ModelConfig::load(opt.model_dir);
     cfg = Config::parse(mc);
-    swa_ring_cap = cfg.sliding_window + kSwaSafetySlots;
+    swa_ring_cap = ((cfg.sliding_window + std::max(opt.batch, 16) + kSwaSafetySlots + 15) / 16) * 16;
     tp = static_cast<int>(opt.cards.size());
     if (tp < 1 || tp > 4) {
       throw std::invalid_argument("hy41: --tp must be 1, 2, 3, or 4 (got " + std::to_string(tp) + ")");
@@ -474,6 +476,7 @@ struct Model::Impl {
     use_wire_i8 = env_flag_on("XEN_HY41_WIRE_I8", true);
     use_dense_i8 = env_flag_on("XEN_HY41_DENSE_I8", true);
     use_gpu_route = env_flag_on("XEN_HY41_GPU_ROUTE", true);
+    use_route_moe_v2 = env_flag_on("XEN_HY41_ROUTE_MOE_V2", true);
 
     // Load optional Hy41HotRanker (hy41.xrc) for optimal VRAM hot-expert placement on 1x/2x/3x!
     bool has_hot_ranker = false;
@@ -1648,17 +1651,33 @@ struct Model::Impl {
         k_ihc_pre_rmsnorm(q, rows, H, s.streams, lw.hc_mlp_fn, lw.hc_mlp_base, lw.hc_mlp_scale,
                           cfg.hc_magnitude, cfg.hc_eps, cfg.rms_eps, lw.post_attn_ln, s.hc_post, s.h_norm, s.ihc_part);
       }
-      lin(q, s, rows, cfg.n_routed_experts, H, s.h_norm, lw.router_w, nullptr, nullptr, s.router_lg);
-      lin(q, s, rows, cfg.moe_hidden + 2 * si, H, s.h_norm, lw.moe_in_proj, nullptr, s.moe_in_out);
-      k_hy41_route_bin_silu_fused(
-          q, rows, cfg.topk, lw.e_begin, lw.hot_experts, max_jobs,
-          s.router_lg, lw.router_bias, cfg.norm_topk_prob, cfg.routed_scaling_factor,
-          s.moe_in_out, cfg.moe_hidden, si,
-          (rows > 1) ? s.lat_in : nullptr, s.moe_post_in,
-          s.topk_idx, s.topk_w, layer_has_iq, need_int4,
-          lw.gu_iq_soa16_dev, lw.gu_iq_expert_u16, lw.dn_iq_soa16_dev, lw.dn_iq_expert_u16,
-          lw.gu_packed_dev, lw.gu_scale_dev, lw.dn_packed_dev, lw.dn_scale_dev,
-          cfg.moe_intermediate, s.jobs_dev, s.iq_jobs_dev, s.n_jobs_dev);
+      if (use_route_moe_v2 && rows <= 16 && lw.route_moe_in_proj.vnni && lw.route_moe_in_proj.i8_w &&
+          (cfg.n_routed_experts % 16) == 0 && (cfg.moe_hidden % 16) == 0 && (si % 16) == 0 && (H % 32) == 0) {
+        k_hy41_route_moe_in_q8(q, rows, cfg.n_routed_experts, cfg.moe_hidden, si, H,
+                               s.h_norm, lw.route_moe_in_proj, lw.router_w, lw.moe_in_proj,
+                               s.router_lg, (rows > 1) ? s.lat_in : nullptr, s.moe_in_out);
+        k_hy41_route_bin_silu_fused(
+            q, rows, cfg.topk, lw.e_begin, lw.hot_experts, max_jobs,
+            s.router_lg, lw.router_bias, cfg.norm_topk_prob, cfg.routed_scaling_factor,
+            s.moe_in_out, cfg.moe_hidden, si,
+            /*lat_in_out=*/nullptr, s.moe_post_in,
+            s.topk_idx, s.topk_w, layer_has_iq, need_int4,
+            lw.gu_iq_soa16_dev, lw.gu_iq_expert_u16, lw.dn_iq_soa16_dev, lw.dn_iq_expert_u16,
+            lw.gu_packed_dev, lw.gu_scale_dev, lw.dn_packed_dev, lw.dn_scale_dev,
+            cfg.moe_intermediate, s.jobs_dev, s.iq_jobs_dev, s.n_jobs_dev);
+      } else {
+        lin(q, s, rows, cfg.n_routed_experts, H, s.h_norm, lw.router_w, nullptr, nullptr, s.router_lg);
+        lin(q, s, rows, cfg.moe_hidden + 2 * si, H, s.h_norm, lw.moe_in_proj, nullptr, s.moe_in_out);
+        k_hy41_route_bin_silu_fused(
+            q, rows, cfg.topk, lw.e_begin, lw.hot_experts, max_jobs,
+            s.router_lg, lw.router_bias, cfg.norm_topk_prob, cfg.routed_scaling_factor,
+            s.moe_in_out, cfg.moe_hidden, si,
+            (rows > 1) ? s.lat_in : nullptr, s.moe_post_in,
+            s.topk_idx, s.topk_w, layer_has_iq, need_int4,
+            lw.gu_iq_soa16_dev, lw.gu_iq_expert_u16, lw.dn_iq_soa16_dev, lw.dn_iq_expert_u16,
+            lw.gu_packed_dev, lw.gu_scale_dev, lw.dn_packed_dev, lw.dn_scale_dev,
+            cfg.moe_intermediate, s.jobs_dev, s.iq_jobs_dev, s.n_jobs_dev);
+      }
     }
   }
 

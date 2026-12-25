@@ -576,6 +576,107 @@ void maybe_run_gpu_parity() {
       std::printf("[GPU BENCH BMG] INT4XMX batched %d exp (%.2f MiB) k=%d: %.3f ms/layer (%.1f GB/s eff, 41L=%.1f ms)\n",
                   NE, i4_mb, k, ms, gbps, ms * 41.0);
     }
+    // V2 rows==1 parity (nj=0 zero-fill, nj=1, nj=4, nj=12 strided >8) + C07 rows==8 mixed nt parity!
+    {
+      int32_t *nj_d = sycl::malloc_device<int32_t>(1, q);
+      Hy41Int4BatchedJob *j12_d = sycl::malloc_device<Hy41Int4BatchedJob>(12, q);
+      bf16 *act12_d = sycl::malloc_device<bf16>(12u * 8u * I, q);
+      float *part12_d = sycl::malloc_device<float>(12u * 8u * H, q);
+      for (int nj : {0, 1, 4, 12}) {
+        std::vector<Hy41CpuExpertJob> cjobs;
+        std::vector<Hy41Int4BatchedJob> gjobs(12);
+        std::vector<int32_t> pos1(1, 0);
+        std::vector<float> wts(12);
+        for (int e = 0; e < nj; ++e) {
+          wts[e] = 0.08f + 0.02f * e;
+          cjobs.push_back({e0.gu_pk.data(), e0.gu_sc.data(), e0.dn_pk.data(), e0.dn_sc.data(), pos1.data(), &wts[e], 1});
+          gjobs[e] = {gu_sd, gus_sd, dn_sd, dns_sd, {}, {}, 1, 0};
+          gjobs[e].tok_pos[0] = 0;
+          gjobs[e].tok_w[0] = wts[e];
+        }
+        std::vector<float> ref(H, 0.0f);
+        if (nj > 0) hy41_cpu_moe_int4_scalar_ref(1, H, I, 10.0f, lat_in_h.data(), cjobs.data(), nj, ref.data(), true);
+        q.memcpy(nj_d, &nj, sizeof(int32_t));
+        if (nj > 0) q.memcpy(j12_d, gjobs.data(), static_cast<size_t>(nj) * sizeof(Hy41Int4BatchedJob));
+        q.memset(out_b16_d, 0x7F, static_cast<size_t>(H) * 2).wait();
+        k_hy41_moe_int4_soa16_xmx_batched_esimd_bf16(q, 1, 16, nj_d, H, I, lat_in_d, j12_d, 10.0f, act12_d, part12_d, out_b16_d, 1);
+        std::vector<uint16_t> got_b16(H, 0);
+        q.memcpy(got_b16.data(), out_b16_d, static_cast<size_t>(H) * 2).wait();
+        float max_err = 0.0f;
+        for (int idx = 0; idx < H; ++idx) {
+          uint32_t u = static_cast<uint32_t>(got_b16[idx]) << 16;
+          float fv = 0.0f;
+          std::memcpy(&fv, &u, 4);
+          max_err = std::max(max_err, std::fabs(ref[idx] - fv));
+        }
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "GPU INT4-SOA16 V2 rows=1 nj=%d (max_jobs=16) BF16 parity (max_err=%.3e)", nj, max_err);
+        check(max_err < (nj == 0 ? 1e-6f : 0.12f), msg);
+        std::printf("[PASS] %s\n", msg);
+      }
+      // C07 rows=8 mixed nt (1,1,2,1,4,1,8,1) + SLM BF16 reduce parity!
+      {
+        const int nts[8] = {1, 1, 2, 1, 4, 1, 8, 1};
+        std::vector<std::vector<int32_t>> pvec(8);
+        std::vector<std::vector<float>> wvec(8);
+        std::vector<Hy41CpuExpertJob> cjobs(8);
+        std::vector<Hy41Int4BatchedJob> gjobs(8);
+        for (int e = 0; e < 8; ++e) {
+          pvec[e].resize(nts[e]);
+          wvec[e].resize(nts[e]);
+          gjobs[e] = {gu_sd, gus_sd, dn_sd, dns_sd, {}, {}, nts[e], 0};
+          for (int t = 0; t < nts[e]; ++t) {
+            pvec[e][t] = (e + t) % 8;
+            wvec[e][t] = 0.05f + 0.02f * t;
+            gjobs[e].tok_pos[t] = pvec[e][t];
+            gjobs[e].tok_w[t] = wvec[e][t];
+          }
+          cjobs[e] = {e0.gu_pk.data(), e0.gu_sc.data(), e0.dn_pk.data(), e0.dn_sc.data(), pvec[e].data(), wvec[e].data(), nts[e]};
+        }
+        std::vector<float> ref(8u * H, 0.0f);
+        hy41_cpu_moe_int4_scalar_ref(8, H, I, 10.0f, lat_in_h.data(), cjobs.data(), 8, ref.data(), true);
+        int32_t nj8 = 8;
+        q.memcpy(nj_d, &nj8, sizeof(int32_t));
+        q.memcpy(j12_d, gjobs.data(), 8u * sizeof(Hy41Int4BatchedJob)).wait();
+        k_hy41_moe_int4_soa16_xmx_batched_esimd_bf16(q, 8, 128, nj_d, H, I, lat_in_d, j12_d, 10.0f, act12_d, part12_d, out_b16_d, 8);
+        std::vector<uint16_t> got_b16(8u * H, 0);
+        q.memcpy(got_b16.data(), out_b16_d, got_b16.size() * 2).wait();
+        float max_err = 0.0f;
+        for (size_t idx = 0; idx < ref.size(); ++idx) {
+          uint32_t u = static_cast<uint32_t>(got_b16[idx]) << 16;
+          float fv = 0.0f;
+          std::memcpy(&fv, &u, 4);
+          max_err = std::max(max_err, std::fabs(ref[idx] - fv));
+        }
+        char msg[160];
+        std::snprintf(msg, sizeof(msg), "GPU INT4-SOA16 C07 rows=8 mixed-nt + SLM BF16 parity (max_err=%.3e)", max_err);
+        check(max_err < 0.12f, msg);
+        std::printf("[PASS] %s\n", msg);
+      }
+      // Realistic rows=1 TP4 microbench (max_jobs=16, n_jobs_dev=4) + realistic ZE-8 C07 microbench (28 jobs, max_jobs=128)!
+      {
+        int32_t nj4 = NE;
+        q.memcpy(nj_d, &nj4, sizeof(int32_t));
+        std::vector<Hy41Int4BatchedJob> rjh(NE);
+        for (int e = 0; e < NE; ++e) {
+          rjh[e] = {rgup + e * gu_pk_e, rgus + e * gu_sc_e, rdnp + e * dn_pk_e, rdns + e * dn_sc_e, {}, {}, 1, 0};
+          rjh[e].tok_pos[0] = 0; rjh[e].tok_w[0] = 0.25f;
+        }
+        q.memcpy(rj_d, rjh.data(), NE * sizeof(Hy41Int4BatchedJob)).wait();
+        k_hy41_moe_int4_soa16_xmx_batched_esimd_bf16(q, 1, 16, nj_d, RH, RI, rin_d, rj_d, 10.0f, ract_d, rpart_d, rout_b_d, 1);
+        q.wait();
+        const int iters = 40;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < iters; ++it)
+          k_hy41_moe_int4_soa16_xmx_batched_esimd_bf16(q, 1, 16, nj_d, RH, RI, rin_d, rj_d, 10.0f, ract_d, rpart_d, rout_b_d, 1);
+        q.wait();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / iters;
+        const double gbps = (i4_mb * 1024.0 * 1024.0 / 1e9) / (ms / 1e3);
+        std::printf("[GPU BENCH BMG] INT4-V2 rows=1 (nj=%d/max=16, %.2f MiB): %.3f ms/layer (%.1f GB/s eff, 41L=%.2f ms)\n",
+                    NE, i4_mb, ms, gbps, ms * 41.0);
+      }
+      sycl::free(part12_d, q); sycl::free(act12_d, q); sycl::free(j12_d, q); sycl::free(nj_d, q);
+    }
     sycl::free(rdns, q); sycl::free(rdnp, q); sycl::free(rgus, q); sycl::free(rgup, q);
     sycl::free(rj_d, q); sycl::free(rout_b_d, q); sycl::free(rpart_d, q); sycl::free(ract_d, q); sycl::free(rin_d, q);
     sycl::free(out_b16_d, q);
