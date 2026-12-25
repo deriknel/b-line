@@ -17,6 +17,7 @@ Chat, code, tool-call, and work with images locally — pure C++20, SYCL &amp; X
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-16a34a?style=flat-square" alt="License: Apache 2.0"></a>
   <a href="https://huggingface.co/nxtlvltech"><img src="https://img.shields.io/badge/Hugging%20Face-nxtlvltech-f59e0b?style=flat-square&logo=huggingface&logoColor=white" alt="Hugging Face"></a>
   <a href="https://x.com/nxtlvltech"><img src="https://img.shields.io/badge/X-@nxtlvltech-111827?style=flat-square&logo=x&logoColor=white" alt="X @nxtlvltech"></a>
+  <a href="https://github.com/sponsors/nxtlvlyt"><img src="https://img.shields.io/badge/Sponsor-nxtlvlyt-db61a2?style=flat-square&logo=githubsponsors&logoColor=white" alt="Sponsor nxtlvlyt"></a>
 </p>
 
 </div>
@@ -38,19 +39,18 @@ Chat, code, tool-call, and work with images locally — pure C++20, SYCL &amp; X
 Click any model for verified speeds, packs, and setup guides. All downloadable packs ship with `SHA256SUMS` on **[Hugging Face](https://huggingface.co/nxtlvltech)**.
 
 <details open>
-<summary><b>Tencent Hy4.1-flash</b> · Tencent — <code>77.3 / 81.9 tok/s</code> on 4× B70 (<code>INT4</code>), <code>75.1 tok/s</code> on 3× B70 (<code>IQ3_S</code>), <code>48.6–70.1 tok/s</code> on 2× B70/B60, <code>1,070 → 847 tok/s</code> (<code>4K–128K</code>) XMX Sparse Prefill, <code>1× B70/B65</code> 64 GB RAM Hybrid (<code>v1.5.5</code>)</summary>
+<summary><b>Tencent Hy4.1-flash</b> · Tencent — <code>139.0 tok/s</code> (<code>237.0</code> peak) on 4× B70 w/ <code>DBlaze V3</code>, <code>114.4 tok/s</code> on 3× B70 (<code>IQ3_S RCO</code>, <code>-40.5%</code> KL), <code>2,495 → 2,859 tok/s</code> (<code>4K–120K</code>, <code>5/5</code> NIAH), <code>1× B70</code> <code>45.3–47.1</code> (<code>68.7</code> peak) + <code>128K</code> <code>C=4</code> <code>65.5 tok/s</code>, Native <code>SigLIP2</code> Vision (<code>v1.5.6</code>)</summary>
 <br>
 
-Native C++20/SYCL/ESIMD architecture (`src/arch/hy41/`, `42` layers, `512` routed experts, hybrid `12× DSA MLA + 30× SWA`, `4`-stream IHC, real **96-tensor XMX Compressed Sparse Indexer**, native 4-layer `HY41ENG1` `FP8` Engram at `0.000 GiB` VRAM with `0.71 ms` async background prefetch) with Battlemage Xe2 XMX DPAS `INT4-SOA16` + Wave 2 `IQ3_S / IQ2_S / IQ2_XXS` MoE (`0.030–0.051 ms/L`, `0` spills), 1-WG-per-row SLM MoE reduce, 16× head-shared MLA prefill, FlashDecoding Split-KV (`kFaSplitHi=64`), 128B-aligned `WIRE_I8` P2P, and persistent `L0-42L-single` SYCL graphs — scaling from **`1× B70/B65` 64 GB RAM Hybrid** to **`2× B60 / 2× B70 / 3× B70 / 4× B70` 100% pure VRAM** with **`1M` context (`26.18 GiB/card` w/ GPU `DFly2.1`)**:
+Native C++20/SYCL/ESIMD architecture (`src/arch/hy41/`, `42` layers, `512` routed experts, hybrid `12× DSA MLA + 30× SWA`, `4`-stream IHC, deterministic in-SLM sorted **96-tensor XMX Compressed Sparse Indexer**, native 4-layer `HY41ENG1` `FP8` Engram at `0.000 GiB` VRAM with `0.71 ms` async background prefetch, Native `SigLIP2-So400m` AnyRes GPU/AVX-512/AVX2 CPU Vision) with Battlemage Xe2 XMX DPAS `INT4-SOA16` + RCO `IQ3_S / IQ2_S / IQ2_XXS` MoE (`0` spills), `chunk=1024` XMX prefill, lock-free L1D AVX2 host MoE + bundled `hy41.xrc` hotness ranker (`83.4–86.9%` hit rate), persistent `DFly2.1` Split-K ring graphs, **`BurstEdit M=16`** (`230.8 tok/s` lossless), and **`DBlaze-FT-Hy4.1-Flash V3`** (`8/8` unanimous sweep vs stock `DFly2.1`):
 
-| Pack / Hardware (`--kv int4 --graphs 1`) | Disk &amp; V2 KL | Plain (`T=1.0`) | `DFly2.1` (`T=1.0` / Greedy) | Prefill &amp; VRAM | Unified HF Hub |
+| Pack / Hardware (`--kv int4 --graphs 1`) | Disk &amp; V2 KL | Plain (`Greedy / T=1.0`) | `DFly2.1` / **`DBlaze V3`** (`T=1.0` / Peak) | Prefill &amp; VRAM | Unified HF Hub |
 |---|---|---|---|---|---|
-| **4× Arc Pro B70 (`INT4-Main`)** | `80.53 GiB` · **`KL 0.00000`** (`100%`) | **`53.8 tok/s`** | **`71.7` / `77.3` E2E (`81.9` pure) tok/s** (`exact_match`) | **`1,069.5 tok/s`** `4K` (**`1,000`** `32K`, **`847`** `128K`) · `20.36 GiB` (`26.18 GiB` @ `1M` + `DFly`) | [`INT4-Main`](https://huggingface.co/nxtlvltech/Tencent-Hy4.1-Flash-B-Line/tree/main/INT4-Main) |
-| **3× Arc Pro B70 (`IQ3_S Flagship`)** | `71.14 GiB` · **`KL 0.02085`** (`95.62%`) | **`54.0 tok/s`** | **`68.0` / `75.1 tok/s`** (`exact_match`) | **`870.3 tok/s`** `4K` · `23.72 GiB` (`0` cold RAM) | [`3xB70-96GB-IQ3S-Flagship`](https://huggingface.co/nxtlvltech/Tencent-Hy4.1-Flash-B-Line/tree/main/3xB70-96GB-IQ3S-Flagship) |
-| **2× Arc Pro B70 (`IQ2_S Mix`)** | `57.56 GiB` · **`KL 0.06291`** (`91.25%`) | **`48.3 tok/s`** | — | **`622.9 tok/s`** `4K` · `28.07 GiB` (`0` cold RAM) | [`2xB70-64GB-IQ2S-Mix`](https://huggingface.co/nxtlvltech/Tencent-Hy4.1-Flash-B-Line/tree/main/2xB70-64GB-IQ2S-Mix) |
-| **2× Arc Pro B70 / B60 (`IQ2_XXS Mix`)** | `45.97 GiB` · **`KL 0.11192`** (`89.69%`) | **`48.6 tok/s`** | **`63.7` / `70.1 tok/s`** | **`629.5 tok/s`** `4K` · **`22.28 GiB/card`** (`0` cold RAM) | [`2xB60-48GB-IQ2XXS-Mix`](https://huggingface.co/nxtlvltech/Tencent-Hy4.1-Flash-B-Line/tree/main/2xB60-48GB-IQ2XXS-Mix) |
-| **1× Arc Pro B70 / B65 (`IQ2_XXS` Hybrid)** | `45.97 GiB` · `KL 0.11192` | **`17.9` / `18.3 tok/s`** | **`19.8` / `22.7 tok/s`** (`exact_match`) | **`116.1 tok/s`** (`114.6` @ `30K`) · `28.84 GiB` VRAM + **`14.52 GiB` RAM** (`64 GB` RAM OK!) | [`Tencent-Hy4.1-Flash-B-Line`](https://huggingface.co/nxtlvltech/Tencent-Hy4.1-Flash-B-Line) |
-| **Required / Optional Add-Ons** | `Engram-FP8` (`61.47 GiB`, `0` VRAM) · `DFly2.1` (`1.19 GiB`) · `SigLIP2-Q8` (`0.62 GiB`) | Async `0.71 ms` `mmap`/`pread` | GPU Ring + Graph | `SigLIP2` `2048×2048` (`cos 0.999943`, GPU or `0` VRAM CPU) | [Setup Guide](docs/hy41-flash.md) |
+| **4× Arc Pro B70 (`INT4-Main`)** | `80.53 GiB` · **`KL 0.00000`** (`100%`) | **`102.0` / `100.9 tok/s`** | `DFly` `129.0` (`148.5`) · **`DBlaze V3` `139.0` (`211.8` / `237.0` `T=0`)** · `C=8` **`331.2`** | **`2,495 → 2,859 tok/s`** (`4K–120K`, `5/5` NIAH, `3.67×` faster `120K`) | [`INT4-Main`](https://huggingface.co/nxtlvltech/Tencent-Hy4.1-Flash-B-Line/tree/main/INT4-Main) |
+| **3× Arc Pro B70 (`IQ3_S Flagship RCO`)** | `71.14 GiB` · **`KL 0.01240`** (`-40.5%` KL!) | **`73.4` / `75.5 tok/s`** | `DFly ZE-8` **`114.4 tok/s`** (peak **`139.7`**) | **`1,188 tok/s`** `4K` NIAH PASS · `23.72 GiB/card` (`0` cold RAM) | [`3xB70-96GB-IQ3S-Flagship`](https://huggingface.co/nxtlvltech/Tencent-Hy4.1-Flash-B-Line/tree/main/3xB70-96GB-IQ3S-Flagship) |
+| **2× Arc Pro B70 (`IQ2_S Mix RCO`)** | `57.56 GiB` · **`KL 0.04781`** (`-24.0%` KL!) | Pure VRAM (`256/256` experts) | **`44.7 tok/s`** @ `10K` ctx + last-card GPU Vision | `0` cold-RAM expert offload with GPU Vision enabled | [`2xB70-64GB-IQ2S-Mix`](https://huggingface.co/nxtlvltech/Tencent-Hy4.1-Flash-B-Line/tree/main/2xB70-64GB-IQ2S-Mix) |
+| **1× Arc Pro B70 / 2× B60 (`IQ2_XXS` + `hy41.xrc`)** | `45.97 GiB` · `KL 0.11192` | Lock-free L1D AVX2 Hybrid | **`DBlaze V3` `45.3` / `46.7` `T=0` (`68.7` peak)** · `128K C=4` **`65.5 tok/s`** | `28.99 GiB` VRAM (`83.4–86.9%` hot hit w/ `hy41.xrc`) + `64 GB` RAM OK | [`2xB60-48GB-IQ2XXS-Mix`](https://huggingface.co/nxtlvltech/Tencent-Hy4.1-Flash-B-Line/tree/main/2xB60-48GB-IQ2XXS-Mix) |
+| **Add-Ons (`Engram-FP8` · `DBlaze V3` · `Vision-Hy41`)** | `Engram` (`61.47 GiB`, `0` VRAM) · `DBlaze V3` (`1.19 GiB`) · `Vision-Hy41` (`0.87 GiB` BF16) | `0.71 ms` async Engram | **`+13.4%` (`4× B70`) / `+11.5%` (`1× B70`)** drop-in | GPU Vision `6.8–14.6 ms` (`cos 0.9999`) or `0`-VRAM AVX-512/AVX2 CPU Vision (`1.78×`) | [`DBlaze V3`](https://huggingface.co/nxtlvltech/DBlaze-FT-Hy4.1-Flash) · [Setup Guide](docs/hy41-flash.md) |
 
 </details>
 
@@ -228,10 +228,24 @@ cmake --build build --target bline-server xenithium-muse-engine xenithium-test-c
 
 Our zero-contamination **DBlaze** speculative drafters are trained purely inside Intel Arc Pro B70 VRAM (including the **2.77B full-weight unfrozen** `Muse DBlaze-P8` on 8× B70) and published for the **entire local AI community**:
 
-- **Standard Hugging Face `safetensors`** — drop-in format for B-Line and other DFlash-2 compatible engines.
+- **Standard Hugging Face `safetensors`** — drop-in format for B-Line and other DFlash-2 / DFly2.1 compatible engines, including our new **`DBlaze-FT-Hy4.1-Flash V3`** ([`nxtlvltech/DBlaze-FT-Hy4.1-Flash`](https://huggingface.co/nxtlvltech/DBlaze-FT-Hy4.1-Flash), `8/8` sweep, **`+13.4%`** on `4× B70` / **`+11.5%`** on `1× B70`, under Tencent Hy License v1.0).
 - **Native `llama.cpp` GGUF (`bf16`, `q8_0`, `q4_k_m`)** — `arch=dflash`, `81/81` tensors verified with `gguf.GGUFReader`, ready for `llama.cpp` DFlash builds on NVIDIA, AMD, Intel, and Apple Silicon.
 
 👉 **[Browse DBlaze Speculative Drafters Collection on Hugging Face](https://huggingface.co/collections/nxtlvltech/dblaze-speculative-drafters-cross-platform-6b284d950f70562767078ac7)**
+
+---
+
+## Independent Writeups & Community Benchmarks
+
+Community engineers and independent labs testing **B-Line** and **DBlaze** on real Intel Arc Battlemage hardware:
+
+- **nanowire.sh** — [*From 31 to 200 tok/s: Muse Glimmer 1.5 (30B, QAT INT4) on One Intel Arc Pro B70*](https://nanowire.sh/logs/muse-glimmer-arc-pro-b70/) (`118–201 tok/s` daily coding/chat, `584–908 tok/s` lossless file edits, `2,675 tok/s` 23K prefill, `2× 256K` `int8` KV + GPU Vision on `1× B70`)
+- **Qiita (`@h-nabata`)** — [*Running Qwen4 at 600+ tok/s on Intel GPUs (B-Line + DFlash2, 2× Arc Pro B70)*](https://qiita.com/h-nabata/items/c83ea2a973df647f3844)
+- **Qiita (`@h-nabata`)** — [*Inference Engine Shootout on Qwen4-35B-A3B (2× Arc Pro B70)*](https://qiita.com/h-nabata/items/906ac25b0dfc8c048ae5) *(B-Line was the only tested engine to scale cleanly from `1× → 2× B70`)*
+- **Qiita (`@h-nabata`)** — [*Testing NemoChonk (Mistral 5 Nano Preview) on B-Line + 2× Arc Pro B70*](https://qiita.com/h-nabata/items/030e61934c1c89c5b83f)
+- **r/IntelArc Community** — [*Qwen4-35B-A3B on 2× Arc Pro B70 at 462 tok/s decode, 1M context on PCIe 3.0*](https://www.reddit.com/r/IntelArc/comments/1yg5yys/qwen435ba3b_on_2_intel_arc_pro_b70_with_462_toks/)
+- **GitHub Replications (`label:replication`)** — [`#34`](https://github.com/nxtlvlyt/b-line/issues/34) (`2× B70` `417 / 1,148 tok/s` Qwen4), [`#57`](https://github.com/nxtlvlyt/b-line/issues/57) & [`#104`](https://github.com/nxtlvlyt/b-line/issues/104) (`1× B70` Muse + DBlaze-P8 + Vision), [`#91`](https://github.com/nxtlvlyt/b-line/issues/91) (`2× B60` `16× 131K` slots), [`#113`](https://github.com/nxtlvlyt/b-line/issues/113) (`2× B65`), [`#126`](https://github.com/nxtlvlyt/b-line/issues/126) (`1× B580` `100 W` `111 tok/s`), and [`#142`](https://github.com/nxtlvlyt/b-line/issues/142) (`1× B60` VM passthrough).
+- **Ecosystem Adoption:** Other inference engines are integrating our open **DBlaze** drafters too (e.g., [`PolyStrata`](https://github.com/simplexai-labs/PolyStrata/blob/main/docs/models/qwen4.md) `--dflash2-drafter dblaze-ft`).
 
 ---
 
@@ -256,7 +270,7 @@ Our zero-contamination **DBlaze** speculative drafters are trained purely inside
 | [bench-guide.md](docs/bench-guide.md) | Running reproducible `bline-bench` (`xenithium-bench`) suites &amp; comparing servers |
 | [drafting.md](docs/drafting.md) | DFlash-2 &amp; DBlaze speculative decoding details |
 | [engram-graft.md](docs/engram-graft.md) | **v1.5.0 Stable (Opt-In):** Clean-room Apache-2.0 cross-model DeepSeek Engram grafting (`--engram-graft`, Muse / NemoChonk / B-Line Mini) + `scripts/make-engram-json.py` |
-| [hy41-flash.md](docs/hy41-flash.md) | **v1.5.5:** Tencent Hy4.1-flash (`1×/2×/3×/4×` Arc Pro B70/B60, lossless `INT4-Main`, `0`-VRAM `Engram-FP8`, `DFly2.1`, `SigLIP2` Vision) |
+| [hy41-flash.md](docs/hy41-flash.md) | **v1.5.6:** Tencent Hy4.1-flash (`1×/2×/3×/4×` B70/B60, `DBlaze V3`, RCO quants, `2,859 tok/s` 120K prefill, Native `SigLIP2` GPU/CPU Vision) |
 | [troubleshooting.md](docs/troubleshooting.md) | PCIe topology, chipset slots (`XEN_P2P_MODE=host`), kernels, RAM &amp; containers |
 | [upstream-reference.md](docs/upstream-reference.md) | Archived upstream reference tables, kernel map &amp; architecture overview |
 
@@ -267,4 +281,4 @@ Our zero-contamination **DBlaze** speculative drafters are trained purely inside
 **B-Line** is licensed under the **Apache License, Version 2.0** (see [LICENSE](LICENSE)).<br>
 B-Line is an extensively modified fork originally based on [Xenithium](https://github.com/Niluthon/Xenithium) by **Niluthon** (Apache-2.0, upstream commit `ab8e45b8`); upstream copyright and modification notices are preserved in [NOTICE](NOTICE). Not endorsed by Niluthon or any model creator.
 
-Model weights, drafters, and LoRA adapters are subject to their respective upstream licenses (Meta, Qwen, DeepSeek, Mistral, Thinking Machines, RadixArk, Inco AI) and are not distributed in this repository. Huge thanks to community contributors and testers (`@deriknel`, `@TanWeiXuan`, `@gregnetau`, `@glorysdj`, `@nicois`, `@kemnitzs`, `@higumalu`, `@jaredgibb`, `@hnws`, `@fogliaye91-cmd`, and everyone in [`label:replication`](https://github.com/nxtlvlyt/b-line/issues?q=label%3Areplication)).
+Model weights, drafters, and LoRA adapters are subject to their respective upstream licenses (Meta, Qwen, DeepSeek, Mistral, Tencent, Thinking Machines, RadixArk, Inco AI) and are not distributed in this repository. Huge thanks to community contributors and testers (`@deriknel`, `@cowencow`, `@TanWeiXuan`, `@gregnetau`, `@glorysdj`, `@nicois`, `@kemnitzs`, `@higumalu`, `@jaredgibb`, `@hnws`, `@fogliaye91-cmd`, `@memearchivarius`, `@DeathActiveSandwich`, `@athenagaliotos-pixel`, and everyone in [`label:replication`](https://github.com/nxtlvlyt/b-line/issues?q=label%3Areplication)).

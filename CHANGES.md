@@ -18,6 +18,16 @@ settings `scripts/start-server.sh` reads (new: `XEN_PLE_RESIDENT`, `XEN_KV_FP4_Q
 `XEN_OTHER_SERVER_OK`, `XEN_OTHER_CONTAINERS_OK`). Other new settings are passed as extra arguments or environment
 variables.
 
+### B-Line `v1.5.6` — `Hy4.1-flash` Roofline Breakthrough, `DBlaze V3`, Native Vision & RCO Quants (25 Dec 2026)
+- **Hy4.1-flash Xe2 Roofline Wave (`+67%` to `+104%` Decode, `3.67×` 120K Prefill, `0` Spills):**
+  - 1-hop TP4 AllReduce (`48T AR`), 32-WG iHC, 8H XMX MLA + `1024T` MLA prefill, `chunk=1024` XMX prefill, `.st.uc` streaming loads + `.st.ca` bank-skewed SLM passes, 128-GRF direct `M=2..8` INT4/IQ MoE, lock-free L1D AVX2 host MoE (`3–4.6×` faster cold experts on `1× B70`), persistent `DFly2.1` LC-step SYCL graphs, `ZE-8` tree & `BurstEdit M=16` (`230.8 tok/s`, `2.46×` lossless), opt-in dense-trunk `Q6_G32`/`I4_G32+Q6_G32` tiers (`q8` default), and full-vocab all-arch coupled Gumbel-Max GPU sampler.
+  - Live `FAULT_DELTA = 0` receipts: `4× B70` `INT4-Main` `102.0 / 100.9` plain, `129.0` (`148.5` peak) `DFly2.1 ZE-8`, **`139.0` (`T=1.0`) / `140.9` (`T=0.0`, `237.0` peak) with `DBlaze-FT-Hy4.1-Flash V3`** (`8/8` unanimous sweep, `+13.4%` `4× B70`, `+11.5%` `1× B70`), `C=8` `331.2 tok/s`, `4K → 120K` prefill `2,495 → 2,859 tok/s` (`5/5` NIAH PASS; default `--prefix-cache` ON sweep, `2,509–2,636 tok/s` raw uncached chunks); `3× B70` `IQ3_S-RCO` (`-40.5%` KL) `114.4 tok/s` (`139.7` peak); `2× B70` `IQ2_S-RCO` (`-24.0%` KL) `44.7 tok/s` @ `10K` with `256/256` VRAM experts + GPU Vision; `1× B70` + `hy41.xrc` `45.3–47.1` (`68.7` peak) and `128K` `C=4` `65.5 tok/s` (`28.99 GiB` VRAM, `83.4–86.9%` hot hit rate).
+- **Native `Hy4.1` Vision (`SigLIP2-So400m` AnyRes + Perceive) & Community PRs:**
+  - GPU BF16 (`--vision 1`, `6.8–14.6 ms` warm encode, `0.83 GiB`, `cos 0.9996–0.9999`) placed on last card (`#140` `@deriknel`); zero-VRAM CPU offload (`--vision-cpu 1`, `1.78×` AVX-512F / AVX2+FMA fallback, `#138` `@cowencow`).
+  - Folded `#122` (`@deriknel`, `<tool_call:opensource>` & `</think:opensource>` + `preserve_thinking` → `preserved_thinking`), `#125` (`@deriknel`, Split-K `DFly2.1` ring attention `+12.5%` to `+29.2%`), `#139` (`@deriknel`, deterministic in-SLM bitonic sparse-indexer sort), plus `kRingMargin=16` (`#141` `Reported-by`), SWA chunk ring (`#123` `Reported-by`), and full Tier-2 `KvSpill` prefix cache (`#124`).
+- **Cross-Arch Polish & GitHub Sponsors:**
+  - `Dory 2.0` prefix cache, `--kv-spill-dir`, `--copy-lookup 1`, dynamic `fit_batch`, and iGPU `.st.uc` guards; `Cascade 3` fail-fast drafter validation and `--copy-lookup 1`; added `.github/FUNDING.yml` (`github: nxtlvlyt`) and Independent Writeups section.
+
 ### B-Line `v1.5.5` — Tencent `Hy4.1-flash` Roofline Overhaul (`2.2×` Decode, `2.3×` Prefill, Real `96`-Tensor XMX Sparse Indexer, `1× B70/B65` 64 GB RAM Hybrid) (24 Dec 2026)
 - **Real `96`-Tensor Compressed Sparse Indexer (`HYV4FlashIndexer`) + Xe2 XMX DPAS Scoring (`src/arch/hy41/`):**
   - Loads all 96 shipped `compressed_indexer.*` tensors across the 12 DSA layers (`[0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41]`) with a rollback-safe 16-slot tail ring (`idx_tail_keys`) and full prefix-cache snapshot/fork support.
