@@ -244,6 +244,7 @@ int server_main(int argc, char **argv) {
     setenv("XEN_MUSE_GRAPHS", "0", 1);
     setenv("XEN_INKLING2_GRAPHS", "0", 1);
     setenv("XEN_CASCADE3_GRAPHS", "0", 1);
+    setenv("XEN_HY41_GRAPHS", "0", 1);
     setenv("XEN_DRAFT_GRAPHS", "0", 1);
     std::fprintf(stderr,
                  "server: GPU vision uses UR Level Zero v1 (SYCL_UR_USE_LEVEL_ZERO_V2=0); "

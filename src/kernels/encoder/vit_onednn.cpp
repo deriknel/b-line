@@ -12,6 +12,8 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <string_view>
 #include <list>
 #include <map>
 #include <thread>
@@ -170,6 +172,29 @@ sycl::event vit_attention(sycl::queue &q, int seq, int heads, int hd, const vit_
   return g::sycl_interop::execute(a->cp, d.gst, in, out);
 }
 
+void vit_release_queue(sycl::queue &q) {
+  std::unique_ptr<Dev> dropped;
+  {
+    std::lock_guard<std::mutex> lk(g_mu);
+    for (auto it = g_devs.begin(); it != g_devs.end(); ++it) {
+      if ((*it)->q == q) {
+        dropped = std::move(*it);
+        g_devs.erase(it);
+        break;
+      }
+    }
+  }
+  if (dropped) {
+    try {
+      dropped->q.wait();
+    } catch (...) {
+    }
+    dropped->attn.clear();
+    dropped->mm.clear();
+    dropped.reset();
+  }
+}
+
 namespace {
 
 void vit_linear_cpu_fallback(int m, int n, int k, const float *a, int lda, const float *w, const float *bias,
@@ -252,6 +277,24 @@ void vit_linear_cpu_fallback(int m, int n, int k, const float *a, int lda, const
 void vit_linear_cpu(int m, int n, int k, const float *a, int lda, const float *w, const float *bias, VitAct act,
                     const float *res, float *out, int ldo) {
   if (m <= 0 || n <= 0 || k <= 0) return;
+  // scripts/b70/env-neo.sh sets OCL_ICD_FILENAMES=.../libigdrcl.so (GPU-only ICD, hiding CPU OpenCL),
+  // so SYCL-backed oneDNN CPU engines cannot find a CPU device and probing UR/L0 on a zero-VRAM CPU
+  // path risks touching/crashing GPU drivers. Route directly to the pure-C++ multi-threaded GEMM fallback.
+  static const bool skip_onednn_cpu = []() {
+    if (const char *p = std::getenv("XEN_VIT_CPU_PURE"); p && std::atoi(p) != 0) return true;
+    if (const char *icd = std::getenv("OCL_ICD_FILENAMES"); icd && *icd) {
+      const std::string_view sv(icd);
+      if (sv.find("libigdrcl") != std::string_view::npos &&
+          sv.find("intelocl") == std::string_view::npos) {
+        return true;
+      }
+    }
+    return false;
+  }();
+  if (skip_onednn_cpu) {
+    vit_linear_cpu_fallback(m, n, k, a, lda, w, bias, act, res, out, ldo);
+    return;
+  }
   static std::mutex cpu_mu;
   static std::atomic<bool> onednn_cpu_disabled{false};
   struct CpuCtx {

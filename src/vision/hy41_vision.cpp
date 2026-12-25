@@ -15,9 +15,11 @@
 #include <fstream>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "xenithium/kernels/encoder/vit.hpp"
@@ -47,6 +49,67 @@ inline float bf16_bits_to_f32(uint16_t b) {
   return f;
 }
 
+bool has_hy41_vision_config(const fs::path &dir) {
+  return exists_regular(dir / "vision_config.json") || exists_regular(dir / "config.json");
+}
+
+const std::vector<const char *> &preferred_vision_weight_names() {
+  static const std::vector<const char *> kNames = {
+      "hy41_vision.safetensors",
+      "vision_siglip2_q8.safetensors",
+      "vision_siglip2_bf16.safetensors",
+      "vision.safetensors",
+      "model.safetensors",
+  };
+  return kNames;
+}
+
+bool is_hy41_vision_file(const fs::path &p) {
+  return exists_regular(p) && p.extension() == ".safetensors" && has_hy41_vision_config(p.parent_path());
+}
+
+bool is_hy41_vision_dir(const fs::path &p) {
+  std::error_code ec;
+  if (!fs::is_directory(p, ec) || !has_hy41_vision_config(p)) return false;
+  for (const char *name : preferred_vision_weight_names()) {
+    if (exists_regular(p / name)) return true;
+  }
+  return false;
+}
+
+void apply_preprocessor_pixels(const fs::path &dir, Hy41VisionConfig &c, bool has_min, bool has_max) {
+  if (has_min && has_max) return;
+  fs::path pp = exists_regular(dir / "preprocessor_config.json")
+                    ? (dir / "preprocessor_config.json")
+                    : (exists_regular(dir / "processor_config.json") ? (dir / "processor_config.json") : fs::path());
+  if (pp.empty()) return;
+  std::ifstream ifs(pp);
+  if (!ifs) return;
+  std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  json::Value root;
+  std::string jerr;
+  if (!json::parse(raw, root, &jerr) || !root.is_object()) return;
+  const json::Value *ip = root.get("image_processor");
+  const json::Value &obj = (ip && ip->is_object()) ? *ip : root;
+  const json::Value *sz = obj.get("size");
+  if (!has_min) {
+    if (const json::Value *v = obj.get("min_pixels"); v && v->is_number())
+      c.min_pixels = static_cast<int64_t>(std::llround(v->num));
+    else if (sz && sz->is_object()) {
+      if (const json::Value *v2 = sz->get("shortest_edge"); v2 && v2->is_number())
+        c.min_pixels = static_cast<int64_t>(std::llround(v2->num));
+    }
+  }
+  if (!has_max) {
+    if (const json::Value *v = obj.get("max_pixels"); v && v->is_number())
+      c.max_pixels = static_cast<int64_t>(std::llround(v->num));
+    else if (sz && sz->is_object()) {
+      if (const json::Value *v2 = sz->get("longest_edge"); v2 && v2->is_number())
+        c.max_pixels = static_cast<int64_t>(std::llround(v2->num));
+    }
+  }
+}
+
 Hy41VisionConfig load_hy41_vision_config(const fs::path &cfg_path) {
   std::ifstream ifs(cfg_path);
   if (!ifs) vfail("cannot open " + cfg_path.string());
@@ -56,16 +119,19 @@ Hy41VisionConfig load_hy41_vision_config(const fs::path &cfg_path) {
   if (!json::parse(raw, root, &jerr) || !root.is_object())
     vfail("bad JSON in " + cfg_path.string() + ": " + jerr);
 
+  const json::Value *vc = root.get("vision_config");
+  const json::Value &obj = (vc && vc->is_object()) ? *vc : root;
+
   auto gi = [&](const char *k, int def) {
-    const json::Value *v = root.get(k);
+    const json::Value *v = obj.get(k);
     return (v && v->is_number()) ? static_cast<int>(std::llround(v->num)) : def;
   };
   auto gi64 = [&](const char *k, int64_t def) {
-    const json::Value *v = root.get(k);
+    const json::Value *v = obj.get(k);
     return (v && v->is_number()) ? static_cast<int64_t>(std::llround(v->num)) : def;
   };
   auto gf = [&](const char *k, float def) {
-    const json::Value *v = root.get(k);
+    const json::Value *v = obj.get(k);
     return (v && v->is_number()) ? static_cast<float>(v->num) : def;
   };
 
@@ -78,8 +144,11 @@ Hy41VisionConfig load_hy41_vision_config(const fs::path &cfg_path) {
   c.spatial_merge_size = gi("spatial_merge_size", 2);
   c.out_hidden_size = gi("out_hidden_size", gi("text_hidden_size", 3072));
   c.max_image_size = gi("max_image_size", 2048);
+  const bool has_min = (obj.get("min_pixels") && obj.get("min_pixels")->is_number());
+  const bool has_max = (obj.get("max_pixels") && obj.get("max_pixels")->is_number());
   c.min_pixels = gi64("min_pixels", 4096);
   c.max_pixels = gi64("max_pixels", static_cast<int64_t>(c.max_image_size) * c.max_image_size);
+  apply_preprocessor_pixels(cfg_path.parent_path(), c, has_min, has_max);
   c.rms_norm_eps = gf("rms_norm_eps", 1e-5f);
   c.layer_norm_eps = gf("layer_norm_eps", c.rms_norm_eps);
   c.group = gi("group", 128);
@@ -362,20 +431,68 @@ struct BlockWeights {
   LinearWeight fc2;   // [H, I]
 };
 
-std::vector<uint8_t> read_tensor_bytes(const model::Checkpoint &ck, const model::TensorInfo &ti) {
-  const auto &sh = ck.shards().at(ti.shard);
-  std::ifstream in(sh.path, std::ios::binary);
-  if (!in) vfail("cannot open shard " + sh.path);
-  in.seekg(static_cast<std::streamoff>(ti.offset), std::ios::beg);
-  std::vector<uint8_t> buf(ti.bytes);
-  if (!in.read(reinterpret_cast<char *>(buf.data()), static_cast<std::streamsize>(ti.bytes)))
-    vfail("short read on tensor " + ti.name);
-  return buf;
-}
+class VisionWeightSource {
+ public:
+  static VisionWeightSource open(const fs::path &pack_path) {
+    VisionWeightSource ws;
+    if (exists_regular(pack_path)) {
+      ws.open_single_file(pack_path);
+      return ws;
+    }
+    if (!fs::is_directory(pack_path)) vfail("vision pack path does not exist: " + pack_path.string());
+    for (const char *name : preferred_vision_weight_names()) {
+      const fs::path cand = pack_path / name;
+      if (exists_regular(cand)) {
+        ws.open_single_file(cand);
+        return ws;
+      }
+    }
+    ws.ckpt_ = model::Checkpoint::open(pack_path.string(), /*cross_check_index=*/false);
+    return ws;
+  }
 
-std::vector<float> read_tensor_f32(const model::Checkpoint &ck, const std::string &name) {
+  const model::TensorInfo *find(std::string_view name) const {
+    if (ckpt_) return ckpt_->find(name);
+    auto it = single_by_name_.find(std::string(name));
+    return it == single_by_name_.end() ? nullptr : &single_tensors_[it->second];
+  }
+
+  const model::TensorInfo &at(std::string_view name) const {
+    if (const auto *ti = find(name)) return *ti;
+    vfail("missing tensor " + std::string(name));
+  }
+
+  std::vector<uint8_t> read_bytes(const model::TensorInfo &ti) const {
+    const std::string &path = ckpt_ ? ckpt_->shards().at(ti.shard).path : single_path_;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) vfail("cannot open shard " + path);
+    in.seekg(static_cast<std::streamoff>(ti.offset), std::ios::beg);
+    std::vector<uint8_t> buf(ti.bytes);
+    if (!in.read(reinterpret_cast<char *>(buf.data()), static_cast<std::streamsize>(ti.bytes)))
+      vfail("short read on tensor " + ti.name);
+    return buf;
+  }
+
+ private:
+  void open_single_file(const fs::path &sf_path) {
+    model::ShardInfo si;
+    single_tensors_ = model::read_safetensors_header(sf_path.string(), &si);
+    single_path_ = si.path.empty() ? sf_path.string() : si.path;
+    single_by_name_.reserve(single_tensors_.size());
+    for (size_t i = 0; i < single_tensors_.size(); ++i) {
+      single_by_name_.emplace(single_tensors_[i].name, i);
+    }
+  }
+
+  std::optional<model::Checkpoint> ckpt_;
+  std::string single_path_;
+  std::vector<model::TensorInfo> single_tensors_;
+  std::unordered_map<std::string, size_t> single_by_name_;
+};
+
+std::vector<float> read_tensor_f32(const VisionWeightSource &ck, const std::string &name) {
   const auto &ti = ck.at(name);
-  const auto raw = read_tensor_bytes(ck, ti);
+  const auto raw = ck.read_bytes(ti);
   const size_t n = static_cast<size_t>(ti.numel());
   std::vector<float> out(n);
   if (ti.dtype == model::DType::bf16) {
@@ -389,9 +506,9 @@ std::vector<float> read_tensor_f32(const model::Checkpoint &ck, const std::strin
   return out;
 }
 
-std::vector<bf16> read_tensor_bf16(const model::Checkpoint &ck, const std::string &name) {
+std::vector<bf16> read_tensor_bf16(const VisionWeightSource &ck, const std::string &name) {
   const auto &ti = ck.at(name);
-  const auto raw = read_tensor_bytes(ck, ti);
+  const auto raw = ck.read_bytes(ti);
   const size_t n = static_cast<size_t>(ti.numel());
   std::vector<bf16> out(n);
   if (ti.dtype == model::DType::bf16) {
@@ -587,11 +704,75 @@ void unfold_hy41_merge_f32(const float *in_vit, int grid_h, int grid_w, int hidd
   }
 }
 
+std::string resolve_hy41_vision_path(const std::string &model_dir, const std::string &vision_opt) {
+  if (!vision_opt.empty()) {
+    const fs::path p(vision_opt);
+    if (is_hy41_vision_file(p)) return fs::canonical(p).string();
+    if (is_hy41_vision_dir(p)) return fs::canonical(p).string();
+    vfail("--vision-model does not point to a valid Hy4.1 vision pack "
+          "(need hy41_vision.safetensors or vision_siglip2_q8.safetensors + config.json/vision_config.json): " +
+          vision_opt);
+  }
+  const fs::path md(model_dir);
+  const fs::path parent = md.parent_path();
+  const std::vector<const char *> dir_names = {
+      "Vision-Hy41",
+      "Vision-SigLIP2-Q8",
+      "Vision",
+      "Vision-Q8",
+      "Vision-BF16",
+      "vision",
+  };
+  for (const char *name : dir_names) {
+    const fs::path c1 = md / name;
+    if (is_hy41_vision_dir(c1)) return fs::canonical(c1).string();
+    if (!parent.empty()) {
+      const fs::path c2 = parent / name;
+      if (is_hy41_vision_dir(c2)) return fs::canonical(c2).string();
+    }
+  }
+  vfail("--vision requires a Hy4.1 vision pack; pass --vision-model <dir-or-safetensors> "
+        "or place Vision-Hy41/ (or Vision-SigLIP2-Q8/ / Vision/) beside the model");
+}
+
+Hy41VisionConfig load_hy41_vision_config_from_path(const std::string &pack_path) {
+  const fs::path p(pack_path);
+  const fs::path dir = fs::is_directory(p) ? p : p.parent_path();
+  const fs::path cfg_path = exists_regular(dir / "vision_config.json") ? (dir / "vision_config.json")
+                                                                       : (dir / "config.json");
+  return load_hy41_vision_config(cfg_path);
+}
+
+size_t hy41_vision_scratch_bytes(const Hy41VisionConfig &cfg, int64_t max_pixels) {
+  const int64_t mpix = (max_pixels > 0) ? max_pixels : cfg.max_pixels;
+  const int64_t patch_area = static_cast<int64_t>(cfg.patch_size) * static_cast<int64_t>(cfg.patch_size);
+  const size_t seq = static_cast<size_t>(std::max<int64_t>(1, (mpix + patch_area - 1) / patch_area));
+  const size_t seq_pad = (seq + 15u) & ~size_t(15u);
+  const size_t mm = static_cast<size_t>(cfg.spatial_merge_size) * static_cast<size_t>(cfg.spatial_merge_size);
+  const size_t mseq = (seq + mm - 1u) / mm;
+  const size_t mseq_pad = (mseq + 15u) & ~size_t(15u);
+  const size_t out_toks = mseq + static_cast<size_t>(std::ceil(std::sqrt(static_cast<double>(mseq)))) + 8u;
+  const size_t H = static_cast<size_t>(cfg.hidden);
+  const size_t I = static_cast<size_t>(cfg.intermediate);
+  const size_t P = static_cast<size_t>(cfg.patch_dim());
+  const size_t M = static_cast<size_t>(cfg.merge_in_dim());
+  const size_t O = static_cast<size_t>(cfg.out_hidden_size);
+  size_t bytes = 0;
+  bytes += seq_pad * P * (sizeof(float) + sizeof(bf16));
+  bytes += seq_pad * H * (sizeof(float) + 5u * sizeof(bf16));  // pos_f32 + pos_bf16 + x + y + xn + attn_o
+  bytes += seq_pad * (3u * H + I) * sizeof(bf16);              // qkv + mlp_h
+  bytes += mseq_pad * (2u * M + O) * sizeof(bf16);             // merge_in + merge_h + merge_o
+  bytes += out_toks * O * sizeof(bf16);                        // final_o
+  bytes += std::max(static_cast<size_t>(3u * H) * H, I * H) * sizeof(bf16);  // d_wtmp
+  return bytes;
+}
+
 // ---- Hy41VisionEncoder::Impl ----------------------------------------------------------------------------------------
 
 struct Hy41VisionEncoder::Impl {
   Hy41VisionConfig cfg;
   Hy41VisionStats stats;
+  std::optional<sycl::queue> own_q;
   sycl::queue *gpu_q = nullptr;
   int threads = 16;
   std::mutex enc_mu;
@@ -732,10 +913,14 @@ struct Hy41VisionEncoder::Impl {
       for (void *p : gpu_ptrs) {
         if (p) sycl::free(p, *gpu_q);
       }
+      gpu_ptrs.clear();
+      kernels::vit_release_queue(*gpu_q);
+      gpu_q = nullptr;
     }
+    own_q.reset();
   }
 
-  void load_linear(const model::Checkpoint &ck, const std::string &base, int exp_n, int exp_k,
+  void load_linear(const VisionWeightSource &ck, const std::string &base, int exp_n, int exp_k,
                    LinearWeight &dst) {
     dst.n = exp_n;
     dst.k = exp_k;
@@ -759,7 +944,7 @@ struct Hy41VisionEncoder::Impl {
       const int ng = exp_k / cfg.group;
       if (sti.shape.size() != 2 || sti.shape[0] != exp_n || sti.shape[1] != ng)
         vfail("Q8 scale shape mismatch for " + base);
-      const auto qraw = read_tensor_bytes(ck, *qti);
+      const auto qraw = ck.read_bytes(*qti);
       const auto sraw = read_tensor_f32(ck, base + ".s");
       dst.is_q8 = true;
       ++stats.q8_modules;
@@ -791,7 +976,7 @@ struct Hy41VisionEncoder::Impl {
     }
   }
 
-  void load_fused_qkv(const model::Checkpoint &ck, const std::string &prefix, int H, LinearWeight &dst) {
+  void load_fused_qkv(const VisionWeightSource &ck, const std::string &prefix, int H, LinearWeight &dst) {
     const std::string qk = prefix + "q_proj";
     const std::string kk = prefix + "k_proj";
     const std::string vk = prefix + "v_proj";
@@ -816,9 +1001,9 @@ struct Hy41VisionEncoder::Impl {
     if (ck.find(qk + ".q") && ck.find(kk + ".q") && ck.find(vk + ".q")) {
       if ((H % cfg.group) != 0) vfail("QKV Q8 hidden not divisible by group");
       const int ng = H / cfg.group;
-      const auto qq = read_tensor_bytes(ck, ck.at(qk + ".q"));
-      const auto kq = read_tensor_bytes(ck, ck.at(kk + ".q"));
-      const auto vq = read_tensor_bytes(ck, ck.at(vk + ".q"));
+      const auto qq = ck.read_bytes(ck.at(qk + ".q"));
+      const auto kq = ck.read_bytes(ck.at(kk + ".q"));
+      const auto vq = ck.read_bytes(ck.at(vk + ".q"));
       const auto qs = read_tensor_f32(ck, qk + ".s");
       const auto ks = read_tensor_f32(ck, kk + ".s");
       const auto vs = read_tensor_f32(ck, vk + ".s");
@@ -1051,8 +1236,17 @@ Hy41VisionEncoder::Hy41VisionEncoder(sycl::queue *gpu_q, const std::string &pack
                                      bool cpu_offload, int threads)
     : impl_(std::make_unique<Impl>()) {
   const auto t0 = std::chrono::steady_clock::now();
-  if (!cpu_offload && !gpu_q) vfail("gpu_q must be non-null when cpu_offload == false");
-  impl_->gpu_q = cpu_offload ? nullptr : gpu_q;
+  if (!cpu_offload) {
+    if (!gpu_q) vfail("gpu_q must be non-null when cpu_offload == false");
+    // Dedicated in-order queue with enable_profiling(): isolates HTTP-thread vision work from
+    // Model::rank0_queue() AND satisfies oneDNN v3.13.2 + NEO 26.44 sycl_interop::execute().
+    // Construct with an isolated single-device sycl::context (do not share Fabric multi-card interop context)
+    // so vision oneDNN/UMF teardown is completely independent of Model::~Model() under UR Level Zero v1.
+    impl_->own_q.emplace(
+        gpu_q->get_device(),
+        sycl::property_list{sycl::property::queue::in_order(), sycl::property::queue::enable_profiling()});
+    impl_->gpu_q = &*impl_->own_q;
+  }
   impl_->threads = std::max(1, threads);
   impl_->stats.cpu_offload = cpu_offload;
 
@@ -1063,7 +1257,7 @@ Hy41VisionEncoder::Hy41VisionEncoder(sycl::queue *gpu_q, const std::string &pack
   impl_->cfg = load_hy41_vision_config(cfg_path);
   impl_->stats.layers = impl_->cfg.layers;
 
-  const auto ck = model::Checkpoint::open(dir.string());
+  const auto ck = VisionWeightSource::open(p);
   const int H = impl_->cfg.hidden;
   const int I = impl_->cfg.intermediate;
   const int P = impl_->cfg.patch_dim();
@@ -1159,8 +1353,10 @@ Hy41VisionEncoder::Hy41VisionEncoder(sycl::queue *gpu_q, const std::string &pack
       impl_->d_scale = impl_->alloc_gpu<float>(1);
       const float sc = 1.0f / std::sqrt(static_cast<float>(impl_->cfg.head_dim()));
       impl_->gpu_q->memcpy(impl_->d_scale, &sc, sizeof(float)).wait();
-      impl_->wtmp_elems = std::max(static_cast<size_t>(3 * H) * H, static_cast<size_t>(I) * H);
-      impl_->d_wtmp = impl_->alloc_gpu<bf16>(impl_->wtmp_elems);
+      if (impl_->stats.q8_modules > 0) {
+        impl_->wtmp_elems = std::max(static_cast<size_t>(3 * H) * H, static_cast<size_t>(I) * H);
+        impl_->d_wtmp = impl_->alloc_gpu<bf16>(impl_->wtmp_elems);
+      }
     } else {
       impl_->h_perceive_norm = read_tensor_f32(ck, "vit.perceive.norm.weight");
       impl_->h_p0_w = read_tensor_f32(ck, "vit.perceive.proj.0.weight");

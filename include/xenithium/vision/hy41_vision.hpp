@@ -88,11 +88,27 @@ void interpolate_hy41_pos_embed_f32(const float *pos_table_1_to_end, int pos_edg
 void unfold_hy41_merge_f32(const float *in_vit, int grid_h, int grid_w, int hidden, int m,
                            std::vector<float> &out);
 
+// Resolve a Hy4.1 standalone vision pack directory or direct .safetensors file path.
+// Accepts explicit --vision-model (file or directory) or auto-discovers sibling
+// Vision-Hy41/, Vision-SigLIP2-Q8/, Vision/, Vision-Q8/, Vision-BF16/, or vision/ beside model_dir.
+std::string resolve_hy41_vision_path(const std::string &model_dir, const std::string &vision_opt);
+
+// Load Hy4.1 vision config from a pack directory or direct .safetensors path (supports flat vision_config.json /
+// config.json, nested HF vision_config, and preprocessor_config.json min_pixels / max_pixels fallback).
+Hy41VisionConfig load_hy41_vision_config_from_path(const std::string &pack_path);
+
+// Peak GPU scratch bytes (excluding static weights) for a given max_pixels cap.
+size_t hy41_vision_scratch_bytes(const Hy41VisionConfig &cfg, int64_t max_pixels);
+
 class Hy41VisionEncoder {
  public:
   // gpu_q may be nullptr when cpu_offload == true (0.000 GiB GPU VRAM).
-  // pack_dir may be a directory containing vision_siglip2_q8.safetensors + vision_config.json
-  // (or model.safetensors + config.json), or a direct path to the safetensors file.
+  // When cpu_offload == false, constructs a dedicated owned in-order sycl::queue with enable_profiling()
+  // in an isolated sycl::context on gpu_q->get_device() so HTTP-thread vision work never races Model queues and
+  // satisfies oneDNN v3.13.2 + NEO 26.44 sycl_interop::execute() requirements.
+  // pack_dir may be a directory containing hy41_vision.safetensors / vision_siglip2_q8.safetensors /
+  // vision_siglip2_bf16.safetensors / vision.safetensors / model.safetensors + config.json/vision_config.json,
+  // or a direct path to a single .safetensors file.
   Hy41VisionEncoder(sycl::queue *gpu_q, const std::string &pack_dir, bool cpu_offload, int threads = 16);
   ~Hy41VisionEncoder();
   Hy41VisionEncoder(const Hy41VisionEncoder &) = delete;

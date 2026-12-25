@@ -107,6 +107,63 @@ static int test_grid_and_math() {
   CHECK(pos_out.size() == 2 * 4 * 2);
   for (float v : pos_out) CHECK(std::isfinite(v));
 
+  // 8. Non-16-multiple seq & mseq grid planning (exercises 16-row GEMM padding in GPU forward)
+  auto p_odd = plan_hy41_image_grid(96, 96, cfg);
+  CHECK(p_odd.grid_h == 6 && p_odd.grid_w == 6 && p_odd.vit_patches() == 36 && p_odd.merged_h == 3 &&
+        p_odd.merged_w == 3 && p_odd.out_tokens() == 12);
+  auto p_ocr = plan_hy41_image_grid(384, 224, cfg);
+  CHECK(p_ocr.grid_h == 14 && p_ocr.grid_w == 24 && p_ocr.vit_patches() == 336 && p_ocr.merged_h == 7 &&
+        p_ocr.merged_w == 12 && p_ocr.out_tokens() == 91);
+  auto p_1080 = plan_hy41_image_grid(1920, 1080, cfg);
+  CHECK(p_1080.resized_width == 1920 && p_1080.resized_height == 1088 && p_1080.grid_h == 68 && p_1080.grid_w == 120);
+
+  // 9. Scratch sizing monotonicity
+  const size_t sc_1024 = hy41_vision_scratch_bytes(cfg, int64_t(1024) * 1024);
+  const size_t sc_2048 = hy41_vision_scratch_bytes(cfg, int64_t(2048) * 2048);
+  CHECK(sc_1024 > 0 && sc_2048 > sc_1024);
+
+  // 10. Zero-flag auto-discovery, direct .safetensors path, nested config.json & preprocessor_config.json
+  {
+    namespace fs = std::filesystem;
+    const fs::path tmp = fs::temp_directory_path() / "hy41_vision_host_ux_test";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    const fs::path model_dir = tmp / "INT4-Main";
+    const fs::path vis_dir = tmp / "Vision-Hy41";
+    fs::create_directories(model_dir);
+    fs::create_directories(vis_dir);
+    {
+      std::ofstream(vis_dir / "hy41_vision.safetensors") << "stub";
+      std::ofstream(vis_dir / "other_unrelated.safetensors") << "stub";
+      std::ofstream(vis_dir / "config.json")
+          << "{\"vision_config\": {\"num_hidden_layers\": 27, \"hidden_size\": 1152, "
+             "\"num_attention_heads\": 16, \"intermediate_size\": 4304, \"patch_size\": 16, "
+             "\"spatial_merge_size\": 2, \"out_hidden_size\": 3072, \"max_image_size\": 2048}}";
+      std::ofstream(vis_dir / "preprocessor_config.json")
+          << "{\"min_pixels\": 8192, \"max_pixels\": 2097152}";
+    }
+    // Auto-discover sibling ../Vision-Hy41/
+    const std::string auto_path = resolve_hy41_vision_path(model_dir.string(), "");
+    CHECK(fs::path(auto_path) == fs::canonical(vis_dir));
+    // Direct .safetensors file path preserved verbatim (not stripped to directory)
+    const std::string direct_path =
+        resolve_hy41_vision_path(model_dir.string(), (vis_dir / "hy41_vision.safetensors").string());
+    CHECK(fs::path(direct_path) == fs::canonical(vis_dir / "hy41_vision.safetensors"));
+    // Nested vision_config + preprocessor_config.json pixel bounds
+    const auto loaded_cfg = load_hy41_vision_config_from_path(direct_path);
+    CHECK(loaded_cfg.layers == 27 && loaded_cfg.hidden == 1152 && loaded_cfg.out_hidden_size == 3072);
+    CHECK(loaded_cfg.min_pixels == 8192 && loaded_cfg.max_pixels == 2097152);
+    // Reject missing path cleanly
+    bool bad_threw = false;
+    try {
+      (void)resolve_hy41_vision_path(model_dir.string(), (tmp / "Missing").string());
+    } catch (const std::exception &) {
+      bad_threw = true;
+    }
+    CHECK(bad_threw);
+    fs::remove_all(tmp, ec);
+  }
+
   std::printf("[PASS] test_grid_and_math\n");
   return 0;
 }
@@ -175,7 +232,7 @@ static int run_golden_suite(const std::string &pack_dir, const std::string &gold
               static_cast<double>(st.gpu_bytes) / 1073741824.0,
               static_cast<double>(st.host_bytes) / 1073741824.0, st.load_seconds);
   if (!use_gpu) CHECK(st.gpu_bytes == 0);
-  CHECK(st.q8_modules == 135);
+  CHECK(st.q8_modules == 135 || (st.q8_modules == 0 && st.bf16_tensors >= 140));
 
   const int n_run = std::min(static_cast<int>(cases.size()), max_cases);
   for (int ci = 0; ci < n_run; ++ci) {
@@ -203,7 +260,7 @@ static int run_golden_suite(const std::string &pack_dir, const std::string &gold
                 use_gpu ? "GPU" : "CPU", ci, c.grid_h, c.grid_w, c.out_tokens, ms, ce, me, cv, mv, co, mo);
     CHECK(ce >= 0.9999);
     CHECK(cv >= 0.999);
-    CHECK(co >= 0.999);
+    CHECK(co >= 0.9995);
 
     // End-to-end Image -> preprocess -> encode check
     xenithium::util::Image im;

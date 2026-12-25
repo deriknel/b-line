@@ -80,7 +80,7 @@ xenithium_sycl(xenithium_engram_graft_gpu)
 target_include_directories(xenithium_engram_graft_gpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(xenithium_engram_graft_gpu PUBLIC xenithium_engram_graft xenithium_rt xenithium_kernels Threads::Threads)
 
-add_library(xenithium_ds41_vision STATIC vision/ds41_vision.cpp vision/hy41_vision.cpp)
+add_library(xenithium_ds41_vision STATIC vision/ds41_vision.cpp)
 xenithium_sycl(xenithium_ds41_vision)
 target_include_directories(xenithium_ds41_vision PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(xenithium_ds41_vision PUBLIC xenithium_rt xenithium_model xenithium_kernels xenithium_kernels_xl Threads::Threads)
@@ -107,7 +107,7 @@ target_link_libraries(xenithium_hy41_moe_esimd PUBLIC xenithium_rt xenithium_mod
 
 add_library(xenithium_arch STATIC ${XENITHIUM_ARCH_DEVICE} load/dense_store.cpp)
 xenithium_sycl(xenithium_arch)
-target_link_libraries(xenithium_arch PUBLIC xenithium_rt xenithium_model xenithium_kernels xenithium_engram_graft_gpu xenithium_ds41_vision)
+target_link_libraries(xenithium_arch PUBLIC xenithium_rt xenithium_model xenithium_kernels xenithium_engram_graft_gpu xenithium_ds41_vision xenithium_hy41_vision)
 
 # c220 ds41: DeepSeek-V4.1 device code in ONE library: the kernels (src/kernels/ds41), the forward ops and forward skeleton, the SYCL allocator
 # (src/arch/ds41/{forward*,device_alloc*}). Not linked into xenithium_arch or the server. IEEE fp32 divide and sqrt (the e4m3-scale fp4 round trip

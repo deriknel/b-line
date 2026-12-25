@@ -44,6 +44,9 @@ sycl::event vit_linear(sycl::queue &q, int m, int n, int k, const vit_bf16 *a, i
                        const vit_bf16 *res, vit_bf16 *out, int ldo);
 sycl::event vit_attention(sycl::queue &q, int seq, int heads, int hd, const vit_bf16 *qkv, const float *scale, vit_bf16 *o);
 
+// Release cached oneDNN engines/streams/partitions associated with a dedicated vision queue before queue teardown.
+void vit_release_queue(sycl::queue &q);
+
 // Host CPU oneDNN linear op (zero GPU VRAM): out = act(a . w^T + bias) [+ res], fp32 inputs/weights/outputs.
 void vit_linear_cpu(int m, int n, int k, const float *a, int lda, const float *w, const float *bias, VitAct act,
                     const float *res, float *out, int ldo);

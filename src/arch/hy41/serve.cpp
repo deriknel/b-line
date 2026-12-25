@@ -30,36 +30,45 @@ namespace {
 
 constexpr int32_t kHy41ImagePadToken = 120120;  // <｜hy_image▁pad:opensource｜>
 
-bool exists_regular(const std::filesystem::path &p) {
-  std::error_code ec;
-  return std::filesystem::is_regular_file(p, ec);
-}
-
-bool is_hy41_vision_dir(const std::filesystem::path &p) {
-  return exists_regular(p / "vision_siglip2_q8.safetensors") ||
-         exists_regular(p / "model.safetensors");
-}
-
 std::string resolve_hy41_vision_dir(const std::string &model_dir, const std::string &vision_opt) {
+  try {
+    return vision::resolve_hy41_vision_path(model_dir, vision_opt);
+  } catch (const std::exception &e) {
+    throw serve::OptionError(e.what());
+  }
+}
+
+int64_t hy41_vision_pixels(const serve::Options &o) {
+  return (o.vision_max_pixels > 0) ? o.vision_max_pixels : (int64_t(2048) * 2048);
+}
+
+// Peak VRAM footprint of Hy4.1 vision on Card 0.
+// Hy41VisionEncoder serializes GPU forward passes under enc_mu_ and stores cached image embeddings
+// in host RAM (MediaEmbLruCache), so peak GPU scratch is strictly single-image regardless of vision_images.
+// check_options() validates resolve_hy41_vision_dir() before Backend construction.
+double hy41_vision_vram_gib(const serve::Options &o) {
+  if (o.vision == 0 || o.vision_cpu != 0) return 0.0;
   namespace fs = std::filesystem;
-  if (!vision_opt.empty()) {
-    const fs::path p(vision_opt);
-    if (is_hy41_vision_dir(p)) return p.string();
-    if (exists_regular(p) && is_hy41_vision_dir(p.parent_path())) return p.parent_path().string();
-    throw serve::OptionError("hy41 --vision-model does not contain Vision-SigLIP2-Q8 pack: " + vision_opt);
+  const fs::path vp(resolve_hy41_vision_dir(o.model_dir, o.vision_model));
+  const vision::Hy41VisionConfig vcfg = vision::load_hy41_vision_config_from_path(vp.string());
+  double weights_gib = 0.87;
+  std::error_code ec;
+  uint64_t sz = 0;
+  if (fs::is_regular_file(vp, ec)) {
+    sz = fs::file_size(vp, ec);
+  } else if (fs::is_directory(vp, ec)) {
+    for (const char *fn : {"hy41_vision.safetensors", "vision_siglip2_q8.safetensors",
+                           "vision_siglip2_bf16.safetensors", "vision.safetensors", "model.safetensors"}) {
+      if (fs::is_regular_file(vp / fn, ec)) {
+        sz = fs::file_size(vp / fn, ec);
+        break;
+      }
+    }
   }
-  const fs::path md(model_dir);
-  const std::vector<fs::path> cands = {
-      md / "Vision-SigLIP2-Q8",
-      md.parent_path() / "Vision-SigLIP2-Q8",
-      md / "vision",
-      md.parent_path() / "vision",
-  };
-  for (const auto &c : cands) {
-    if (is_hy41_vision_dir(c)) return fs::canonical(c).string();
-  }
-  throw serve::OptionError(
-      "hy41 --vision requires Vision-SigLIP2-Q8 pack; pass --vision-model <dir> or place Vision-SigLIP2-Q8/ beside model");
+  if (sz > 0) weights_gib = std::clamp(static_cast<double>(sz) / 1073741824.0, 0.55, 1.15);
+  const double scratch_gib =
+      static_cast<double>(vision::hy41_vision_scratch_bytes(vcfg, hy41_vision_pixels(o))) / 1073741824.0;
+  return weights_gib + scratch_gib + 0.15;
 }
 
 // Thread-safe virtual-token embedding store for Hy4.1 SigLIP2 AnyRes Vision!
@@ -195,7 +204,11 @@ class Hy41VisionStore final : public VisionHook {
 
 class Hy41MediaHook final : public server::MediaHook {
  public:
-  explicit Hy41MediaHook(Hy41VisionStore &store) : store_(store) { std::string why; (void)util::find_video_tools(std::string(util::kDefaultFfmpeg), tools_, why); }
+  Hy41MediaHook(Hy41VisionStore &store, const std::string &ffmpeg_hint) : store_(store) {
+    std::string why;
+    const std::string hint = ffmpeg_hint.empty() ? std::string(util::kDefaultFfmpeg) : ffmpeg_hint;
+    (void)util::find_video_tools(hint, tools_, why);
+  }
   bool add_image(const util::Image &img, Tokens &out, int &status, std::string &err, uint64_t) override {
     return store_.add_image(img, out, status, err);
   }
@@ -203,6 +216,7 @@ class Hy41MediaHook final : public server::MediaHook {
   int32_t image_start() const override { return -1; }
   int32_t image_end() const override { return -1; }
   int64_t max_pixels() const override { return store_.max_pixels(); }
+  std::string media_tag() const override { return "hy41-siglip2-v1"; }
   bool decode_image_aux(const std::string &bytes, util::Image &out, std::string &err) override {
     if (tools_.ffmpeg.empty()) return false;
     return util::decode_image_ffmpeg(bytes, tools_, 30.0, out, err);
@@ -295,24 +309,28 @@ class Backend final : public serve::Backend {
  public:
   explicit Backend(const serve::Options &o) : model_(make_opts(o)) {
     if (o.vision != 0 || o.vision_cpu != 0) {
+      const double need_gib = std::max(0.85, hy41_vision_vram_gib(o));
       const auto vdec = serve::decide_vision_cpu_fallback(
-          o.vision_cpu, o.vision_cpu_explicit, serve::card0_vram_free_gib(o.tp == 1 ? o.card : 0), 0.8);
+          o.vision_cpu, o.vision_cpu_explicit, serve::card0_vram_free_gib(o.tp == 1 ? o.card : 0), need_gib);
       serve::log_vision_cpu_fallback(vdec);
       const bool cpu_offload = vdec.use_cpu;
-      const std::string vdir = resolve_hy41_vision_dir(o.model_dir, o.vision_model);
+      const std::string vpath = resolve_hy41_vision_dir(o.model_dir, o.vision_model);
       auto enc = std::make_unique<vision::Hy41VisionEncoder>(
-          cpu_offload ? nullptr : &model_.rank0_queue(), vdir, cpu_offload, 16);
+          cpu_offload ? nullptr : &model_.rank0_queue(), vpath, cpu_offload, 16);
       const auto vst = enc->stats();
-      const int64_t mpix = (o.vision_max_pixels > 0) ? o.vision_max_pixels : int64_t(2048) * 2048;
+      const int64_t mpix = hy41_vision_pixels(o);
       vision_store_ = std::make_unique<Hy41VisionStore>(
           std::move(enc), static_cast<int32_t>(model_.vocab()), mpix, std::max(4, o.vision_images));
-      media_hook_ = std::make_unique<Hy41MediaHook>(*vision_store_);
+      media_hook_ = std::make_unique<Hy41MediaHook>(*vision_store_, o.vision_ffmpeg);
       model_.set_vision_hook(vision_store_.get());
+      const char *mode_str =
+          cpu_offload ? "CPU (0.00 GiB VRAM)" : (vst.q8_modules > 0 ? "GPU Q8-g128" : "GPU BF16");
       std::fprintf(stderr,
-                   "server: hy41 SigLIP2 vision loaded (%s, mode=%s, %dL, GPU=%.2f GiB, host=%.2f GiB, %.2fs)\n",
-                   vdir.c_str(), cpu_offload ? "CPU (0.00 GiB VRAM)" : "GPU Q8-g128",
-                   vst.layers, static_cast<double>(vst.gpu_bytes) / 1073741824.0,
-                   static_cast<double>(vst.host_bytes) / 1073741824.0, vst.load_seconds);
+                   "server: hy41 SigLIP2 vision loaded (%s, mode=%s, %dL, %d Q8 + %d BF16, GPU=%.2f GiB, host=%.2f GiB, %.2fs, max_pixels=%lld, images=%d)\n",
+                   vpath.c_str(), mode_str, vst.layers, vst.q8_modules, vst.bf16_tensors,
+                   static_cast<double>(vst.gpu_bytes) / 1073741824.0,
+                   static_cast<double>(vst.host_bytes) / 1073741824.0, vst.load_seconds,
+                   static_cast<long long>(mpix), std::max(4, o.vision_images));
     }
     if (!o.kv_spill_dir.empty()) {
       std::string serr;
@@ -367,7 +385,7 @@ class Backend final : public serve::Backend {
     mo.kv_mode = (o.kv_explicit && o.kv == "int8") ? 0 : 1;  // default int4-g32 (3.80 GiB @ 1M!)
     if (o.hot > 0) mo.hot_experts_override = static_cast<int>(o.hot);
     if (o.reserve_explicit) mo.reserve_vram_gib = std::max(0.0, o.reserve_gib);
-    if (o.vision != 0 && o.vision_cpu == 0) mo.reserve_vram_gib += 0.85;
+    if (o.vision != 0 && o.vision_cpu == 0) mo.reserve_vram_gib += hy41_vision_vram_gib(o);
 
     // DFly2.1 speculative drafter: enabled when --drafter-model is passed OR when --drafter 1 (default) and ../DFly2.1 exists
     // (explicit --drafter 0 always disables it!)
