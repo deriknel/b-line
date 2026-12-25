@@ -38,6 +38,7 @@ struct ModelOptions {
   bool wire_i8 = true;
   bool bcs_prefill = true;
   bool fa_xmx = true;
+  bool copy_lookup = false;  // --copy-lookup 1 / --burst-edit 1 zero-VRAM lossless context copy drafter (C13)
 };
 
 class Cascade3VisionStore;
@@ -63,6 +64,7 @@ class Model final : public core::StepModel {
   int64_t vocab() const override;
   int slots() const override;
   int max_rows() const override;
+  int lookup_seg_rows_max() const override;
   int prefill_chunk() const override;
 
   void begin(int slot) override;

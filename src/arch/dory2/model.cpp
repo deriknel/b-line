@@ -13,16 +13,20 @@
 #include "xenithium/arch/dory2/model.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <map>
 #include <mutex>
 #include <stdexcept>
+#include <sys/sysinfo.h>
 #include <tuple>
+#include <unordered_map>
 
 #include "kernels.hpp"
 #include "xenithium/arch/common/gpu_sample.hpp"
@@ -30,6 +34,7 @@
 #include "xenithium/engram_graft/graft_layer.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
+#include "xenithium/model/kv_spill.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/l0.hpp"
 
@@ -230,6 +235,7 @@ struct Model::Impl {
 
   // Optional lightweight K=1 draft cache + spec GDP logs (allocated ONLY when opt.loop_draft && opt.num_loops > 1)
   bool draft_enabled = false;
+  bool spec_verify_enabled = false;
   std::vector<int> draft_gdp_map;
   std::vector<int> draft_kv_map;
   std::vector<bf16 *> draft_conv_states;
@@ -309,6 +315,48 @@ struct Model::Impl {
   engram_graft::GraftLayer *graft = nullptr;
   int graft_layer_idx = 1;
   const PostVisionHook *post_vision = nullptr;
+
+  // Prefix cache snapshots (C12)
+  static constexpr int kSnapCapacity = 16;
+  struct SlotSnap {
+    bool used = false;
+    int pos = 0;
+    std::vector<bf16> main_conv;
+    std::vector<float> main_ssm;
+    bool has_draft = false;
+    int draft_pos = 0;
+    std::vector<bf16> draft_conv;
+    std::vector<float> draft_ssm;
+  };
+  std::array<SlotSnap, kSnapCapacity> snaps{};
+
+  // PR #82 Tier-2 KV spill (Host-RAM swap or NVMe KvSpill, C12)
+  struct RamSpillRec {
+    model::KvSpill::Meta meta;
+    std::vector<uint8_t> bytes;
+  };
+  model::KvSpill spill_;
+  bool spill_enabled = false;
+  bool spill_ram_mode = false;
+  uint64_t spill_tag = 0;
+  uint64_t ram_cap = 0;
+  uint64_t ram_bytes = 0;
+  uint64_t ram_evictions = 0;
+  uint64_t ram_next_key = 0;
+  std::unordered_map<uint64_t, RamSpillRec> ram_recs;
+  std::deque<uint64_t> ram_order;
+
+  static bool is_ram_spill_dir(const std::string &dir) {
+    return dir == "ram" || dir == "RAM" || dir == "mem" || dir == "memory" || dir == ":ram:";
+  }
+  static uint64_t auto_ram_cap_bytes() {
+    struct sysinfo si{};
+    if (sysinfo(&si) != 0) return uint64_t(4) << 30;
+    const uint64_t free_b = static_cast<uint64_t>(si.freeram) * static_cast<uint64_t>(si.mem_unit);
+    const uint64_t tot_b = static_cast<uint64_t>(si.totalram) * static_cast<uint64_t>(si.mem_unit);
+    const uint64_t cap = std::min(free_b / 2u, tot_b / 4u);
+    return std::max<uint64_t>(cap, uint64_t(256) << 20);
+  }
 
   using ExecGraph =
       sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
@@ -515,6 +563,10 @@ struct Model::Impl {
     fab = std::make_unique<Fabric>(*loader, ranks, /*profiling=*/false);
     q = &fab->compute(0);
     const auto &dev0 = fab->device(0);
+    const bool card_integrated = dev0.has(sycl::aspect::ext_oneapi_is_integrated_gpu);
+    if (card_integrated && !env_flag("XEN_DORY2_FORCE_L2_STREAM", false)) {
+      opt.stream_l2 = false;
+    }
     dev_info.name = dev0.get_info<sycl::info::device::name>();
     dev_info.memory_bytes = dev0.get_info<sycl::info::device::global_mem_size>();
 
@@ -670,6 +722,51 @@ struct Model::Impl {
     const size_t conv_slot_elems = static_cast<size_t>(cfg.gdp_conv_dim()) * (cfg.linear_conv_kernel_dim - 1);
     const size_t ssm_slot_elems = static_cast<size_t>(cfg.linear_num_value_heads) *
                                   cfg.linear_value_head_dim * cfg.linear_key_head_dim;
+
+    // 4b. PR #90 Real-Free-VRAM Guard (C04): inspect runtime Sysman free VRAM after weight upload and
+    //     clamp slots / context cleanly so B580 / B50 / B60 / B390 iGPUs never OOM during KV allocation.
+    {
+      int n_dg = 0, n_dk = 0;
+      for (int li = 0; li < cfg.layers; ++li) {
+        if (cfg.layer_kinds[li] == LayerKind::linear_attention) ++n_dg;
+        else if (cfg.layer_kinds[li] == LayerKind::full_attention) ++n_dk;
+      }
+      const auto vs = l0::vram_state(loader->info(fab->rank_index(0)));
+      const double vram_free_gib = vs.ok ? (static_cast<double>(vs.free) / 1073741824.0) : -1.0;
+      const double reserve_gib = std::max(opt.reserve_vram_gib, card_integrated ? 2.0 : 1.0);
+      auto try_fit = [&](bool with_draft) {
+        const int tot_kv_layers = n_kv_states + (with_draft ? n_dk : 0);
+        const int tot_gdp_layers = n_gdp_states + (with_draft ? n_dg : 0);
+        const size_t kv_per_tok = cfg.kv_bytes_per_tok_slot(tot_kv_layers, opt.kv_bytes);
+        const size_t gdp_per_slot = static_cast<size_t>(tot_gdp_layers) *
+                                    (conv_slot_elems * sizeof(bf16) + ssm_slot_elems * sizeof(float));
+        return fit_batch(vram_free_gib, reserve_gib, kv_per_tok, gdp_per_slot, opt.slots, opt.max_ctx);
+      };
+      auto fit = try_fit(draft_enabled);
+      if (!fit.fits && draft_enabled) {
+        std::fprintf(stderr,
+                     "dory2: PR #90 VRAM guard disabling loop_draft to fit KV cache (free=%.2f GiB, reserve=%.2f GiB)\n",
+                     vram_free_gib, reserve_gib);
+        draft_enabled = false;
+        fit = try_fit(false);
+      }
+      if (!fit.fits) {
+        throw std::runtime_error("dory2-gpu: insufficient free VRAM for KV cache (free=" +
+                                 std::to_string(vram_free_gib) + " GiB, reserve=" + std::to_string(reserve_gib) +
+                                 " GiB, req slots=" + std::to_string(opt.slots) +
+                                 ", ctx=" + std::to_string(opt.max_ctx) + ")");
+      }
+      if (fit.clamped) {
+        std::fprintf(stderr,
+                     "dory2: PR #90 VRAM guard clamped slots %d->%d, ctx %d->%d (free=%.2f GiB, reserve=%.2f GiB)\n",
+                     opt.slots, fit.slots, opt.max_ctx, fit.max_ctx, vram_free_gib, reserve_gib);
+        opt.slots = fit.slots;
+        opt.max_ctx = fit.max_ctx;
+      }
+    }
+
+    spec_verify_enabled = draft_enabled || opt.copy_lookup;
+
     gdp_conv_states.resize(n_gdp_states);
     gdp_ssm_states.resize(n_gdp_states);
     for (int i = 0; i < n_gdp_states; ++i) {
@@ -679,7 +776,21 @@ struct Model::Impl {
     kv_layers.resize(n_kv_states);
     for (int i = 0; i < n_kv_states; ++i) kv_layers[i] = alloc_kv_layer();
 
-    // 5. Optional lightweight K=1 draft cache + spec GDP logs for zero-extra-weight graphed loop_draft
+    // 5a. Main speculative verify GDP logs (shared by loop_draft AND --copy-lookup 1, C13)
+    if (spec_verify_enabled) {
+      spec_conv_logs.resize(n_gdp_states);
+      spec_ssm_logs.resize(n_gdp_states);
+      for (int i = 0; i < n_gdp_states; ++i) {
+        spec_conv_logs[i] = alloc_dev<bf16>(static_cast<size_t>(kMaxSpecDepth + 1) * conv_slot_elems);
+        spec_ssm_logs[i] = alloc_dev<float>(static_cast<size_t>(kMaxSpecDepth + 1) * ssm_slot_elems);
+      }
+      d_main_conv_ptrs = upload_ptr_table(gdp_conv_states);
+      d_main_ssm_ptrs = upload_ptr_table(gdp_ssm_states);
+      d_main_spec_conv_ptrs = upload_ptr_table(spec_conv_logs);
+      d_main_spec_ssm_ptrs = upload_ptr_table(spec_ssm_logs);
+    }
+
+    // 5b. Optional lightweight K=1 draft cache for zero-extra-weight graphed loop_draft
     if (draft_enabled) {
       draft_gdp_map.assign(cfg.layers, -1);
       draft_kv_map.assign(cfg.layers, -1);
@@ -704,18 +815,6 @@ struct Model::Impl {
       }
       draft_kv_layers.resize(dk);
       for (int i = 0; i < dk; ++i) draft_kv_layers[i] = alloc_kv_layer();
-
-      spec_conv_logs.resize(n_gdp_states);
-      spec_ssm_logs.resize(n_gdp_states);
-      for (int i = 0; i < n_gdp_states; ++i) {
-        spec_conv_logs[i] = alloc_dev<bf16>(static_cast<size_t>(kMaxSpecDepth + 1) * conv_slot_elems);
-        spec_ssm_logs[i] = alloc_dev<float>(static_cast<size_t>(kMaxSpecDepth + 1) * ssm_slot_elems);
-      }
-
-      d_main_conv_ptrs = upload_ptr_table(gdp_conv_states);
-      d_main_ssm_ptrs = upload_ptr_table(gdp_ssm_states);
-      d_main_spec_conv_ptrs = upload_ptr_table(spec_conv_logs);
-      d_main_spec_ssm_ptrs = upload_ptr_table(spec_ssm_logs);
 
       d_draft_conv_ptrs = upload_ptr_table(draft_conv_states);
       d_draft_ssm_ptrs = upload_ptr_table(draft_ssm_states);
@@ -775,6 +874,19 @@ struct Model::Impl {
     attn_sc.part_l = alloc_dev<float>(static_cast<size_t>(attn_sc.max_rows) * cfg.num_attention_heads * attn_sc.max_splits);
 
     slot_pos.assign(opt.slots, 0);
+    {
+      uint64_t h = 0x517cc1b727220a95ull ^ static_cast<uint64_t>(model::KvSpill::kLayoutVersion);
+      auto mix = [&](uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); };
+      mix(static_cast<uint64_t>(cfg.vocab));
+      mix(static_cast<uint64_t>(cfg.layers));
+      mix(static_cast<uint64_t>(opt.kv_bytes));
+      mix(static_cast<uint64_t>(opt.num_loops));
+      mix(static_cast<uint64_t>(opt.kv_mode));
+      mix(static_cast<uint64_t>(opt.max_ctx));
+      mix(static_cast<uint64_t>(draft_enabled ? 1 : 0));
+      for (unsigned char ch : opt.model_dir) mix(ch);
+      spill_tag = h;
+    }
     std::vector<sycl::queue *> qs = {q};
     sampler.init(qs, std::max(opt.slots, kMaxSpecDepth + 1));
 
@@ -788,6 +900,7 @@ struct Model::Impl {
   }
 
   ~Impl() {
+    spill_.close();
     if (q) q->wait();
     step_graphs.clear();
     verify_graphs.clear();
@@ -1287,6 +1400,7 @@ int64_t Model::capacity() const { return m_->opt.max_ctx; }
 int64_t Model::vocab() const { return m_->cfg.vocab; }
 int Model::slots() const { return m_->opt.slots; }
 int Model::max_rows() const { return std::max(m_->opt.slots, Impl::kMaxSpecDepth + 1); }
+int Model::lookup_seg_rows_max() const { return m_->opt.copy_lookup ? (Impl::kMaxSpecDepth + 1) : 0; }
 int Model::prefill_chunk() const { return m_->opt.batch; }
 
 void Model::begin(int slot) {
@@ -1489,7 +1603,9 @@ void Model::draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) {
 }
 
 void Model::verify(const std::vector<SpecSeg> &segs) {
-  if (segs.size() != 1) throw std::runtime_error("dory2::verify: loop_draft supports single-sequence verify");
+  if (!m_->spec_verify_enabled)
+    throw std::runtime_error("dory2::verify: requires loop_draft or --copy-lookup 1");
+  if (segs.size() != 1) throw std::runtime_error("dory2::verify: single-sequence verify only");
   const auto &seg = segs[0];
   const int rows = seg.rows;
   if (rows <= 0 || rows > Impl::kMaxSpecDepth + 1 || seg.tokens == nullptr) {
@@ -1553,7 +1669,7 @@ void Model::verify(const std::vector<SpecSeg> &segs) {
 
 std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &a) {
   std::vector<std::vector<int32_t>> next_drafts(a.size());
-  if (!m_->draft_enabled || a.size() != 1 || m_->last_verify_slot < 0) return next_drafts;
+  if (!m_->spec_verify_enabled || a.size() != 1 || m_->last_verify_slot < 0) return next_drafts;
   const size_t conv_slot_elems = static_cast<size_t>(m_->cfg.gdp_conv_dim()) * (m_->cfg.linear_conv_kernel_dim - 1);
   const size_t ssm_slot_elems = static_cast<size_t>(m_->cfg.linear_num_value_heads) *
                                 m_->cfg.linear_value_head_dim * m_->cfg.linear_key_head_dim;
@@ -1636,6 +1752,521 @@ bool Model::device_sample() const { return true; }
 bool Model::sample_gpu(int rows, const GpuSampleReq *reqs, int32_t *out) {
   std::vector<const float *> shards = {m_->d_logits};
   return m_->sampler.sample(shards, m_->cfg.vocab, rows, reqs, nullptr, nullptr, out);
+}
+
+// ---- Prefix Cache (C12) ---------------------------------------------------------------------------------------------
+
+int Model::snap_capacity() const { return Impl::kSnapCapacity; }
+
+int Model::snap_save(int slot) {
+  if (slot < 0 || slot >= m_->opt.slots) return -1;
+  int id = -1;
+  for (int i = 0; i < Impl::kSnapCapacity; ++i) {
+    if (!m_->snaps[static_cast<size_t>(i)].used) {
+      id = i;
+      break;
+    }
+  }
+  if (id < 0) return -1;
+  if (m_->draft_enabled) m_->flush_dirty_draft(slot);
+
+  auto &sn = m_->snaps[static_cast<size_t>(id)];
+  sn.pos = m_->slot_pos[static_cast<size_t>(slot)];
+  const size_t conv_slot_elems = static_cast<size_t>(m_->cfg.gdp_conv_dim()) * (m_->cfg.linear_conv_kernel_dim - 1);
+  const size_t ssm_slot_elems = static_cast<size_t>(m_->cfg.linear_num_value_heads) *
+                                m_->cfg.linear_value_head_dim * m_->cfg.linear_key_head_dim;
+  sn.main_conv.resize(static_cast<size_t>(m_->n_gdp_states) * conv_slot_elems);
+  sn.main_ssm.resize(static_cast<size_t>(m_->n_gdp_states) * ssm_slot_elems);
+  for (int i = 0; i < m_->n_gdp_states; ++i) {
+    m_->q->memcpy(sn.main_conv.data() + static_cast<size_t>(i) * conv_slot_elems,
+                  m_->gdp_conv_states[i] + static_cast<size_t>(slot) * conv_slot_elems,
+                  conv_slot_elems * sizeof(bf16));
+    m_->q->memcpy(sn.main_ssm.data() + static_cast<size_t>(i) * ssm_slot_elems,
+                  m_->gdp_ssm_states[i] + static_cast<size_t>(slot) * ssm_slot_elems,
+                  ssm_slot_elems * sizeof(float));
+  }
+  sn.has_draft = m_->draft_enabled;
+  if (m_->draft_enabled) {
+    sn.draft_pos = m_->draft_slot_pos[static_cast<size_t>(slot)];
+    const size_t dg = m_->draft_conv_states.size();
+    sn.draft_conv.resize(dg * conv_slot_elems);
+    sn.draft_ssm.resize(dg * ssm_slot_elems);
+    for (size_t i = 0; i < dg; ++i) {
+      m_->q->memcpy(sn.draft_conv.data() + i * conv_slot_elems,
+                    m_->draft_conv_states[i] + static_cast<size_t>(slot) * conv_slot_elems,
+                    conv_slot_elems * sizeof(bf16));
+      m_->q->memcpy(sn.draft_ssm.data() + i * ssm_slot_elems,
+                    m_->draft_ssm_states[i] + static_cast<size_t>(slot) * ssm_slot_elems,
+                    ssm_slot_elems * sizeof(float));
+    }
+  } else {
+    sn.draft_pos = 0;
+    sn.draft_conv.clear();
+    sn.draft_ssm.clear();
+  }
+  m_->q->wait();
+  if (m_->graft) m_->graft->snap_save(slot, id);
+  sn.used = true;
+  return id;
+}
+
+void Model::snap_restore(int slot, int id) {
+  if (slot < 0 || slot >= m_->opt.slots || id < 0 || id >= Impl::kSnapCapacity) return;
+  const auto &sn = m_->snaps[static_cast<size_t>(id)];
+  if (!sn.used) return;
+  const size_t conv_slot_elems = static_cast<size_t>(m_->cfg.gdp_conv_dim()) * (m_->cfg.linear_conv_kernel_dim - 1);
+  const size_t ssm_slot_elems = static_cast<size_t>(m_->cfg.linear_num_value_heads) *
+                                m_->cfg.linear_value_head_dim * m_->cfg.linear_key_head_dim;
+  m_->slot_pos[static_cast<size_t>(slot)] = sn.pos;
+  for (int i = 0; i < m_->n_gdp_states; ++i) {
+    m_->q->memcpy(m_->gdp_conv_states[i] + static_cast<size_t>(slot) * conv_slot_elems,
+                  sn.main_conv.data() + static_cast<size_t>(i) * conv_slot_elems,
+                  conv_slot_elems * sizeof(bf16));
+    m_->q->memcpy(m_->gdp_ssm_states[i] + static_cast<size_t>(slot) * ssm_slot_elems,
+                  sn.main_ssm.data() + static_cast<size_t>(i) * ssm_slot_elems,
+                  ssm_slot_elems * sizeof(float));
+  }
+  if (m_->draft_enabled && sn.has_draft) {
+    m_->draft_slot_pos[static_cast<size_t>(slot)] = sn.draft_pos;
+    m_->draft_dirty[static_cast<size_t>(slot)] = false;
+    m_->draft_last_tokens[static_cast<size_t>(slot)].clear();
+    const size_t dg = m_->draft_conv_states.size();
+    for (size_t i = 0; i < dg; ++i) {
+      m_->q->memcpy(m_->draft_conv_states[i] + static_cast<size_t>(slot) * conv_slot_elems,
+                    sn.draft_conv.data() + i * conv_slot_elems,
+                    conv_slot_elems * sizeof(bf16));
+      m_->q->memcpy(m_->draft_ssm_states[i] + static_cast<size_t>(slot) * ssm_slot_elems,
+                    sn.draft_ssm.data() + i * ssm_slot_elems,
+                    ssm_slot_elems * sizeof(float));
+    }
+  }
+  m_->q->wait();
+  if (m_->graft) m_->graft->snap_restore(slot, id);
+  if (m_->post_vision) m_->post_vision->on_slot_reset(slot);
+}
+
+void Model::snap_fork(int dst, int src, int id) {
+  if (dst < 0 || dst >= m_->opt.slots || src < 0 || src >= m_->opt.slots ||
+      id < 0 || id >= Impl::kSnapCapacity) return;
+  const auto &sn = m_->snaps[static_cast<size_t>(id)];
+  if (!sn.used) return;
+  const int pos = std::clamp(sn.pos, 0, m_->opt.max_ctx);
+  if (dst != src && pos > 0) {
+    const size_t code_b = (m_->opt.kv_bytes == 1) ? 64u : 128u;
+    const size_t scale_e = (m_->opt.kv_bytes == 1) ? 8u : 1u;
+    const size_t max_vecs = static_cast<size_t>(m_->opt.max_ctx) * static_cast<size_t>(m_->cfg.num_key_value_heads);
+    const size_t copy_vecs = static_cast<size_t>(pos) * static_cast<size_t>(m_->cfg.num_key_value_heads);
+    const size_t dst_v = static_cast<size_t>(dst) * max_vecs;
+    const size_t src_v = static_cast<size_t>(src) * max_vecs;
+    auto copy_kv_list = [&](const std::vector<GpuKvLayer> &layers_v, size_t nvecs) {
+      for (const auto &kv : layers_v) {
+        m_->q->memcpy(kv.k_codes + dst_v * code_b, kv.k_codes + src_v * code_b, nvecs * code_b);
+        m_->q->memcpy(kv.k_scales + dst_v * scale_e, kv.k_scales + src_v * scale_e, nvecs * scale_e * sizeof(sycl::half));
+        m_->q->memcpy(kv.v_codes + dst_v * code_b, kv.v_codes + src_v * code_b, nvecs * code_b);
+        m_->q->memcpy(kv.v_scales + dst_v * scale_e, kv.v_scales + src_v * scale_e, nvecs * scale_e * sizeof(sycl::half));
+      }
+    };
+    copy_kv_list(m_->kv_layers, copy_vecs);
+    if (m_->draft_enabled && sn.has_draft && sn.draft_pos > 0) {
+      const int dpos = std::clamp(sn.draft_pos, 0, m_->opt.max_ctx);
+      copy_kv_list(m_->draft_kv_layers, static_cast<size_t>(dpos) * static_cast<size_t>(m_->cfg.num_key_value_heads));
+    }
+  }
+  snap_restore(dst, id);
+  if (m_->graft && dst != src) m_->graft->snap_fork(dst, id);
+}
+
+void Model::snap_free(int id) {
+  if (id < 0 || id >= Impl::kSnapCapacity) return;
+  auto &sn = m_->snaps[static_cast<size_t>(id)];
+  sn.used = false;
+  sn.main_conv.clear();
+  sn.main_conv.shrink_to_fit();
+  sn.main_ssm.clear();
+  sn.main_ssm.shrink_to_fit();
+  sn.draft_conv.clear();
+  sn.draft_conv.shrink_to_fit();
+  sn.draft_ssm.clear();
+  sn.draft_ssm.shrink_to_fit();
+  if (m_->graft) m_->graft->snap_free(id);
+}
+
+bool Model::snap_live(int slot) const {
+  return slot >= 0 && slot < m_->opt.slots && m_->slot_pos[static_cast<size_t>(slot)] > 0;
+}
+
+void Model::resume(int slot) {
+  if (slot < 0 || slot >= m_->opt.slots) return;
+  if (m_->draft_enabled) m_->flush_dirty_draft(slot);
+}
+
+void Model::kv_trim(int slot, int64_t tokens) {
+  if (slot < 0 || slot >= m_->opt.slots) return;
+  const int t = static_cast<int>(std::clamp<int64_t>(tokens, 0, m_->opt.max_ctx));
+  if (m_->slot_pos[static_cast<size_t>(slot)] > t) m_->slot_pos[static_cast<size_t>(slot)] = t;
+  if (m_->draft_enabled && m_->draft_slot_pos[static_cast<size_t>(slot)] > t) {
+    m_->draft_slot_pos[static_cast<size_t>(slot)] = t;
+    m_->draft_dirty[static_cast<size_t>(slot)] = false;
+    m_->draft_last_tokens[static_cast<size_t>(slot)].clear();
+  }
+}
+
+int64_t Model::kv_held_tokens(int slot) const {
+  if (slot < 0 || slot >= m_->opt.slots) return 0;
+  return static_cast<int64_t>(m_->slot_pos[static_cast<size_t>(slot)]);
+}
+
+// ---- PR #82 Tier-2 KV Spill (--kv-spill-dir ram | /nvme/path, C12) --------------------------------------------------
+
+bool Model::spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err) {
+  if (dir.empty()) {
+    if (err) *err = "empty spill directory";
+    return false;
+  }
+  spill_clear();
+  m_->spill_.close();
+  m_->spill_enabled = false;
+  m_->spill_ram_mode = false;
+  m_->ram_evictions = 0;
+  if (Impl::is_ram_spill_dir(dir)) {
+    m_->ram_cap = (cap_bytes > 0) ? cap_bytes : Impl::auto_ram_cap_bytes();
+    m_->spill_ram_mode = true;
+    m_->spill_enabled = true;
+    return true;
+  }
+  if (!m_->spill_.open(dir, cap_bytes, err)) return false;
+  m_->spill_ram_mode = false;
+  m_->spill_enabled = true;
+  return true;
+}
+
+bool Model::spill_on() const { return m_->spill_enabled; }
+bool Model::spill_ephemeral() const { return m_->spill_enabled && m_->spill_ram_mode; }
+uint64_t Model::spill_model_tag() const { return m_->spill_tag; }
+
+uint64_t Model::spill_cap_bytes() const {
+  if (!m_->spill_enabled) return 0;
+  return m_->spill_ram_mode ? m_->ram_cap : m_->spill_.cap_bytes();
+}
+
+size_t Model::spill_record_bytes(int64_t tokens) const {
+  const size_t t = static_cast<size_t>(std::max<int64_t>(0, std::min<int64_t>(tokens, m_->opt.max_ctx)));
+  const int tot_layers = static_cast<int>(m_->kv_layers.size()) +
+                         (m_->draft_enabled ? static_cast<int>(m_->draft_kv_layers.size()) : 0);
+  return t * m_->cfg.kv_bytes_per_tok_slot(tot_layers, m_->opt.kv_bytes);
+}
+
+void Model::spill_clear() {
+  if (m_->spill_ram_mode) {
+    m_->ram_recs.clear();
+    m_->ram_order.clear();
+    m_->ram_bytes = 0;
+    return;
+  }
+  if (m_->spill_.is_open()) {
+    for (uint64_t k : m_->spill_.keys()) m_->spill_.erase(k);
+  }
+}
+
+uint64_t Model::snap_spill(int slot, int id) {
+  if (!m_->spill_enabled || slot < 0 || slot >= m_->opt.slots || id < 0 || id >= Impl::kSnapCapacity) return 0;
+  const auto &sn = m_->snaps[static_cast<size_t>(id)];
+  if (!sn.used) return 0;
+
+  const uint64_t hdr[7] = {
+      static_cast<uint64_t>(static_cast<int64_t>(sn.pos)),
+      static_cast<uint64_t>(sn.main_conv.size()),
+      static_cast<uint64_t>(sn.main_ssm.size()),
+      static_cast<uint64_t>(sn.has_draft ? 1 : 0),
+      static_cast<uint64_t>(static_cast<int64_t>(sn.draft_pos)),
+      static_cast<uint64_t>(sn.draft_conv.size()),
+      static_cast<uint64_t>(sn.draft_ssm.size())};
+  const size_t total = sizeof(hdr) +
+                       sn.main_conv.size() * sizeof(bf16) + sn.main_ssm.size() * sizeof(float) +
+                       sn.draft_conv.size() * sizeof(bf16) + sn.draft_ssm.size() * sizeof(float);
+  std::vector<uint8_t> buf(total);
+  size_t off = 0;
+  auto put = [&](const void *src, size_t n) {
+    if (n > 0) { std::memcpy(buf.data() + off, src, n); off += n; }
+  };
+  put(hdr, sizeof(hdr));
+  put(sn.main_conv.data(), sn.main_conv.size() * sizeof(bf16));
+  put(sn.main_ssm.data(), sn.main_ssm.size() * sizeof(float));
+  put(sn.draft_conv.data(), sn.draft_conv.size() * sizeof(bf16));
+  put(sn.draft_ssm.data(), sn.draft_ssm.size() * sizeof(float));
+
+  model::KvSpill::Meta meta;
+  meta.kind = model::KvSpill::kSnapshot;
+  meta.slot = slot;
+  meta.pos = sn.pos;
+  meta.aux[0] = static_cast<int64_t>(m_->opt.kv_bytes);
+  meta.aux[1] = static_cast<int64_t>(m_->opt.num_loops);
+  meta.aux[2] = static_cast<int64_t>(model::KvSpill::kLayoutVersion);
+  meta.aux[3] = static_cast<int64_t>(m_->spill_tag);
+  meta.bytes = total;
+
+  if (m_->spill_ram_mode) {
+    if (m_->ram_cap > 0 && total > m_->ram_cap) return 0;
+    while (m_->ram_cap > 0 && m_->ram_bytes + total > m_->ram_cap && !m_->ram_order.empty()) {
+      const uint64_t evk = m_->ram_order.front();
+      m_->ram_order.pop_front();
+      auto it = m_->ram_recs.find(evk);
+      if (it != m_->ram_recs.end()) {
+        m_->ram_bytes -= it->second.bytes.size();
+        m_->ram_recs.erase(it);
+        ++m_->ram_evictions;
+      }
+    }
+    meta.key = ++m_->ram_next_key;
+    m_->ram_bytes += total;
+    m_->ram_order.push_back(meta.key);
+    m_->ram_recs.emplace(meta.key, Impl::RamSpillRec{meta, std::move(buf)});
+    return meta.key;
+  }
+
+  meta.key = m_->spill_.next_key();
+  std::string err;
+  if (!m_->spill_.save(meta, buf.data(), buf.size(), &err)) return 0;
+  return meta.key;
+}
+
+uint64_t Model::kv_spill(int slot, int64_t tokens) {
+  if (!m_->spill_enabled || slot < 0 || slot >= m_->opt.slots) return 0;
+  const int pos = static_cast<int>(std::clamp<int64_t>(tokens, 0, m_->opt.max_ctx));
+  if (pos <= 0) return 0;
+  const size_t total = spill_record_bytes(pos);
+  std::vector<uint8_t> buf(total);
+  size_t off = 0;
+
+  const size_t code_b = (m_->opt.kv_bytes == 1) ? 64u : 128u;
+  const size_t scale_e = (m_->opt.kv_bytes == 1) ? 8u : 1u;
+  const size_t max_vecs = static_cast<size_t>(m_->opt.max_ctx) * static_cast<size_t>(m_->cfg.num_key_value_heads);
+  const size_t copy_vecs = static_cast<size_t>(pos) * static_cast<size_t>(m_->cfg.num_key_value_heads);
+  const size_t slot_v = static_cast<size_t>(slot) * max_vecs;
+  auto dump_kv = [&](const std::vector<GpuKvLayer> &layers_v) {
+    for (const auto &kv : layers_v) {
+      const size_t cb = copy_vecs * code_b;
+      const size_t sb = copy_vecs * scale_e * sizeof(sycl::half);
+      m_->q->memcpy(buf.data() + off, kv.k_codes + slot_v * code_b, cb); off += cb;
+      m_->q->memcpy(buf.data() + off, kv.k_scales + slot_v * scale_e, sb); off += sb;
+      m_->q->memcpy(buf.data() + off, kv.v_codes + slot_v * code_b, cb); off += cb;
+      m_->q->memcpy(buf.data() + off, kv.v_scales + slot_v * scale_e, sb); off += sb;
+    }
+  };
+  dump_kv(m_->kv_layers);
+  if (m_->draft_enabled) dump_kv(m_->draft_kv_layers);
+  m_->q->wait();
+
+  model::KvSpill::Meta meta;
+  meta.kind = model::KvSpill::kSlotKv;
+  meta.slot = slot;
+  meta.pos = pos;
+  meta.aux[0] = static_cast<int64_t>(m_->opt.kv_bytes);
+  meta.aux[1] = static_cast<int64_t>(m_->opt.num_loops);
+  meta.aux[2] = static_cast<int64_t>(model::KvSpill::kLayoutVersion);
+  meta.aux[3] = static_cast<int64_t>(m_->spill_tag);
+  meta.bytes = total;
+
+  if (m_->spill_ram_mode) {
+    if (m_->ram_cap > 0 && total > m_->ram_cap) return 0;
+    while (m_->ram_cap > 0 && m_->ram_bytes + total > m_->ram_cap && !m_->ram_order.empty()) {
+      const uint64_t evk = m_->ram_order.front();
+      m_->ram_order.pop_front();
+      auto it = m_->ram_recs.find(evk);
+      if (it != m_->ram_recs.end()) {
+        m_->ram_bytes -= it->second.bytes.size();
+        m_->ram_recs.erase(it);
+        ++m_->ram_evictions;
+      }
+    }
+    meta.key = ++m_->ram_next_key;
+    m_->ram_bytes += total;
+    m_->ram_order.push_back(meta.key);
+    m_->ram_recs.emplace(meta.key, Impl::RamSpillRec{meta, std::move(buf)});
+    return meta.key;
+  }
+
+  meta.key = m_->spill_.next_key();
+  std::string err;
+  if (!m_->spill_.save(meta, buf.data(), buf.size(), &err)) return 0;
+  return meta.key;
+}
+
+bool Model::kv_restore(int slot, uint64_t key, int64_t tokens) {
+  if (!m_->spill_enabled || slot < 0 || slot >= m_->opt.slots || key == 0) return false;
+  model::KvSpill::Meta meta;
+  std::vector<uint8_t> buf;
+  if (m_->spill_ram_mode) {
+    auto it = m_->ram_recs.find(key);
+    if (it == m_->ram_recs.end()) return false;
+    meta = it->second.meta;
+    buf = it->second.bytes;
+  } else {
+    std::string err;
+    model::KvSpill::In in;
+    if (!in.open(m_->spill_, key, &meta, &err)) return false;
+    buf.resize(static_cast<size_t>(meta.bytes));
+    size_t got = 0;
+    while (got < buf.size()) {
+      const size_t n = in.read(buf.data() + got, buf.size() - got);
+      if (n == 0) break;
+      got += n;
+    }
+    if (got != buf.size() || !in.finish(&err)) return false;
+  }
+  if (meta.kind != model::KvSpill::kSlotKv ||
+      meta.aux[0] != static_cast<int64_t>(m_->opt.kv_bytes) ||
+      meta.aux[1] != static_cast<int64_t>(m_->opt.num_loops) ||
+      meta.aux[2] != static_cast<int64_t>(model::KvSpill::kLayoutVersion) ||
+      meta.aux[3] != static_cast<int64_t>(m_->spill_tag)) {
+    return false;
+  }
+  const int pos = static_cast<int>(meta.pos);
+  if (pos <= 0 || pos > m_->opt.max_ctx || (tokens > 0 && tokens > pos)) return false;
+  if (buf.size() != spill_record_bytes(pos)) return false;
+
+  const size_t code_b = (m_->opt.kv_bytes == 1) ? 64u : 128u;
+  const size_t scale_e = (m_->opt.kv_bytes == 1) ? 8u : 1u;
+  const size_t max_vecs = static_cast<size_t>(m_->opt.max_ctx) * static_cast<size_t>(m_->cfg.num_key_value_heads);
+  const size_t copy_vecs = static_cast<size_t>(pos) * static_cast<size_t>(m_->cfg.num_key_value_heads);
+  const size_t slot_v = static_cast<size_t>(slot) * max_vecs;
+  size_t off = 0;
+  auto load_kv = [&](const std::vector<GpuKvLayer> &layers_v) {
+    for (const auto &kv : layers_v) {
+      const size_t cb = copy_vecs * code_b;
+      const size_t sb = copy_vecs * scale_e * sizeof(sycl::half);
+      m_->q->memcpy(kv.k_codes + slot_v * code_b, buf.data() + off, cb); off += cb;
+      m_->q->memcpy(kv.k_scales + slot_v * scale_e, buf.data() + off, sb); off += sb;
+      m_->q->memcpy(kv.v_codes + slot_v * code_b, buf.data() + off, cb); off += cb;
+      m_->q->memcpy(kv.v_scales + slot_v * scale_e, buf.data() + off, sb); off += sb;
+    }
+  };
+  load_kv(m_->kv_layers);
+  if (m_->draft_enabled) load_kv(m_->draft_kv_layers);
+  m_->q->wait();
+  return true;
+}
+
+bool Model::snap_restore_disk(int slot, uint64_t key) {
+  if (!m_->spill_enabled || slot < 0 || slot >= m_->opt.slots || key == 0) return false;
+  model::KvSpill::Meta meta;
+  std::vector<uint8_t> buf;
+  if (m_->spill_ram_mode) {
+    auto it = m_->ram_recs.find(key);
+    if (it == m_->ram_recs.end()) return false;
+    meta = it->second.meta;
+    buf = it->second.bytes;
+  } else {
+    std::string err;
+    model::KvSpill::In in;
+    if (!in.open(m_->spill_, key, &meta, &err)) return false;
+    buf.resize(static_cast<size_t>(meta.bytes));
+    size_t got = 0;
+    while (got < buf.size()) {
+      const size_t n = in.read(buf.data() + got, buf.size() - got);
+      if (n == 0) break;
+      got += n;
+    }
+    if (got != buf.size() || !in.finish(&err)) return false;
+  }
+  if (meta.kind != model::KvSpill::kSnapshot ||
+      meta.aux[0] != static_cast<int64_t>(m_->opt.kv_bytes) ||
+      meta.aux[1] != static_cast<int64_t>(m_->opt.num_loops) ||
+      meta.aux[2] != static_cast<int64_t>(model::KvSpill::kLayoutVersion) ||
+      meta.aux[3] != static_cast<int64_t>(m_->spill_tag) ||
+      buf.size() < 7u * sizeof(uint64_t)) {
+    return false;
+  }
+  uint64_t hdr[7];
+  std::memcpy(hdr, buf.data(), sizeof(hdr));
+  const int pos = static_cast<int>(static_cast<int64_t>(hdr[0]));
+  const size_t n_mc = static_cast<size_t>(hdr[1]);
+  const size_t n_ms = static_cast<size_t>(hdr[2]);
+  const bool has_dr = (hdr[3] != 0);
+  const int dpos = static_cast<int>(static_cast<int64_t>(hdr[4]));
+  const size_t n_dc = static_cast<size_t>(hdr[5]);
+  const size_t n_ds = static_cast<size_t>(hdr[6]);
+  if (pos < 0 || pos > m_->opt.max_ctx) return false;
+
+  const size_t conv_slot_elems = static_cast<size_t>(m_->cfg.gdp_conv_dim()) * (m_->cfg.linear_conv_kernel_dim - 1);
+  const size_t ssm_slot_elems = static_cast<size_t>(m_->cfg.linear_num_value_heads) *
+                                m_->cfg.linear_value_head_dim * m_->cfg.linear_key_head_dim;
+  if (n_mc != static_cast<size_t>(m_->n_gdp_states) * conv_slot_elems ||
+      n_ms != static_cast<size_t>(m_->n_gdp_states) * ssm_slot_elems) {
+    return false;
+  }
+  if (m_->draft_enabled && (!has_dr || dpos < 0 || dpos > m_->opt.max_ctx ||
+                            n_dc != m_->draft_conv_states.size() * conv_slot_elems ||
+                            n_ds != m_->draft_ssm_states.size() * ssm_slot_elems)) {
+    return false;
+  }
+  const size_t expect = sizeof(hdr) + n_mc * sizeof(bf16) + n_ms * sizeof(float) +
+                        n_dc * sizeof(bf16) + n_ds * sizeof(float);
+  if (buf.size() != expect) return false;
+
+  const size_t conv_slot_bytes = conv_slot_elems * sizeof(bf16);
+  const size_t ssm_slot_bytes = ssm_slot_elems * sizeof(float);
+  const uint8_t *ptr = buf.data() + sizeof(hdr);
+  const uint8_t *mc_ptr = ptr; ptr += n_mc * sizeof(bf16);
+  const uint8_t *ms_ptr = ptr; ptr += n_ms * sizeof(float);
+  const uint8_t *dc_ptr = ptr; ptr += n_dc * sizeof(bf16);
+  const uint8_t *ds_ptr = ptr;
+
+  m_->slot_pos[static_cast<size_t>(slot)] = pos;
+  for (int i = 0; i < m_->n_gdp_states; ++i) {
+    m_->q->memcpy(m_->gdp_conv_states[i] + static_cast<size_t>(slot) * conv_slot_elems,
+                  mc_ptr + static_cast<size_t>(i) * conv_slot_bytes, conv_slot_bytes);
+    m_->q->memcpy(m_->gdp_ssm_states[i] + static_cast<size_t>(slot) * ssm_slot_elems,
+                  ms_ptr + static_cast<size_t>(i) * ssm_slot_bytes, ssm_slot_bytes);
+  }
+  if (m_->draft_enabled) {
+    m_->draft_slot_pos[static_cast<size_t>(slot)] = dpos;
+    m_->draft_dirty[static_cast<size_t>(slot)] = false;
+    m_->draft_last_tokens[static_cast<size_t>(slot)].clear();
+    for (size_t i = 0; i < m_->draft_conv_states.size(); ++i) {
+      m_->q->memcpy(m_->draft_conv_states[i] + static_cast<size_t>(slot) * conv_slot_elems,
+                    dc_ptr + i * conv_slot_bytes, conv_slot_bytes);
+      m_->q->memcpy(m_->draft_ssm_states[i] + static_cast<size_t>(slot) * ssm_slot_elems,
+                    ds_ptr + i * ssm_slot_bytes, ssm_slot_bytes);
+    }
+  }
+  m_->q->wait();
+  if (m_->graft) m_->graft->reset_slot(slot);
+  if (m_->post_vision) m_->post_vision->on_slot_reset(slot);
+  return true;
+}
+
+void Model::spill_drop(uint64_t kv_key, uint64_t snap_key) {
+  auto drop_one = [&](uint64_t k) {
+    if (k == 0) return;
+    if (m_->spill_ram_mode) {
+      auto it = m_->ram_recs.find(k);
+      if (it != m_->ram_recs.end()) {
+        m_->ram_bytes -= it->second.bytes.size();
+        m_->ram_recs.erase(it);
+      }
+    } else if (m_->spill_.is_open()) {
+      m_->spill_.erase(k);
+    }
+  };
+  drop_one(kv_key);
+  drop_one(snap_key);
+}
+
+bool Model::spill_has(uint64_t key) const {
+  if (!m_->spill_enabled || key == 0) return false;
+  if (m_->spill_ram_mode) return m_->ram_recs.find(key) != m_->ram_recs.end();
+  return m_->spill_.has(key);
+}
+
+uint64_t Model::spill_disk_bytes() const {
+  if (!m_->spill_enabled) return 0;
+  return m_->spill_ram_mode ? m_->ram_bytes : m_->spill_.stats().bytes;
+}
+
+uint64_t Model::spill_evictions() const {
+  if (!m_->spill_enabled) return 0;
+  return m_->spill_ram_mode ? m_->ram_evictions : m_->spill_.stats().evictions;
 }
 
 }  // namespace xenithium::arch::dory2

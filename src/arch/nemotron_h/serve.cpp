@@ -40,6 +40,11 @@ void check_options(const serve::Options &o) {
       throw serve::OptionError("nemotron_h --drafter-model does not exist: " + o.drafter_model);
     if (!DFlashConfig::is_dflash(o.drafter_model))
       throw serve::OptionError("nemotron_h --drafter-model must be a DFlash2DraftModel directory: " + o.drafter_model);
+    try {
+      (void)DFlashConfig::load(o.drafter_model);
+    } catch (const std::exception &e) {
+      throw serve::OptionError(std::string("nemotron_h --drafter-model invalid: ") + e.what());
+    }
   }
   if (!o.engram_graft.empty()) {
     try {
@@ -115,6 +120,7 @@ ModelOptions make_opts(const serve::Options &o) {
                      : ((o.drafter_wide_explicit && o.drafter_wide > 0) ? o.drafter_wide : 7);
     mo.drafter_cut = o.drafter_cut_explicit ? o.drafter_cut : 0.05;
   }
+  mo.copy_lookup = (o.copy_lookup != 0 || o.burst_edit != 0);
   return mo;
 }
 

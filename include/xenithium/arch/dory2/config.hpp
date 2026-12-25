@@ -95,8 +95,67 @@ struct Config {
     return loop_conditioning_max_loops * (loop_conditioning_max_loops + 3) / 2;
   }
 
+  // Exact KV cache bytes per token for one sequence slot (K+V codes and scales).
+  size_t kv_bytes_per_tok_slot(int kv_layers_count, int kv_bytes) const {
+    const size_t code_b = (kv_bytes == 1) ? 64u : 128u;
+    const size_t scale_b = ((kv_bytes == 1) ? 8u : 1u) * 2u;  // fp16 scales
+    return static_cast<size_t>(kv_layers_count) * static_cast<size_t>(num_key_value_heads) * 2u * (code_b + scale_b);
+  }
+
   static bool matches(const model::ModelConfig &mc);
   static Config parse(const model::ModelConfig &mc);
 };
+
+struct FitBatchResult {
+  int slots = 1;
+  int max_ctx = 512;
+  bool clamped = false;
+  bool fits = true;
+};
+
+// PR #90 runtime free-VRAM guard: clamps slots (or context as last resort) to stay below free_gib - reserve_gib.
+inline FitBatchResult fit_batch(double free_gib, double reserve_gib, size_t kv_bytes_per_tok_slot,
+                                size_t fixed_state_bytes_per_slot, int req_slots, int req_ctx) {
+  FitBatchResult r;
+  r.slots = req_slots > 0 ? req_slots : 1;
+  r.max_ctx = req_ctx > 0 ? req_ctx : 512;
+  if (free_gib <= 0.0) return r;  // Sysman unavailable -> trust user options
+  const double avail_gib = free_gib - reserve_gib;
+  if (avail_gib <= 0.0) {
+    r.clamped = true;
+    r.fits = false;
+    return r;
+  }
+  const double avail_bytes = avail_gib * 1073741824.0;
+  const double per_slot =
+      static_cast<double>(r.max_ctx) * static_cast<double>(kv_bytes_per_tok_slot) +
+      static_cast<double>(fixed_state_bytes_per_slot);
+  if (per_slot <= 0.0 || static_cast<double>(r.slots) * per_slot <= avail_bytes) return r;
+  const double fit_slots_d = avail_bytes / per_slot;
+  if (fit_slots_d >= 1.0) {
+    const int fit_slots = (fit_slots_d >= static_cast<double>(r.slots)) ? r.slots : static_cast<int>(fit_slots_d);
+    r.slots = fit_slots;
+    r.clamped = true;
+    r.fits = true;
+    return r;
+  }
+  const double rem_for_kv = avail_bytes - static_cast<double>(fixed_state_bytes_per_slot);
+  if (rem_for_kv > 0.0 && kv_bytes_per_tok_slot > 0) {
+    const double raw_ctx_d = rem_for_kv / static_cast<double>(kv_bytes_per_tok_slot);
+    const int raw_ctx = (raw_ctx_d >= static_cast<double>(r.max_ctx)) ? r.max_ctx : static_cast<int>(raw_ctx_d);
+    const int aligned_ctx = (raw_ctx / 256) * 256;
+    if (aligned_ctx >= 512) {
+      r.slots = 1;
+      r.max_ctx = aligned_ctx < r.max_ctx ? aligned_ctx : r.max_ctx;
+      r.clamped = true;
+      r.fits = true;
+      return r;
+    }
+  }
+  r.slots = 1;
+  r.clamped = true;
+  r.fits = false;
+  return r;
+}
 
 }  // namespace xenithium::arch::dory2

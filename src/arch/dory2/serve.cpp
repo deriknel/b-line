@@ -93,7 +93,13 @@ KvMode resolve_kv_mode(const serve::Options &o) {
 bool resolve_loop_draft(const serve::Options &o) {
   if (o.dory_loop_draft >= 0) return o.dory_loop_draft != 0;
   if (const char *e = std::getenv("XEN_DORY_LOOP_DRAFT")) return std::atoi(e) != 0;
-  return false;
+  if (o.drafter == 0) return false;
+  return resolve_loops(o) > 1;  // OOTB zero-flag K=1 -> K=4 self-speculation (exact greedy/coupled parity)
+}
+
+int resolve_loop_draft_depth(const serve::Options &o) {
+  if (o.drafter_depth > 0) return std::clamp(o.drafter_depth, 1, 7);
+  return 4;
 }
 
 void check_options(const serve::Options &o) {
@@ -129,8 +135,12 @@ ModelOptions make_opts(const serve::Options &o) {
   mo.num_loops = resolve_loops(o);
   mo.kv_mode = resolve_kv_mode(o);
   mo.loop_draft = resolve_loop_draft(o);
-  mo.draft_depth = o.drafter_depth > 0 ? o.drafter_depth : 4;
+  mo.draft_depth = resolve_loop_draft_depth(o);
   mo.graphs = (o.graphs != 0);
+  mo.copy_lookup = (o.copy_lookup != 0 || o.burst_edit != 0);
+  const double vis_headroom = (o.vision != 0 && o.vision_cpu == 0) ? 0.8 : 0.0;
+  const double graft_headroom = !o.engram_graft.empty() ? 0.25 : 0.0;
+  mo.reserve_vram_gib = std::max(1.25, o.reserve_gib) + vis_headroom + graft_headroom;
   return mo;
 }
 
@@ -338,10 +348,26 @@ class Backend final : public serve::Backend {
           /*max_rows=*/64, /*hc_streams=*/1,
           static_cast<float>(o.engram_graft_alpha), /*tau_override=*/-1.0f,
           engram_graft::StreamLayout::Planar, std::move(donor_tok));
-      graft_->init_slots(model_.slots(), /*snap_capacity=*/0);
+      graft_->init_slots(model_.slots(), model_.snap_capacity());
       model_.set_engram_graft(graft_.get(), ad.meta.insertion_layer);
       std::fprintf(stderr, "server: dory2 Layer-%d DeepSeek Engram graft loaded (%s, alpha=%.3f, tau=%.4f)\n",
                    ad.meta.insertion_layer, o.engram_graft.c_str(), o.engram_graft_alpha, ad.meta.tau);
+    }
+
+    if (!o.kv_spill_dir.empty()) {
+      std::string serr;
+      const uint64_t cap = o.kv_spill_gib > 0.0 ? static_cast<uint64_t>(o.kv_spill_gib * 1073741824.0) : 0ULL;
+      if (model_.spill_init(o.kv_spill_dir, cap, &serr)) {
+        constexpr double G = 1073741824.0;
+        const int64_t sample_ctx = std::min<int64_t>(o.context > 0 ? o.context : 32768, 131072);
+        std::fprintf(stderr, "server: dory2 Tier-2 KV spill (%s): %s (cap %.2f GiB, ~%.3f GiB/seq @ %lldK)\n",
+                     model_.spill_ephemeral() ? "Host-RAM swap" : "NVMe", o.kv_spill_dir.c_str(),
+                     static_cast<double>(model_.spill_cap_bytes()) / G,
+                     static_cast<double>(model_.spill_record_bytes(sample_ctx)) / G,
+                     static_cast<long long>(sample_ctx / 1024));
+      } else {
+        std::fprintf(stderr, "server: dory2 Tier-2 KV spill disabled: %s\n", serr.c_str());
+      }
     }
   }
 

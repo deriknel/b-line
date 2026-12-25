@@ -870,8 +870,48 @@ static int test_dory2_post_vision_v3() {
   return 0;
 }
 
+int test_pr90_vram_fit_and_kv_budget() {
+  Config cfg;
+  // Default 6-layer last_loop int4 KV: 6 * 8 * 2 * (64 + 16) = 7680 B/tok/slot
+  const size_t bpt_i4 = cfg.kv_bytes_per_tok_slot(6, 1);
+  const size_t bpt_i8 = cfg.kv_bytes_per_tok_slot(6, 0);
+  CHECK(bpt_i4 == 7680u);
+  CHECK(bpt_i8 == 12480u);
+
+  // 1. Plenty of free VRAM (24 GiB free): keeps requested 8 slots x 32K untouched
+  {
+    const auto r = fit_batch(24.0, 1.5, bpt_i4, 16u << 20, 8, 32768);
+    CHECK(r.fits && !r.clamped && r.slots == 8 && r.max_ctx == 32768);
+  }
+  // 2. Tight B580 (3.0 GiB free, 1.5 GiB reserve -> 1.5 GiB avail; 1 slot @ 131072 = ~0.95 GiB):
+  //    clamps slots from 8 -> 1 cleanly!
+  {
+    const auto r = fit_batch(3.0, 1.5, bpt_i4, 32u << 20, 8, 131072);
+    CHECK(r.fits && r.clamped && r.slots == 1 && r.max_ctx == 131072);
+  }
+  // 3. Very tight VRAM (2.0 GiB free, 1.5 GiB reserve -> 0.5 GiB avail; 1 slot @ 262144 needs ~1.9 GiB):
+  //    clamps to 1 slot + 256-aligned max_ctx!
+  {
+    const auto r = fit_batch(2.0, 1.5, bpt_i4, 16u << 20, 4, 262144);
+    CHECK(r.fits && r.clamped && r.slots == 1 && r.max_ctx >= 512 && (r.max_ctx % 256) == 0 && r.max_ctx < 262144);
+  }
+  // 4. Exhausted VRAM (1.0 GiB free < 1.5 GiB reserve): reports fits=false (triggers clean error / draft fallback)
+  {
+    const auto r = fit_batch(1.0, 1.5, bpt_i4, 16u << 20, 4, 32768);
+    CHECK(!r.fits && r.clamped);
+  }
+  // 5. Sysman unknown (free_gib <= 0): preserves requested options
+  {
+    const auto r = fit_batch(-1.0, 1.5, bpt_i4, 16u << 20, 8, 65536);
+    CHECK(r.fits && !r.clamped && r.slots == 8 && r.max_ctx == 65536);
+  }
+  std::printf("[PASS] test_pr90_vram_fit_and_kv_budget\n");
+  return 0;
+}
+
 int main() {
   if (test_config_and_arch() != 0) return 1;
+  if (test_pr90_vram_fit_and_kv_budget() != 0) return 1;
   if (test_math_primitives() != 0) return 1;
   if (test_exact_numerics_and_bounds() != 0) return 1;
   if (test_vnni2_dpas_pack_parity() != 0) return 1;

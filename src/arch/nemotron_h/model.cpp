@@ -545,6 +545,14 @@ struct Model::Impl {
     fab = std::make_unique<Fabric>(*loader, ranks, /*profiling=*/false);
 
     const auto &dev0 = fab->device(0);
+    bool card_integrated = false;
+    for (int c = 0; c < nc; ++c) {
+      if (fab->device(static_cast<size_t>(c)).has(sycl::aspect::ext_oneapi_is_integrated_gpu))
+        card_integrated = true;
+    }
+    if (card_integrated && !std::getenv("XEN_CASCADE3_L2_STREAM")) {
+      stream_l2 = false;
+    }
     const std::string dname = dev0.get_info<sycl::info::device::name>();
     const uint64_t gmem = dev0.get_info<sycl::info::device::global_mem_size>();
     dev_info.name = dname;
@@ -926,12 +934,13 @@ struct Model::Impl {
     const size_t conv_slot_elems = static_cast<size_t>(3) * c_dim_c;
     const size_t ssm_slot_elems = static_cast<size_t>(mh_c) * cfg.mamba_head_dim * cfg.ssm_state_size;
     const bool has_drafter = !opt.drafter_dir.empty();
+    const bool has_spec_verify = has_drafter || opt.copy_lookup;
     for (int c = 0; c < nc; ++c) {
       Card &K = *cards[static_cast<size_t>(c)];
       auto &q = *K.q;
       K.mamba_conv_states.resize(static_cast<size_t>(n_mamba), nullptr);
       K.mamba_ssm_states.resize(static_cast<size_t>(n_mamba), nullptr);
-      if (has_drafter) {
+      if (has_spec_verify) {
         K.mamba_conv_ver.resize(static_cast<size_t>(n_mamba), nullptr);
         K.mamba_dt_ver.resize(static_cast<size_t>(n_mamba), nullptr);
         K.mamba_xbc_ver.resize(static_cast<size_t>(n_mamba), nullptr);
@@ -941,14 +950,14 @@ struct Model::Impl {
         K.mamba_ssm_states[static_cast<size_t>(m)] = dev_alloc<float>(c, static_cast<size_t>(opt.slots) * ssm_slot_elems);
         q.memset(K.mamba_conv_states[static_cast<size_t>(m)], 0, static_cast<size_t>(opt.slots) * conv_slot_elems * sizeof(bf16));
         q.memset(K.mamba_ssm_states[static_cast<size_t>(m)], 0, static_cast<size_t>(opt.slots) * ssm_slot_elems * sizeof(float));
-        if (has_drafter) {
+        if (has_spec_verify) {
           K.mamba_conv_ver[static_cast<size_t>(m)] = dev_alloc<bf16>(c, static_cast<size_t>(opt.slots) * kMaxSpecRows * c_dim_c);
           K.mamba_dt_ver[static_cast<size_t>(m)] = dev_alloc<float>(c, static_cast<size_t>(opt.slots) * kMaxSpecRows * mh_c);
           K.mamba_xbc_ver[static_cast<size_t>(m)] = dev_alloc<float>(c, static_cast<size_t>(opt.slots) * kMaxSpecRows * c_dim_c);
         }
       }
       n_mamba_layers = n_mamba;
-      if (has_drafter && n_mamba > 0) {
+      if (has_spec_verify && n_mamba > 0) {
         std::vector<float *> h_A(static_cast<size_t>(n_mamba), nullptr);
         for (int l = 0; l < cfg.layers; ++l) {
           const auto &lw = K.layers[static_cast<size_t>(l)];
@@ -2258,6 +2267,7 @@ int64_t Model::capacity() const { return m_->opt.context; }
 int64_t Model::vocab() const { return m_->cfg.vocab; }
 int Model::slots() const { return m_->opt.slots; }
 int Model::max_rows() const { return m_->max_rows_cap; }
+int Model::lookup_seg_rows_max() const { return m_->opt.copy_lookup ? Impl::kMaxSpecRows : 0; }
 int Model::prefill_chunk() const { return m_->max_b; }
 
 void Model::begin(int slot) {
@@ -2474,7 +2484,8 @@ void Model::draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) {
 
 void Model::verify(const std::vector<SpecSeg> &segs) {
   if (segs.empty()) return;
-  if (!m_->dflash) throw std::runtime_error("nemotron_h: verify() called without active drafter");
+  if (!m_->dflash && !m_->opt.copy_lookup)
+    throw std::runtime_error("nemotron_h: verify() called without active drafter or copy_lookup");
   m_->forward_verify(segs);
 }
 

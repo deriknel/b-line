@@ -47,6 +47,8 @@ struct ModelOptions {
   int draft_depth = 4;      // 1..7 (clamped)
   bool graphs = true;
   bool stream_l2 = true;
+  bool copy_lookup = false;       // --copy-lookup 1 / --burst-edit 1 zero-VRAM context copy drafter (C13)
+  double reserve_vram_gib = 1.5;  // PR #90 runtime free-VRAM safety headroom (C04)
 };
 
 class Model final : public core::StepModel {
@@ -71,6 +73,7 @@ class Model final : public core::StepModel {
   int64_t vocab() const override;
   int slots() const override;
   int max_rows() const override;
+  int lookup_seg_rows_max() const override;
   int prefill_chunk() const override;
 
   void begin(int slot) override;
@@ -94,6 +97,34 @@ class Model final : public core::StepModel {
   bool device_sample() const override;
   bool sample_gpu(int rows, const GpuSampleReq *reqs, int32_t *out) override;
   bool prefill_sample_gpu(const GpuSampleReq &req, int32_t &out) override { return sample_gpu(1, &req, &out); }
+
+  // Prefix cache (C12)
+  int snap_capacity() const override;
+  int snap_save(int slot) override;
+  void snap_restore(int slot, int id) override;
+  void snap_fork(int dst, int src, int id) override;
+  void snap_free(int id) override;
+  bool snap_live(int slot) const override;
+  void resume(int slot) override;
+  void kv_trim(int slot, int64_t tokens) override;
+  int64_t kv_held_tokens(int slot) const override;
+
+  // PR #82 Tier-2 KV spill (--kv-spill-dir ram | /nvme/path, C12)
+  bool spill_init(const std::string &dir, uint64_t cap_bytes, std::string *err = nullptr);
+  bool spill_on() const override;
+  bool spill_ephemeral() const override;
+  uint64_t spill_model_tag() const override;
+  uint64_t spill_cap_bytes() const;
+  size_t spill_record_bytes(int64_t tokens) const;
+  void spill_clear() override;
+  uint64_t snap_spill(int slot, int id) override;
+  uint64_t kv_spill(int slot, int64_t tokens) override;
+  bool kv_restore(int slot, uint64_t key, int64_t tokens) override;
+  bool snap_restore_disk(int slot, uint64_t key) override;
+  void spill_drop(uint64_t kv_key, uint64_t snap_key) override;
+  bool spill_has(uint64_t key) const override;
+  uint64_t spill_disk_bytes() const override;
+  uint64_t spill_evictions() const override;
 
  private:
   struct Impl;
