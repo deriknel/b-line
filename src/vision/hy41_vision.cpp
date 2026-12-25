@@ -1239,7 +1239,7 @@ Hy41VisionEncoder::Hy41VisionEncoder(sycl::queue *gpu_q, const std::string &pack
   if (!cpu_offload) {
     if (!gpu_q) vfail("gpu_q must be non-null when cpu_offload == false");
     // Dedicated in-order queue with enable_profiling(): isolates HTTP-thread vision work from
-    // Model::rank0_queue() AND satisfies oneDNN v3.13.2 + NEO 26.44 sycl_interop::execute().
+    // Model::vision_queue() AND satisfies oneDNN v3.13.2 + NEO 26.44 sycl_interop::execute().
     // Construct with an isolated single-device sycl::context (do not share Fabric multi-card interop context)
     // so vision oneDNN/UMF teardown is completely independent of Model::~Model() under UR Level Zero v1.
     impl_->own_q.emplace(

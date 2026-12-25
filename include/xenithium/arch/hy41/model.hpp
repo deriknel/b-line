@@ -42,7 +42,8 @@ struct ModelOptions {
   int batch = 512;                            // max prefill chunk (oneDNN XMX!)
   int kv_mode = 1;                            // 0 = int8, 1 = int4-g32 (3.80 GiB @ 1M!)
   int hot_experts_override = -1;              // -1 = auto-fit per card VRAM; >=0 = explicit per-layer VRAM experts
-  double reserve_vram_gib = 0.0;              // extra headroom reserved on card 0 (e.g. for Vision / DFly2.1)
+  double reserve_vram_gib = 0.0;              // extra headroom reserved on every card
+  double vision_vram_gib = 0.0;               // vision tower headroom on the last card (drafter is on card 0)
 
   // DFly2.1 5-layer KV/Index-shared speculative drafter
   std::string drafter_dir;                    // empty = auto-discover ../DFly2.1 if drafter_enabled
@@ -67,7 +68,7 @@ class Model final : public core::StepModel {
 
   const Config &config() const;
   std::vector<server::Device> devices() const;
-  sycl::queue &rank0_queue();
+  sycl::queue &vision_queue();  // last card (card 0 holds the drafter)
   std::string drafter_name() const;
   void set_vision_hook(VisionHook *hook);
 
