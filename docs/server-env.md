@@ -372,6 +372,15 @@ the server also falls back to `XEN_DRAFTER_CUT`, `XEN_SAMPLE_THREADS`, `XEN_KV_S
 | `XEN_SPILL_STAGE_MIB` | With `XEN_SPILL_ASYNC=1`: the pinned host staging of the background writer, in MiB (`128..65536`). When it is full the next save waits for the writer; it never grows. If the pinned allocation stops short, a quarter of what it got is given back as headroom.<br><br>`empty`  6144 (the engine's default)<br>`2048`  what the Qwen4 launchers (`serve-1card.sh`, `serve-2card.sh`, `serve-smallcard.sh`) and `bline-ctl.sh` set when KV spill is on; `serve-qwen38.sh` keeps the engine's default<br><br>Gives (bigger): + room for more saves in flight.<br>Takes (bigger): - pinned host RAM. 6144 measured no better than 2048 on 2 x B70 (the disk, not the staging, limits the writer). |
 | `XEN_SPILL_BOUNCE_MIB` | Tier-2 KV spill with `XEN_SPILL_BATCH` on: the bounce buffer of one batched copy, in MiB (`1..1024`, default `64`); with the writer it is also the size of one staging chunk. |
 
+### Muse TP1 layer-part prefill (`XEN_MUSE_PF_LONG_PARTS`)
+
+Set `XEN_MUSE_PF_LONG_PARTS` in the server environment to `1` to advance whole prefill chunks in groups of layers
+while other slots decode, or to `0` to disable this TP1 path. When unset, the server enables it on a single integrated
+GPU or with a positive `--prefill-part-ms`. The default scheduling target when enabled is 60 ms per group.
+
+The TP1 path is unavailable with `--prefill-part-ms 0`, `--engram-graft`, or `--qsa-model`. The TP4 wave path uses
+`XEN_MUSE_PARTS` separately.
+
 ### Opt-in: 17 to 32 slots on one or two cards (`XEN_SLOTS_WIDE`)
 
 More total throughput with many users, slower per user above 16 streams, because drafting turns off. Off by default: with

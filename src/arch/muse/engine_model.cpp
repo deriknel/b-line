@@ -20,6 +20,7 @@
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <deque>
 #include <fstream>
@@ -32,6 +33,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <tuple>
 #include <string>
@@ -245,6 +247,22 @@ struct EngineModel::Impl {
     size_t spill_bounce_bytes = 0;
   };
   std::vector<CardState> cs;
+  // Only the residual, the next layer's normalized or prequantized input, and the draft taps survive a layer boundary.
+  // Keep them apart from decode scratch: recorded decode graphs must always see their original addresses.
+  struct PrefillBuffers {
+    bf16 *res = nullptr, *xn = nullptr, *qat_rs = nullptr, *features = nullptr;
+    int8_t *qat_aq = nullptr;
+    float *qat_sa = nullptr;
+  };
+  struct PrefillCall {
+    int slot = -1, layer = 0;
+    int64_t pos0 = 0;
+    std::vector<int32_t> tokens;
+    std::vector<ImageEmbedSpan> images;
+    std::array<bool, 4> qat_ready{};
+  };
+  std::vector<PrefillBuffers> split_pf;
+  std::optional<PrefillCall> pending_prefill;
   std::vector<float> row_host;
   std::vector<int64_t> pos;
   int32_t last_pick = -1;
@@ -1824,11 +1842,17 @@ struct EngineModel::Impl {
     const int D = cfg.hidden, QD = cfg.heads * cfg.head_dim, I = cfg.intermediate, V = cfg.vocab;
     const int QDl = row_split ? QD : QD / C, KVDl = kv_heads_local() * cfg.head_dim;
     const size_t R = row_split ? static_cast<size_t>((rows_max + 1) / 2) : static_cast<size_t>(rows_max);
+    if (opts.prefill_long_parts && C == 1) split_pf.resize(static_cast<size_t>(C));
     for (int c = 0; c < C; ++c) {
       const int Il = mlp_il[static_cast<size_t>(c)];
       CardState &S = cs[static_cast<size_t>(c)];
       S.res = alloc<bf16>(c, R * D);
       S.xn = alloc<bf16>(c, R * D);
+      if (!split_pf.empty()) {
+        auto &P = split_pf[static_cast<size_t>(c)];
+        P.res = alloc<bf16>(c, R * D);
+        P.xn = alloc<bf16>(c, R * D);
+      }
       S.q_b = alloc<bf16>(c, R * QDl);
       S.attn_b = alloc<bf16>(c, R * QDl);
       S.ffn_b = alloc<bf16>(c, R * Il);
@@ -1880,6 +1904,12 @@ struct EngineModel::Impl {
         S.qat_sa = alloc<float>(c, R * maxNg);
         S.qat_rs = alloc<bf16>(c, R * maxNgPad);
         if (qat_corr_fuse) S.qat_rs_in = alloc<bf16>(c, R * maxNgPad);
+        if (!split_pf.empty()) {
+          auto &P = split_pf[static_cast<size_t>(c)];
+          P.qat_aq = alloc<int8_t>(c, R * maxK);
+          P.qat_sa = alloc<float>(c, R * maxNg);
+          P.qat_rs = alloc<bf16>(c, R * maxNgPad);
+        }
       }
       if (mix_on) {
         const size_t maxK = static_cast<size_t>(std::max({D, QD, I}));
@@ -1890,6 +1920,8 @@ struct EngineModel::Impl {
         S.df_tn = alloc<bf16>(c, R * D);
         S.df_part = alloc<float>(c, R * D);
         S.df_ykv = alloc<float>(c, R * 2 * static_cast<size_t>(dflash->config().kv_heads) * 128);
+        if (!split_pf.empty())
+          split_pf[static_cast<size_t>(c)].features = alloc<bf16>(c, static_cast<size_t>(rows_max) * dflash->feat_cols());
       }
     }
     row_host.assign(static_cast<size_t>(head_rows) * V, 0.0f);
@@ -2175,6 +2207,12 @@ struct EngineModel::Impl {
     }
     return wave_layers_ok == 1;
   }
+  // TP1 uses the ordinary prefill kernel, never the TP4 wave path. Optional graft and KVQSA
+  // use the upstream whole-call path until their state can be preserved across TP1 parts.
+  bool tp1_parts_available() const {
+    return C == 1 && opts.prefill_long_parts && !split_pf.empty() && !graft && !kvqsa;
+  }
+
   // XEN_MUSE_PARTS: split calls are available (the wave path's static requirements).
   bool parts_available() {
     return part_env && C == 4 && !row_split && lane_n > 0 && wave_n > 0 && qat_on && qat_onednn && !mix_on && !debug && !prof && !cap_on &&
@@ -2271,6 +2309,8 @@ struct EngineModel::Impl {
     const uint64_t *seg_trees = nullptr;  // [n_segs] (when multi_slot && is_tree)
     const int32_t *row_rope_pos = nullptr;  // [n_segs * seg_m] (when multi_slot && is_tree)
     const std::vector<ImageEmbedSpan> *img_spans = nullptr;  // host bf16 image embeddings injected into S.res after embed_norm
+    int layer_begin = 0, layer_end = -1;  // [begin, end); -1 = the last layer
+    PrefillCall *part = nullptr;          // split prompt's saved fused-QAT readiness and private draft features
   };
 
   // Run one forward pass: either a single-slot prefill / --slots 1 step (multi_slot=false) or a batched multi-slot
@@ -2289,6 +2329,10 @@ struct EngineModel::Impl {
       fail("run: invalid split call part " + std::to_string(pl0) + ".." + std::to_string(pl1));
     PartSwap pswap(*this, parted);
     const int rows = sp.n_segs * sp.seg_m;
+    const int layer_end = sp.layer_end < 0 ? cfg.layers : sp.layer_end;
+    if (sp.layer_begin < 0 || sp.layer_begin >= layer_end || layer_end > cfg.layers) fail("run: invalid layer part");
+    const bool final_part = layer_end == cfg.layers;
+    if (!final_part && !sp.part) fail("run: partial layers require a pending prefill");
     if (rows < 1 || rows > rows_max) fail("run: rows " + std::to_string(rows) + " outside 1.." + std::to_string(rows_max));
     if (sp.multi_slot && (sp.n_segs < 1 || sp.n_segs > (step_rows > 16 ? 16 : 8) || sp.seg_m < 1 || sp.seg_m > 16 || rows > step_rows))
       fail("run: invalid multi_slot shape " + std::to_string(sp.n_segs) + "x" + std::to_string(sp.seg_m));
@@ -2403,7 +2447,7 @@ struct EngineModel::Impl {
       return sp.decode_head && S.rows_c > 0 && S.rows_c == rows && qat_head && qat_onednn && S.head4.corr != nullptr && !S.head_m.valid() &&
              S.qat_aq != nullptr && S.qat_sa != nullptr && S.qat_rs != nullptr;
     };
-    std::array<bool, 4> qat_ready_qkvg = {false, false, false, false};
+    std::array<bool, 4> qat_ready_qkvg = sp.part ? sp.part->qat_ready : std::array<bool, 4>{};
     std::array<bool, 4> qat_ready_head = {false, false, false, false};
     const int ng_pad_D = ((D / 256) + 15) & ~15;
 
@@ -2673,7 +2717,8 @@ struct EngineModel::Impl {
       if (dflash && sp.feat_mode != 0 && l > 0 && feat_of[static_cast<size_t>(l - 1)] >= 0) {
         const int fi = feat_of[static_cast<size_t>(l - 1)];
         for (int c = 0; c < C; ++c) {
-          bf16 *fd = sp.feat_mode == 1 ? dflash->prefill_features(c) : dflash->step_features(c);
+          bf16 *fd = sp.part ? split_pf[static_cast<size_t>(c)].features :
+                   (sp.feat_mode == 1 ? dflash->prefill_features(c) : dflash->step_features(c));
           dflash->capture(c, fab.compute(static_cast<size_t>(c)), fi, cs[static_cast<size_t>(c)].res, cs[static_cast<size_t>(c)].rows_c, fd);
         }
       }
@@ -3074,6 +3119,10 @@ struct EngineModel::Impl {
         if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.post_ms += ms(t0, t1); t0 = t1; }
       }
     }
+    if (!final_part) {
+      sp.part->qat_ready = qat_ready_qkvg;
+      return;
+    }
     if (l_hi == cfg.layers) {
     if (!fuse_norm) {
       for (int c = 0; c < C; ++c) {
@@ -3186,7 +3235,12 @@ struct EngineModel::Impl {
       }
       if (!replayed) submit_body(false, 0, cfg.layers);
     } else {
-      submit_body(false, 0, cfg.layers);
+      submit_body(false, sp.layer_begin, layer_end);
+    }
+    if (!final_part) {
+      // The scheduler times each part and can immediately run another slot's decode.
+      for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait();
+      return;
     }
     if (part_more) return;  // a split call's part before the last: its rows stay in the part buffers, no head yet
     if (sp.decode_head) {
@@ -3270,6 +3324,90 @@ struct EngineModel::Impl {
     logits_on_device = false;
     verify_logits_in_gu = false;
   }
+
+  PrefillCall make_prefill(int slot, const int32_t *tokens, int n) {
+    if (slot < 0 || slot >= num_slots) fail("prefill: slot " + std::to_string(slot) + " outside 0.." + std::to_string(num_slots - 1));
+    if (n < 1 || n > rows_max || !tokens) fail("prefill rows " + std::to_string(n) + " outside 1.." + std::to_string(rows_max));
+    PrefillCall call;
+    call.slot = slot;
+    call.pos0 = pos[static_cast<size_t>(slot)];
+    check_context(call.pos0, n, max_ctx);
+    const int64_t V = cfg.vocab;
+    const int64_t vcap = vision_store ? vision_store->capacity_rows() : 0;
+    call.tokens.assign(tokens, tokens + n);
+    for (int i = 0; i < n; ++i) {
+      const int64_t t = call.tokens[static_cast<size_t>(i)];
+      if (t < 0 || t >= V + vcap) fail("token id out of range: " + std::to_string(t));
+      if (t >= V) {
+        const uint16_t *ptr = vision_store->row_ptr(t - V);
+        call.tokens[static_cast<size_t>(i)] = 0;
+        if (!call.images.empty() && call.images.back().row0 + call.images.back().len == i &&
+            call.images.back().data + static_cast<size_t>(call.images.back().len) * cfg.hidden == ptr)
+          call.images.back().len += 1;
+        else
+          call.images.push_back(ImageEmbedSpan{i, 1, ptr});
+      }
+    }
+    return call;
+  }
+
+  void swap_prefill_scratch() {
+    for (int c = 0; c < C; ++c) {
+      auto &S = cs[static_cast<size_t>(c)];
+      auto &P = split_pf[static_cast<size_t>(c)];
+      std::swap(S.res, P.res);
+      std::swap(S.xn, P.xn);
+      std::swap(S.qat_aq, P.qat_aq);
+      std::swap(S.qat_sa, P.qat_sa);
+      std::swap(S.qat_rs, P.qat_rs);
+    }
+  }
+
+  void drain_prefill() noexcept {
+    for (int c = 0; c < C; ++c) {
+      try { fab.compute(static_cast<size_t>(c)).wait(); } catch (...) {}
+    }
+  }
+
+  bool advance_prefill(PrefillCall &call, int layers) {
+    const int n = static_cast<int>(call.tokens.size());
+    if (pos[static_cast<size_t>(call.slot)] != call.pos0) fail("pending prefill slot advanced by another call");
+    RunSpec sp;
+    sp.n_segs = 1;
+    sp.seg_m = n;
+    sp.feat_mode = dflash ? 1 : 0;
+    sp.slot0 = call.slot;
+    sp.tokens = call.tokens.data();
+    sp.img_spans = call.images.empty() ? nullptr : &call.images;
+    sp.layer_begin = call.layer;
+    sp.layer_end = call.layer + std::min(std::max(1, layers), cfg.layers - call.layer);
+    sp.part = &call;
+    swap_prefill_scratch();
+    try {
+      run(sp);
+    } catch (...) {
+      drain_prefill();
+      swap_prefill_scratch();
+      throw;
+    }
+    swap_prefill_scratch();
+    call.layer = sp.layer_end;
+    if (call.layer < cfg.layers) return false;
+
+    if (dflash) {
+      // Copy the saved taps back only at completion. Even a long copy-lookup verify on another slot
+      // can use the normal prefill_features buffer between parts without erasing this prompt's taps.
+      for (int c = 0; c < C; ++c) {
+        auto &q = fab.compute(static_cast<size_t>(c));
+        auto &P = split_pf[static_cast<size_t>(c)];
+        q.memcpy(dflash->prefill_features(c), P.features, static_cast<size_t>(n) * dflash->feat_cols() * sizeof(bf16));
+        // The capture tool reads the head input from the ordinary scratch after prefill returns.
+        if (cap_on) q.memcpy(cs[static_cast<size_t>(c)].xn, P.xn, static_cast<size_t>(n) * cfg.hidden * sizeof(bf16));
+      }
+      for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait();
+    }
+    return true;
+  }
 };
 
 int step_rows_env() {
@@ -3316,6 +3454,7 @@ int64_t EngineModel::kv_fill_tokens() const {
   return n;
 }
 void EngineModel::kv_release(int slot) {
+  if ((impl_->pending_prefill && impl_->pending_prefill->slot == slot) || (impl_->part.active && impl_->part.slot == slot)) prefill_abort();
   if (slot >= 0 && slot < impl_->num_slots) {
     impl_->pos[static_cast<size_t>(slot)] = 0;
     if (impl_->graft) impl_->graft->reset_slot(slot);
@@ -3336,6 +3475,7 @@ int64_t EngineModel::kv_ahead(int depth) const {
 
 void EngineModel::begin(int slot) {
   if (slot < 0 || slot >= impl_->num_slots) fail("begin: slot " + std::to_string(slot) + " outside 0.." + std::to_string(impl_->num_slots - 1));
+  if ((impl_->pending_prefill && impl_->pending_prefill->slot == slot) || (impl_->part.active && impl_->part.slot == slot)) prefill_abort();
   impl_->pos[static_cast<size_t>(slot)] = 0;
   impl_->tree_parents_[static_cast<size_t>(slot)].clear();
   if (impl_->graft) impl_->graft->reset_slot(slot);
@@ -3475,6 +3615,7 @@ void EngineModel::set_engram_graft(engram_graft::GraftLayer *graft) {
 }
 
 void EngineModel::prefill(int slot, const int32_t *tokens, int n, int32_t next) {
+  if (impl_->pending_prefill || impl_->part.active) fail("prefill while a split prompt is pending");
   (void)next;
   if (slot < 0 || slot >= impl_->num_slots) fail("prefill: slot " + std::to_string(slot) + " outside 0.." + std::to_string(impl_->num_slots - 1));
   if (n < 1 || n > impl_->rows_max) fail("prefill rows " + std::to_string(n) + " outside 1.." + std::to_string(impl_->rows_max));
@@ -3555,12 +3696,17 @@ void EngineModel::prefill_post(int slot, int n, int64_t p0, const std::chrono::s
 }
 
 // ---- split calls (XEN_MUSE_PARTS=1; core::StepModel::prefill_begin / prefill_advance, the qwen38 4-card scheme)
-int EngineModel::prefill_layers() const { return impl_->parts_available() ? impl_->cfg.layers : 0; }
-bool EngineModel::prefill_long_parts() const { return impl_->parts_available(); }
+int EngineModel::prefill_layers() const { return prefill_long_parts() ? impl_->cfg.layers : 0; }
+bool EngineModel::prefill_long_parts() const { return impl_->tp1_parts_available() || impl_->parts_available(); }
 
 void EngineModel::prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) {
   Impl &m = *impl_;
-  if (m.part.active) fail("prefill_begin while a split prefill call is pending");
+  if (m.pending_prefill || m.part.active) fail("prefill_begin while a split prefill call is pending");
+  if (m.tp1_parts_available()) {
+    m.pending_prefill = m.make_prefill(slot, tokens, n);
+    return;
+  }
+  if (!m.parts_available()) fail("prefill_begin: split prefill unavailable");
   if (slot < 0 || slot >= m.num_slots) fail("prefill_begin: slot " + std::to_string(slot) + " outside 0.." + std::to_string(m.num_slots - 1));
   if (n < 1 || n > m.rows_max || !tokens) fail("prefill_begin rows " + std::to_string(n) + " outside 1.." + std::to_string(m.rows_max));
   const int64_t V = m.cfg.vocab;
@@ -3594,6 +3740,18 @@ void EngineModel::prefill_begin(int slot, const int32_t *tokens, int n, int32_t 
 
 bool EngineModel::prefill_advance(int layers) {
   Impl &m = *impl_;
+  if (m.pending_prefill) {
+    try {
+      auto &call = *m.pending_prefill;
+      if (!m.advance_prefill(call, layers)) return false;
+      prefill_post(call.slot, static_cast<int>(call.tokens.size()), call.pos0, nullptr, std::chrono::steady_clock::now());
+      m.pending_prefill.reset();
+      return true;
+    } catch (...) {
+      prefill_abort();
+      throw;
+    }
+  }
   if (!m.part.active) fail("prefill_advance without a pending split prefill call");
   if (m.part.whole) {
     m.part.active = false;
@@ -3631,6 +3789,10 @@ bool EngineModel::prefill_advance(int layers) {
 
 void EngineModel::prefill_abort() {
   Impl &m = *impl_;
+  if (m.pending_prefill) {
+    m.drain_prefill();
+    m.pending_prefill.reset();
+  }
   if (!m.part.active) return;
   for (int c = 0; c < m.C; ++c) {
     try { m.fab.compute(static_cast<size_t>(c)).wait(); } catch (...) {}
@@ -3654,6 +3816,7 @@ void EngineModel::step(const std::vector<int> &slots, const int32_t *tokens) {
   for (int k = 0; k < N; ++k) {
     const int s = slots[static_cast<size_t>(k)];
     if (s < 0 || s >= impl_->num_slots) fail("step: slot " + std::to_string(s) + " out of range");
+    if ((impl_->pending_prefill && impl_->pending_prefill->slot == s) || (impl_->part.active && impl_->part.slot == s)) fail("step on a partially prefilled slot");
     if (seen & (1u << s)) fail("step: duplicate slot " + std::to_string(s));
     seen |= (1u << s);
     if (tokens[k] < 0 || tokens[k] >= impl_->cfg.vocab) fail("token id out of range: " + std::to_string(tokens[k]));
@@ -3748,6 +3911,7 @@ void EngineModel::verify(const std::vector<SpecSeg> &segs) {
   for (int k = 0; k < N; ++k) {
     const SpecSeg &g = segs[static_cast<size_t>(k)];
     if (g.slot < 0 || g.slot >= impl_->num_slots) fail("verify: slot " + std::to_string(g.slot) + " out of range");
+    if ((impl_->pending_prefill && impl_->pending_prefill->slot == g.slot) || (impl_->part.active && impl_->part.slot == g.slot)) fail("verify on a partially prefilled slot");
     if (seen & (1u << g.slot)) fail("verify: duplicate slot " + std::to_string(g.slot));
     seen |= (1u << g.slot);
     if (g.rows != sr || !g.tokens) fail("verify: segments must have equal rows and non-null tokens");

@@ -60,6 +60,21 @@ export XEN_DFLASH_TREE_TEMP=1.4
   --port 8000 --served-model-name muse
 ```
 
+### TP1 long-prompt scheduling on Intel Arc B390
+
+Build for Panther Lake with `-DXENITHIUM_SYCL_DEVICE=ptl-h`.
+For the existing TP1 INT4 QAT g256 launch, set `XEN_MUSE_PF_LONG_PARTS=1` and add `--prefill-part-ms 60`.
+The server also enables layer parts by default on a single integrated GPU. Whole prompt chunks run in parts of whole layers, allowing another slot to decode between parts. The 60 ms value is a scheduling target; a single layer can take longer.
+Use `XEN_MUSE_PF_LONG_PARTS=0` or `--prefill-part-ms 0` to disable this TP1 path. It is unavailable with `--engram-graft` or `--qsa-model`; the existing TP4 wave path is independent.
+
+To check exact prefill parity, run the real-checkpoint regression with the existing QAT environment and model:
+
+```bash
+./build/xenithium-muse-engine --model /path/to/muse-text-w4g32 --tp 1 --kv int4 --context 8192 --prefill-chunk 512 --check-prefill-parts
+```
+
+Add `--drafter /path/to/drafter` (and `--drafter-int4 1` if applicable) to also verify DFlash feature taps and first drafts. The parity check uses chain drafts and tests abort/reuse.
+
 ### 2× or 4× Arc Pro B70 (`TP2` / `TP4` Peer, Fused INT8 Mailbox, `tw15`)
 ```bash
 export ONEAPI_DEVICE_SELECTOR=level_zero:0,1   # or 0,1,2,3 for --tp 4

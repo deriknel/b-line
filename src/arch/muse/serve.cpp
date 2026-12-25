@@ -116,8 +116,20 @@ class Backend final : public serve::Backend {
  public:
   explicit Backend(const serve::Options &o) {
     loader_ = std::make_unique<l0::Loader>(l0::Loader::open());
-    fab_ = std::make_unique<Fabric>(*loader_, serve::cards_for(*loader_, o.tp, o.card, "muse", true, true), false);
+    const auto cards = serve::cards_for(*loader_, o.tp, o.card, "muse", true, true);
+    fab_ = std::make_unique<Fabric>(*loader_, cards, false);
     EngineOptions eo;
+    const bool igpu = cards.size() == 1 && loader_->info(cards[0]).integrated;
+    const char *lp = std::getenv("XEN_MUSE_PF_LONG_PARTS");
+    const std::string lp_value = lp ? lp : "";
+    if (!lp_value.empty() && lp_value != "0" && lp_value != "1")
+      throw serve::OptionError("XEN_MUSE_PF_LONG_PARTS: use 0 or 1");
+    const bool enable_lp = lp_value.empty() ? (igpu || o.prefill_part_ms > 0) : lp_value == "1";
+    eo.prefill_long_parts = cards.size() == 1 && enable_lp && o.prefill_part_ms != 0 && o.engram_graft.empty() && o.qsa_model.empty();
+    prefill_part_ms_ = eo.prefill_long_parts ? 60.0 : 0.0;
+    if (eo.prefill_long_parts)
+      std::fprintf(stderr, "muse: long prefill chunks in layer parts (%.1f ms target)\n",
+                   o.prefill_part_ms >= 0 ? o.prefill_part_ms : prefill_part_ms_);
     eo.slots = o.slots;
     eo.context = o.context;
     eo.prefill_chunk = chunk_of(o);
@@ -223,6 +235,7 @@ class Backend final : public serve::Backend {
   // XEN_MUSE_PARTS=1: split prompt calls of about XEN_MUSE_PART_MS (default 90, qwen38's four-card value) while others decode
   // (EngineModel::prefill_begin); --prefill-part-ms overrides. Off: 0 (no split calls).
   double prefill_part_ms() const override {
+    if (prefill_part_ms_ > 0) return prefill_part_ms_;  // TP1 LP60
     const char *pe = std::getenv("XEN_MUSE_PARTS");
     if (!pe || std::atoi(pe) <= 0) return 0.0;
     const char *pm = std::getenv("XEN_MUSE_PART_MS");
@@ -250,6 +263,7 @@ class Backend final : public serve::Backend {
   std::unique_ptr<Fabric> fab_;
   std::unique_ptr<engram_graft::GraftLayer> engram_layer_;
   std::unique_ptr<EngineModel> model_;
+  double prefill_part_ms_ = 0.0;
   std::unique_ptr<MuseVisionStore> vision_store_;
   std::unique_ptr<MuseMediaHook> media_hook_;
 };
