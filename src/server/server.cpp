@@ -485,6 +485,7 @@ struct Server::Impl final : core::EventSink {
       : cfg(std::move(c)), engine(e), tok(t), chat_fmt(f) {
     fingerprint = "fp_" + random_hex(16);
     think_end = tok.token_id("</think>");
+    if (think_end < 0) think_end = tok.token_id("</think:opensource>");  // Hy4.1
     im_start = tok.token_id("<|im_start|>");
     if (im_start < 0) im_start = tok.token_id("<|assistant|>");  // role-marker templates (flint): the generation prompt's header
     if (cfg.idle_touch_ms > 0) touch_prompt = tok.encode("The capital of France is");
@@ -1944,9 +1945,10 @@ struct Server::Impl final : core::EventSink {
         prompt = std::move(expanded);
       }
       thinking = chat_fmt->thinking(et);
-      if (opt.kwargs && opt.kwargs->is_object()) {
-        if (const json::Value *re = opt.kwargs->get("reasoning_effort"); re && re->is_string() && re->str == "no_think") thinking = false;
-      }
+      // Hy4.1's word for off, as the template got it (from reasoning_effort, enable_thinking=false or the kwargs): the prompt
+      // closed the reasoning block, so the output starts in the answer
+      Value effort_store;
+      if (const Value *re = chat_fmt->effort_for(opt, effort_store); re && re->is_string() && re->str == "no_think") thinking = false;
       // The prompt ends inside the reasoning block (the template's "<think>\n"), so the request's first output token is a
       // reasoning token: with --thinking-budget the engine closes that block for it (core:BatchConfig::thinking_budget).
       // (sp.reasoning_open is set after parse_sampling(): that starts from the model defaults and would reset it)

@@ -213,6 +213,7 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   if (o.thinking_budget > 0) {
     bc.thinking_close = tok.encode(o.thinking_end_str);
     bc.thinking_end = tok.token_id("</think>");
+    if (bc.thinking_end < 0) bc.thinking_end = tok.token_id("</think:opensource>");  // Hy4.1
   }
   return bc;
 }
