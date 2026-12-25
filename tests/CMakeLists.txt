@@ -309,6 +309,7 @@ xenithium_test(ds41-chat-dsv41 SOURCE test_chat_dsv41.cpp LIBS xenithium_text)
 xenithium_test(chat-muse SOURCE test_chat_muse.cpp LIBS xenithium_text)
 # Hy4.1-flash: the output parser and the effort words, host only
 xenithium_test(chat-hy41 SOURCE test_chat_hy41.cpp LIBS xenithium_text)
+xenithium_test(chat-ling33 SOURCE test_chat_ling33.cpp LIBS xenithium_text)
 target_compile_definitions(xenithium-test-ds41-chat-dsv41 PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 # c733 / c738: one-card identity gate + microbenchmark of the decode attention kernels (bf16 pool only in this tree) (GPU label)
 xenithium_test(ds41-attn-dec-bench GPU SOURCE ds41_attn_dec_bench.cpp LIBS xenithium_ds41)
@@ -349,6 +350,7 @@ xenithium_test(dory2-host SOURCE dory2_host.cpp LIBS xenithium_model xenithium_u
 target_include_directories(xenithium-test-dory2-host PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 
 xenithium_test(hy41-host SOURCE hy41_host.cpp LIBS xenithium_model xenithium_util)
+xenithium_test(ling33-host SOURCE test_ling33_host.cpp LIBS xenithium_model xenithium_util Threads::Threads)
 target_include_directories(xenithium-test-hy41-host PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 
 xenithium_test(suffix-drafter-v5-host SOURCE test_suffix_drafter_v5_host.cpp LIBS xenithium_serve xenithium_util)

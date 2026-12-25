@@ -16,7 +16,7 @@
 # Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 
 option(XENITHIUM_NEMOCHONK "Build the experimental dual-B60 NemoChonk Preview runtime" OFF)
-set(XENITHIUM_ARCHS common qwen38 qwen35 llama flint deepseek41 ds41 muse nemo inkling2 nemotron_h dory2 hy41 CACHE INTERNAL "arch modules under src/arch/")
+set(XENITHIUM_ARCHS common qwen38 qwen35 llama flint deepseek41 ds41 muse nemo inkling2 nemotron_h dory2 hy41 ling33 CACHE INTERNAL "arch modules under src/arch/")
 if(XENITHIUM_NEMOCHONK)
   list(APPEND XENITHIUM_ARCHS nemochonk)
   set_property(SOURCE model/registry.cpp serve/registry.cpp APPEND PROPERTY COMPILE_DEFINITIONS XENITHIUM_NEMOCHONK)
@@ -34,7 +34,7 @@ target_link_libraries(xenithium_util PUBLIC ${CMAKE_DL_LIBS})
 add_library(xenithium_text STATIC
   text/tokenizer.cpp text/unicode.cpp text/json_constraint.cpp text/json_regex.cpp text/jinja.cpp text/chat_registry.cpp
   text/chat/nemochonk.cpp text/chat/request.cpp text/chat/template_qwen38.cpp text/chat/template_qwen4.cpp text/chat/template_nanbeige.cpp text/chat/template_flint.cpp text/chat/template_dsv41.cpp
-  text/chat/parse_args.cpp text/chat/parser_qwen3.cpp text/chat/parser_glm47.cpp text/chat/parser_dsv41.cpp text/chat/parser_muse.cpp text/chat/parser_inkling.cpp text/chat/formats.cpp)
+  text/chat/parse_args.cpp text/chat/parser_qwen3.cpp text/chat/parser_glm47.cpp text/chat/parser_dsv41.cpp text/chat/parser_muse.cpp text/chat/parser_inkling.cpp text/chat/parser_ling33.cpp text/chat/formats.cpp)
 xenithium_host(xenithium_text)
 target_link_libraries(xenithium_text PUBLIC xenithium_util)
 

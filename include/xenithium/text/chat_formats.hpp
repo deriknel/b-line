@@ -28,6 +28,7 @@ std::unique_ptr<ChatFormat> make_nemochonk_chat_format();
 // in <atem:function_calls> markup). Prompts come from the checkpoint's chat_template.jinja only.
 std::unique_ptr<ChatFormat> make_muse_chat_format();
 std::unique_ptr<ChatFormat> make_inkling_chat_format();
+std::unique_ptr<ChatFormat> make_ling33_chat_format();
 
 // A format whose prompts come from a Jinja template (text/jinja.hpp) over the normalised conversation (the request
 // normalised as for the built-in renderers: content as {type: text} parts when the template loops over a message's
