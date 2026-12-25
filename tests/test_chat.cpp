@@ -971,6 +971,46 @@ int main(int argc, char **argv) {
                 out.find("{reasoning effort: efficient}") == std::string::npos && out.find("<think>\n") != std::string::npos,
             "dory2: explicit chat_template_kwargs.medium_effort=false overrides reasoning_effort=medium");
     }
+    const auto tmp_hy41 = std::filesystem::temp_directory_path() / ("xen_test_hy41_effort_" + ts);
+    std::filesystem::create_directories(tmp_hy41);
+    {
+      std::ofstream f(tmp_hy41 / "chat_template.jinja");
+      f << "{%- if not reasoning_effort is defined -%}{%- set reasoning_effort = 'high' -%}"
+        << "{%- elif reasoning_effort not in ['no_think', 'high'] -%}"
+        << "{{- raise_exception('bad effort: ' + reasoning_effort) -}}{%- endif -%}"
+        << "<sys>reasoning_effort:{{ reasoning_effort }}</sys>"
+        << "{%- for m in messages -%}<{{ m.role }}>{{ m.content }}</{{ m.role }}>{%- endfor -%}"
+        << "{%- if add_generation_prompt -%}"
+        << "{%- if reasoning_effort == 'no_think' -%}<asst><think:opensource></think:opensource>"
+        << "{%- else -%}<asst><think:opensource>{%- endif -%}{%- endif -%}";
+    }
+    auto hy41f = text::open_chat_format("hy41", tmp_hy41.string(), "auto");
+    check(hy41f != nullptr, "hy41: Jinja format opens for reasoning_effort test");
+    if (hy41f) {
+      std::string out; bool th = false;
+      check(render_req(*hy41f, R"({"messages":[{"role":"user","content":"hi"}]})", out, th) &&
+                out.find("reasoning_effort:high") != std::string::npos &&
+                out.find("<think:opensource></think:opensource>") == std::string::npos && th,
+            "hy41: default renders reasoning_effort=high with open think");
+      check(render_req(*hy41f, R"({"messages":[{"role":"user","content":"hi"}],"enable_thinking":false})", out, th) &&
+                out.find("reasoning_effort:no_think") != std::string::npos &&
+                out.find("<think:opensource></think:opensource>") != std::string::npos && !th,
+            "hy41: top-level enable_thinking=false maps to reasoning_effort=no_think");
+      check(render_req(*hy41f, R"({"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":false}})", out, th) &&
+                out.find("reasoning_effort:no_think") != std::string::npos &&
+                out.find("<think:opensource></think:opensource>") != std::string::npos && !th,
+            "hy41: chat_template_kwargs.enable_thinking=false maps to reasoning_effort=no_think");
+      check(render_req(*hy41f, R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"none"})", out, th) &&
+                out.find("reasoning_effort:no_think") != std::string::npos && !th,
+            "hy41: top-level reasoning_effort=none aliases to no_think");
+      check(render_req(*hy41f, R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"no_think"})", out, th) &&
+                out.find("reasoning_effort:no_think") != std::string::npos && !th,
+            "hy41: explicit reasoning_effort=no_think disables thinking");
+      check(render_req(*hy41f, R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"medium"})", out, th) &&
+                out.find("reasoning_effort:high") != std::string::npos && th,
+            "hy41: OpenAI reasoning_effort=medium maps cleanly to high");
+    }
+    std::filesystem::remove_all(tmp_hy41);
     std::filesystem::remove_all(tmp_ink);
     std::filesystem::remove_all(tmp_dory);
   }

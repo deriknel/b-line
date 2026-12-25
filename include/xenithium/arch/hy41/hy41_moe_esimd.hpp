@@ -101,7 +101,8 @@ void k_hy41_moe_int4_soa16_prefill_xmx(sycl::queue &q, int total_rows, int n_job
                                        int moe_hidden, int moe_inter,
                                        const bf16 *lat_in, const Hy41Int4PrefillJob *jobs_dev,
                                        float swiglu_limit, bf16 *act_scratch, float *part_scratch,
-                                       float *lat_out_f32, bool zero_out = true);
+                                       float *lat_out_f32, bool zero_out = true,
+                                       bf16 *lat_out_bf16 = nullptr, int out_row_stride = 0);
 
 // ---------------------------------------------------------------------------
 // 2) Wave 2 SOA-16 IQ3_S / IQ2_S / IQ2_XXS Multi-Row (k=1..8) ESIMD Kernels

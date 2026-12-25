@@ -68,7 +68,7 @@ size_t matrix_expert_bytes(Hy41MatrixFmt fmt, int rows, int cols, int int4_group
 
 int auto_hot_experts_per_layer(const Config &cfg, int tp, int slots, int max_ctx, int kv_mode,
                                size_t card_vram_bytes, double extra_reserve_gib, bool use_dense_i8,
-                               const Hy41PackSummary &pack_fmts) {
+                               const Hy41PackSummary &pack_fmts, int swa_ring_cap) {
   const int e_local = cfg.expert_range(0, tp).count;
   const double kv_bpe = (kv_mode == 1) ? 0.5625 : 1.0625;
   const size_t dsa_kv = static_cast<size_t>(cfg.n_dsa_layers()) * static_cast<size_t>(slots) *
@@ -76,9 +76,8 @@ int auto_hot_experts_per_layer(const Config &cfg, int tp, int slots, int max_ctx
                         static_cast<size_t>(static_cast<double>(cfg.kv_lora_rank + cfg.qk_rope_head_dim) * kv_bpe);
   const size_t idx_kv = static_cast<size_t>(cfg.n_dsa_layers()) * static_cast<size_t>(slots) *
                         static_cast<size_t>((max_ctx + 3) / 4) * 128u * 2u + size_t{48} * 1024 * 1024;
-  const size_t swa_cap_est = static_cast<size_t>(((cfg.sliding_window + 512 + kSwaSafetySlots + 15) / 16) * 16);
   const size_t swa_kv = static_cast<size_t>(cfg.n_swa_layers()) * static_cast<size_t>(slots) *
-                        swa_cap_est * 576u * 2u + idx_kv;
+                        static_cast<size_t>(swa_ring_cap) * 576u * 2u + idx_kv;
   const size_t extra_res = static_cast<size_t>(std::max(0.0, extra_reserve_gib) * 1073741824.0);
   if (!pack_fmts.has_any_iq) {
     // Exact Wave 1E INT4-Main formula (unchanged!)
@@ -377,6 +376,15 @@ struct Model::Impl {
   uint32_t p2p_slot_words = 0;
   uint32_t *p2p_mb[4] = {nullptr, nullptr, nullptr, nullptr};
   bool bulk_bcs_on_ = false;
+  struct PfProf {
+    bool enabled = false;
+    double ihc_ms = 0, qkv_qb_ms = 0, absorb_kv_ms = 0, idx_ms = 0, mla_ms = 0, projv_o_ms = 0;
+    double attn_ar_ms = 0, moe_route_ms = 0, moe_exec_ms = 0, moe_post_ms = 0, engram_ms = 0;
+    void reset() {
+      ihc_ms = qkv_qb_ms = absorb_kv_ms = idx_ms = mla_ms = projv_o_ms = 0;
+      attn_ar_ms = moe_route_ms = moe_exec_ms = moe_post_ms = engram_ms = 0;
+    }
+  } pf_prof;
 
   // Tier-2 KV spill state (RAM swap or NVMe KvSpill, C12)
   struct RamSpillRec {
@@ -449,6 +457,14 @@ struct Model::Impl {
   std::vector<VerifySegState> last_verify_segs;
   std::vector<float> last_h_norm_f32;                       // [last_rows * 3072]
 
+  // Pre-allocated zero-malloc flat expert binning buffers for prefill
+  std::vector<int32_t> pf_e_cnt;
+  std::vector<int32_t> pf_e_off;
+  std::vector<int32_t> pf_e_cur;
+  std::vector<int32_t> pf_e_toks;
+  std::vector<float> pf_e_wts;
+  std::vector<Hy41Int4PrefillJob> pf16_jobs_buf;
+
   int last_rows = 0;
   std::vector<int32_t> last_picks_host;
   std::vector<float> last_pick_vals_host;
@@ -460,6 +476,8 @@ struct Model::Impl {
     const auto t0 = std::chrono::steady_clock::now();
     auto mc = model::ModelConfig::load(opt.model_dir);
     cfg = Config::parse(mc);
+    // SWA ring must hold sliding_window-1 prior tokens PLUS full prefill chunk simultaneously
+    // without wrap-around aliasing (k_mla_kv_prepare_and_store writes the full chunk before attend!).
     swa_ring_cap = ((cfg.sliding_window + std::max(opt.batch, 16) + kSwaSafetySlots + 15) / 16) * 16;
     tp = static_cast<int>(opt.cards.size());
     if (tp < 1 || tp > 4) {
@@ -543,7 +561,7 @@ struct Model::Impl {
         hot_e = std::atoi(eh);
       } else {
         hot_e = auto_hot_experts_per_layer(cfg, tp, opt.slots, opt.max_ctx, opt.kv_mode, min_avail_vram,
-                                           total_reserve_gib, use_dense_i8, pack_fmts);
+                                           total_reserve_gib, use_dense_i8, pack_fmts, swa_ring_cap);
       }
     }
     cw.resize(static_cast<size_t>(tp));
@@ -598,6 +616,7 @@ struct Model::Impl {
     cs.resize(static_cast<size_t>(tp));
     // Level-Zero BCS hardware copy-engine immediate command lists for prefill AllReduce (rows > 16, C09)
     bulk_bcs_on_ = use_p2p_ar && (tp >= 2) && (tp <= 4) && env_flag_on("XEN_HY41_BULK_BCS", false);
+    pf_prof.enabled = env_flag_on("XEN_HY41_PF_PROF", false);
     if (bulk_bcs_on_) {
       for (int r = 0; r < tp && bulk_bcs_on_; ++r) {
         auto &s = cs[static_cast<size_t>(r)];
@@ -831,7 +850,7 @@ struct Model::Impl {
         for (int i = 0; i < n_dsa; ++i) s.idx_k_tok_tree[static_cast<size_t>(i)] = s.alloc_dev<bf16>(16u * 128u);
         s.idx_k_norm = s.alloc_dev<bf16>(static_cast<size_t>(mr) * 128u);
         s.idx_hw = s.alloc_dev<float>(static_cast<size_t>(mr) * 16u);
-        s.idx_q_tile = (max_groups <= 32768) ? 64 : 8;
+        s.idx_q_tile = (max_groups <= 32768) ? 128 : 16;
         s.idx_scores = s.alloc_dev<float>(static_cast<size_t>(s.idx_q_tile) * static_cast<size_t>(max_groups));
         s.idx_topk_out = s.alloc_dev<int32_t>(static_cast<size_t>(mr) * 2048u);
       }
@@ -1057,9 +1076,9 @@ struct Model::Impl {
 
   // Dispatch batched ESIMD hot VRAM experts + overlapped EPYC AVX2+FMA cold RAM experts!
   // Respects Hy41HotRanker's lw.local_to_slot mapping seamlessly (slot < hot_experts -> VRAM, else host RAM!).
-  void run_moe_experts(int lid, int rows,
-                       const std::vector<std::vector<int32_t>> &e_toks,
-                       const std::vector<std::vector<float>> &e_wts) {
+  bool run_moe_experts(int lid, int rows,
+                       const int32_t *e_off, const int32_t *e_cnt,
+                       const int32_t *e_tok_flat, const float *e_wt_flat) {
     const size_t gu_pk_e = static_cast<size_t>(2 * cfg.moe_intermediate) * static_cast<size_t>(cfg.moe_hidden / 8);
     const size_t gu_sc_e = static_cast<size_t>(2 * cfg.moe_intermediate) * static_cast<size_t>(cfg.moe_hidden / 128);
     const size_t dn_pk_e = static_cast<size_t>(cfg.moe_hidden) * static_cast<size_t>(cfg.moe_intermediate / 8);
@@ -1075,8 +1094,10 @@ struct Model::Impl {
           const int slot = lw.local_to_slot[static_cast<size_t>(loc_e)];
           if (slot < lw.hot_experts) continue;
           const int g_e = lw.e_begin + loc_e;
-          const auto &toks = e_toks[static_cast<size_t>(g_e)];
-          if (toks.empty()) continue;
+          const int nt = e_cnt[g_e];
+          if (nt <= 0) continue;
+          const int32_t *toks = e_tok_flat + e_off[g_e];
+          const float *wts = e_wt_flat + e_off[g_e];
           const int ce = slot - lw.hot_experts;
           Hy41CpuExpertJob job;
           job.gu_fmt = static_cast<uint8_t>(lw.gu_fmt);
@@ -1093,9 +1114,9 @@ struct Model::Impl {
             job.dn_packed = lw.dn_packed_host + static_cast<size_t>(ce) * dn_pk_e;
             job.dn_scale_bf16 = reinterpret_cast<const uint16_t *>(lw.dn_scale_host + static_cast<size_t>(ce) * dn_sc_e);
           }
-          job.tok_pos = toks.data();
-          job.tok_w = e_wts[static_cast<size_t>(g_e)].data();
-          job.n_tok = static_cast<int>(toks.size());
+          job.tok_pos = toks;
+          job.tok_w = wts;
+          job.n_tok = nt;
           cpu_jobs.push_back(job);
         }
       }
@@ -1113,6 +1134,26 @@ struct Model::Impl {
     // keep XEN_HY41_MOE_PF_ONEDNN=1 opt-in fallback for legacy non-SOA16 weights.
     static const bool use_moe_pf_onednn = env_flag_on("XEN_HY41_MOE_PF_ONEDNN", false);
     const bool allow_xmx = use_moe_pf_onednn && (rows >= 32) && (rows <= 512);
+    // Check if ALL ranks can write directly into s.moe_post_in (100% pure-VRAM single-wave INT4-SOA16 prefill)
+    bool all_direct_bf16 = (!allow_xmx && rows > 8 && cpu_jobs.empty());
+    if (all_direct_bf16) {
+      for (int r = 0; r < tp; ++r) {
+        const auto &lw = cw[static_cast<size_t>(r)].layers[static_cast<size_t>(lid)];
+        if (hy41_fmt_is_iq(lw.gu_fmt) || hy41_fmt_is_iq(lw.dn_fmt) || !lw.int4_is_soa16 || lw.hot_experts < lw.e_local) {
+          all_direct_bf16 = false;
+          break;
+        }
+        int nj_est = 0;
+        for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
+          const int nt = e_cnt[lw.e_begin + loc_e];
+          if (nt > 0) nj_est += (nt + 15) / 16;
+        }
+        if (nj_est > 256) {
+          all_direct_bf16 = false;
+          break;
+        }
+      }
+    }
     for (int rank = 0; rank < tp; ++rank) {
       auto &q = *qs[static_cast<size_t>(rank)];
       auto &s = cs[static_cast<size_t>(rank)];
@@ -1137,10 +1178,10 @@ struct Model::Impl {
           const int slot = lw.local_to_slot[static_cast<size_t>(loc_e)];
           if (slot >= lw.hot_experts) continue;
           const int g_e = lw.e_begin + loc_e;
-          const auto &toks = e_toks[static_cast<size_t>(g_e)];
-          if (toks.empty()) continue;
-          const auto &wts = e_wts[static_cast<size_t>(g_e)];
-          const int nt = static_cast<int>(toks.size());
+          const int nt = e_cnt[g_e];
+          if (nt <= 0) continue;
+          const int32_t *toks = e_tok_flat + e_off[g_e];
+          const float *wts = e_wt_flat + e_off[g_e];
           for (int off = 0; off < nt; off += 8) {
             const int cnt = std::min(8, nt - off);
             Hy41IqBatchedJob qjb{};
@@ -1148,8 +1189,8 @@ struct Model::Impl {
             qjb.dn_soa16 = lw.dn_iq_soa16_dev ? (lw.dn_iq_soa16_dev + static_cast<size_t>(slot) * lw.dn_iq_expert_u16) : nullptr;
             qjb.n_tok = cnt;
             for (int j = 0; j < cnt; ++j) {
-              qjb.tok_pos[j] = toks[static_cast<size_t>(off + j)];
-              qjb.tok_w[j] = wts[static_cast<size_t>(off + j)];
+              qjb.tok_pos[j] = toks[off + j];
+              qjb.tok_w[j] = wts[off + j];
             }
             iq_jobs.push_back(qjb);
             if (need_int4) {
@@ -1160,8 +1201,8 @@ struct Model::Impl {
               ijb.dn_scale = lw.dn_scale_dev ? (lw.dn_scale_dev + static_cast<size_t>(slot) * dn_sc_e) : nullptr;
               ijb.n_tok = cnt;
               for (int j = 0; j < cnt; ++j) {
-                ijb.tok_pos[j] = toks[static_cast<size_t>(off + j)];
-                ijb.tok_w[j] = wts[static_cast<size_t>(off + j)];
+                ijb.tok_pos[j] = toks[off + j];
+                ijb.tok_w[j] = wts[off + j];
               }
               i4_jobs.push_back(ijb);
             }
@@ -1190,18 +1231,17 @@ struct Model::Impl {
         continue;
       }
 
-      // Fast M=16 Single-Read-Per-Expert Grouped XMX Prefill for Wave 1 INT4-SOA16 (2x less MoE prefill DRAM!)
+      // Fast M=16 Single-Read-Per-Expert Grouped XMX Prefill for Wave 1 INT4-SOA16 (s4x8 400 TOPS + direct BF16 reduce!)
       if (!allow_xmx && rows > 8 && lw.int4_is_soa16 && (cpu_moe || lw.hot_experts == lw.e_local)) {
-        std::vector<Hy41Int4PrefillJob> pf16_jobs;
-        pf16_jobs.reserve(160);
+        pf16_jobs_buf.clear();
         for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
           const int slot = lw.local_to_slot[static_cast<size_t>(loc_e)];
           if (slot >= lw.hot_experts) continue;
           const int g_e = lw.e_begin + loc_e;
-          const auto &toks = e_toks[static_cast<size_t>(g_e)];
-          if (toks.empty()) continue;
-          const auto &wts = e_wts[static_cast<size_t>(g_e)];
-          const int nt = static_cast<int>(toks.size());
+          const int nt = e_cnt[g_e];
+          if (nt <= 0) continue;
+          const int32_t *toks = e_tok_flat + e_off[g_e];
+          const float *wts = e_wt_flat + e_off[g_e];
           for (int off = 0; off < nt; off += 16) {
             const int cnt = std::min(16, nt - off);
             Hy41Int4PrefillJob jb{};
@@ -1211,24 +1251,36 @@ struct Model::Impl {
             jb.dn_scale = lw.dn_scale_dev + static_cast<size_t>(slot) * dn_sc_e;
             jb.n_tok = cnt;
             for (int j = 0; j < cnt; ++j) {
-              jb.tok_pos[j] = toks[static_cast<size_t>(off + j)];
-              jb.tok_w[j] = wts[static_cast<size_t>(off + j)];
+              jb.tok_pos[j] = toks[off + j];
+              jb.tok_w[j] = wts[off + j];
             }
-            pf16_jobs.push_back(jb);
+            pf16_jobs_buf.push_back(jb);
           }
         }
-        if (pf16_jobs.empty()) {
+        const int post_stride = cfg.moe_hidden + lw.shared_inter_local;
+        if (all_direct_bf16) {
+          const int nj = static_cast<int>(pf16_jobs_buf.size());
+          if (nj > 0) {
+            std::memcpy(s.pf_i4_jobs_host, pf16_jobs_buf.data(), static_cast<size_t>(nj) * sizeof(Hy41Int4PrefillJob));
+            q.memcpy(s.pf_i4_jobs_dev, s.pf_i4_jobs_host, static_cast<size_t>(nj) * sizeof(Hy41Int4PrefillJob));
+          }
+          k_hy41_moe_int4_soa16_prefill_xmx(
+              q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
+              s.lat_in, s.pf_i4_jobs_dev, cfg.swiglu_limit,
+              s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/false,
+              s.moe_post_in, post_stride);
+        } else if (pf16_jobs_buf.empty()) {
           q.memset(s.lat_out_f32, 0, static_cast<size_t>(rows) * static_cast<size_t>(cfg.moe_hidden) * 4);
         } else {
-          for (size_t w0 = 0; w0 < pf16_jobs.size(); w0 += 256u) {
-            const int nj = static_cast<int>(std::min<size_t>(256u, pf16_jobs.size() - w0));
-            std::memcpy(s.pf_i4_jobs_host, pf16_jobs.data() + w0, static_cast<size_t>(nj) * sizeof(Hy41Int4PrefillJob));
+          for (size_t w0 = 0; w0 < pf16_jobs_buf.size(); w0 += 256u) {
+            const int nj = static_cast<int>(std::min<size_t>(256u, pf16_jobs_buf.size() - w0));
+            std::memcpy(s.pf_i4_jobs_host, pf16_jobs_buf.data() + w0, static_cast<size_t>(nj) * sizeof(Hy41Int4PrefillJob));
             q.memcpy(s.pf_i4_jobs_dev, s.pf_i4_jobs_host, static_cast<size_t>(nj) * sizeof(Hy41Int4PrefillJob));
             k_hy41_moe_int4_soa16_prefill_xmx(
                 q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
                 s.lat_in, s.pf_i4_jobs_dev, cfg.swiglu_limit,
                 s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/(w0 == 0));
-            if (w0 + static_cast<size_t>(nj) < pf16_jobs.size()) q.wait();
+            if (w0 + static_cast<size_t>(nj) < pf16_jobs_buf.size()) q.wait();
           }
         }
         continue;
@@ -1241,13 +1293,13 @@ struct Model::Impl {
         const int slot = lw.local_to_slot[static_cast<size_t>(loc_e)];
         if (slot >= lw.hot_experts) continue;
         const int g_e = lw.e_begin + loc_e;
-        const auto &toks = e_toks[static_cast<size_t>(g_e)];
-        if (toks.empty()) continue;
-        const auto &wts = e_wts[static_cast<size_t>(g_e)];
-        const int nt = static_cast<int>(toks.size());
+        const int nt = e_cnt[g_e];
+        if (nt <= 0) continue;
+        const int32_t *toks = e_tok_flat + e_off[g_e];
+        const float *wts = e_wt_flat + e_off[g_e];
         if (allow_xmx && nt >= 8 && nt <= 512 && pf_flat_n + nt <= rows * cfg.topk) {
-          std::memcpy(s.pf_tok_pos_h + pf_flat_n, toks.data(), static_cast<size_t>(nt) * 4);
-          std::memcpy(s.pf_tok_w_h + pf_flat_n, wts.data(), static_cast<size_t>(nt) * 4);
+          std::memcpy(s.pf_tok_pos_h + pf_flat_n, toks, static_cast<size_t>(nt) * 4);
+          std::memcpy(s.pf_tok_w_h + pf_flat_n, wts, static_cast<size_t>(nt) * 4);
           xmx_spans.push_back({slot, pf_flat_n, nt});
           pf_flat_n += nt;
           continue;
@@ -1261,8 +1313,8 @@ struct Model::Impl {
           jb.dn_scale = lw.dn_scale_dev + static_cast<size_t>(slot) * dn_sc_e;
           jb.n_tok = cnt;
           for (int j = 0; j < cnt; ++j) {
-            jb.tok_pos[j] = toks[static_cast<size_t>(off + j)];
-            jb.tok_w[j] = wts[static_cast<size_t>(off + j)];
+            jb.tok_pos[j] = toks[off + j];
+            jb.tok_w[j] = wts[off + j];
           }
           gpu_jobs.push_back(jb);
         }
@@ -1317,13 +1369,13 @@ struct Model::Impl {
           const int slot = lw.local_to_slot[static_cast<size_t>(loc_e)];
           if (slot < lw.hot_experts) continue;
           const int g_e = lw.e_begin + loc_e;
-          const auto &toks = e_toks[static_cast<size_t>(g_e)];
-          if (toks.empty()) continue;
-          const auto &wts = e_wts[static_cast<size_t>(g_e)];
-          const int nt = static_cast<int>(toks.size());
+          const int nt = e_cnt[g_e];
+          if (nt <= 0) continue;
+          const int32_t *toks = e_tok_flat + e_off[g_e];
+          const float *wts = e_wt_flat + e_off[g_e];
           const int ce = slot - lw.hot_experts;
-          q.memcpy(s.e_tok_pos, toks.data(), static_cast<size_t>(nt) * 4);
-          q.memcpy(s.e_tok_w, wts.data(), static_cast<size_t>(nt) * 4);
+          q.memcpy(s.e_tok_pos, toks, static_cast<size_t>(nt) * 4);
+          q.memcpy(s.e_tok_w, wts, static_cast<size_t>(nt) * 4);
           q.memcpy(wcard.bounce_gu_packed, lw.gu_packed_host + static_cast<size_t>(ce) * gu_pk_e, gu_pk_e * 4);
           q.memcpy(wcard.bounce_gu_scale, lw.gu_scale_host + static_cast<size_t>(ce) * gu_sc_e, gu_sc_e * 2);
           q.memcpy(wcard.bounce_dn_packed, lw.dn_packed_host + static_cast<size_t>(ce) * dn_pk_e, dn_pk_e * 4);
@@ -1345,7 +1397,9 @@ struct Model::Impl {
       qs[0]->memcpy(cs[0].cpu_lat_out_dev, cs[0].cpu_lat_out_host, n_lat * 4);
       k_add_f32_into_f32(*qs[0], static_cast<int>(n_lat), cs[0].cpu_lat_out_dev, cs[0].lat_out_f32);
     }
+    return all_direct_bf16;
   }
+
 
   // Modular GPU enqueue blocks (shared identically by direct execution AND SYCL command_graph recording!)
   struct NextIhcSpec {
@@ -1420,6 +1474,14 @@ struct Model::Impl {
     const float rope_theta = is_swa ? cfg.swa_rope_theta : cfg.dsa_rope_theta;
     const int cache_slot = is_swa ? cfg.swa_slot(lid) : cfg.dsa_slot(lid);
     const int dslot = dfly21 ? dfly_layer_slot(lid) : -1;
+    const bool pfp = pf_prof.enabled && (rows > 16);
+    auto pf_now = []() {
+      return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    auto pf_sync = [&]() {
+      if (pfp) for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->wait();
+    };
+    double t_p0 = pfp ? (pf_sync(), pf_now()) : 0.0;
     for (int rank = 0; rank < tp; ++rank) {
       auto &q = *qs[static_cast<size_t>(rank)];
       auto &s = cs[static_cast<size_t>(rank)];
@@ -1434,6 +1496,7 @@ struct Model::Impl {
         k_ihc_pre_rmsnorm(q, rows, H, s.streams, lw.hc_attn_fn, lw.hc_attn_base, lw.hc_attn_scale,
                           cfg.hc_magnitude, cfg.hc_eps, cfg.rms_eps, lw.input_ln, s.hc_post, s.h_norm, s.ihc_part);
       }
+      if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.ihc_ms += t1 - t_p0; t_p0 = t1; }
 
       // Fused [linear_gate ; q_a_proj ; kv_a_proj (; idx_wk on DSA)] -> 1 launch instead of 4!
       const bool has_idx = !is_swa && lw.has_indexer && use_sparse_indexer && !s.idx_group_keys.empty();
@@ -1474,8 +1537,10 @@ struct Model::Impl {
           (!is_swa && opt.kv_mode == 1) ? s.dsa_kv_i4[static_cast<size_t>(cache_slot)] : nullptr,
           (!is_swa && opt.kv_mode == 1) ? s.dsa_kv_i4_s[static_cast<size_t>(cache_slot)] : nullptr,
           dfly_tap, is_tree ? s.d_rope_pos : nullptr);
+      if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.absorb_kv_ms += t1 - t_p0; t_p0 = t1; }
 
       lin(q, s, rows, nh * cfg.qk_head_dim(), cfg.q_lora_rank, qa_ptr, lw.q_b_proj, nullptr, s.q_full);
+      if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.qkv_qb_ms += t1 - t_p0; t_p0 = t1; }
       // Fused GLM RoPE + Q8_G32 VNNI-2 XMX MLA Q-absorption (uses true depth rope_pos for ZE tree!)
       if (lw.kv_b_uk_i8) {
         k_mla_absorb_q_q8(q, rows, nh, s.q_full, lw.kv_b_uk_i8, lw.kv_b_uk_sc, s.q_abs, rope_pos_ptr, rope_theta);
@@ -1511,12 +1576,12 @@ struct Model::Impl {
         }
       }
 
+      if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.idx_ms += t1 - t_p0; t_p0 = t1; }
       const bool fuse_merge_projv =
           use_fuse_mla_merge && (rows <= 8) && (cfg.kv_lora_rank == 512) && (cfg.qk_rope_head_dim == 64) &&
           (lw.kv_b_uv_i8 != nullptr) && (use_dec_attn_xmx || is_tree) &&
           (s.mla_split_acc != nullptr) && (s.mla_split_ml != nullptr);
       const int mla_n_splits = (rows == 1) ? 16 : ((rows <= 4) ? 8 : 4);
-
       k_mla_attend_latent_sinks(
           q, rows, nh, cfg.kv_lora_rank, cfg.qk_rope_head_dim, s.q_abs, lw.sinks,
           s.d_slots, s.d_pos, is_swa, cfg.sliding_window, swa_ring_cap, opt.max_ctx, opt.kv_mode,
@@ -1531,6 +1596,7 @@ struct Model::Impl {
           is_tree ? s.d_rope_pos : nullptr,
           tmask_ptr,
           /*skip_merge=*/fuse_merge_projv);
+      if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.mla_ms += t1 - t_p0; t_p0 = t1; }
       if (lw.kv_b_uv_i8) {
         if (fuse_merge_projv) {
           k_mla_project_v_and_gate_q8(q, rows, nh, s.o_lat, lw.kv_b_uv_i8, lw.kv_b_uv_sc, gate_ptr, s.o_gated,
@@ -1543,7 +1609,9 @@ struct Model::Impl {
                                  s.o_lat, lw.kv_b_proj, gate_ptr, s.o_gated, s.mlp_gate, s.mlp_up);
       }
       lin(q, s, rows, H, nh * cfg.v_head_dim, s.o_gated, lw.o_proj, nullptr, s.attn_out);
+      if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.projv_o_ms += t1 - t_p0; t_p0 = t1; }
     }
+    if (pfp) pf_sync();
   }
 
   bool enqueue_attn_ar_res(int lid, int rows, const NextIhcSpec *next_spec = nullptr) {
@@ -1570,8 +1638,9 @@ struct Model::Impl {
     return allreduce_rmsnorm_ihc(rows, H, &CardScratch::mlp_out, 0, /*norm_kind=*/1, 1, next_spec);
   }
 
-  void enqueue_moe_pre(int lid, int rows, bool route_all_ranks, bool ihc_pre_done = false) {
+  sycl::event enqueue_moe_pre(int lid, int rows, bool route_all_ranks, bool copy_route_d2h = false, bool ihc_pre_done = false) {
     const int H = cfg.hidden;
+    sycl::event ev_route_d2h;
     for (int rank = 0; rank < tp; ++rank) {
       auto &q = *qs[static_cast<size_t>(rank)];
       auto &s = cs[static_cast<size_t>(rank)];
@@ -1586,6 +1655,10 @@ struct Model::Impl {
         lin(q, s, rows, cfg.n_routed_experts, H, s.h_norm, lw.router_w, nullptr, nullptr, s.router_lg);
         k_moe_route_sigmoid(q, rows, cfg.n_routed_experts, cfg.topk, s.router_lg, lw.router_bias,
                             cfg.norm_topk_prob, cfg.routed_scaling_factor, s.topk_idx, s.topk_w);
+        if (copy_route_d2h && rank == 0) {
+          q.memcpy(s.idx_host, s.topk_idx, static_cast<size_t>(rows * cfg.topk) * 4);
+          ev_route_d2h = q.memcpy(s.w_host, s.topk_w, static_cast<size_t>(rows * cfg.topk) * 4);
+        }
       }
       lin(q, s, rows, cfg.moe_hidden + 2 * si, H, s.h_norm, lw.moe_in_proj, nullptr, s.moe_in_out);
       if (rows == 1) {
@@ -1597,6 +1670,7 @@ struct Model::Impl {
                                  post_stride, cfg.moe_hidden);
       }
     }
+    return ev_route_d2h;
   }
 
   // Single-GEMV fused [routed_up_proj | shared_down] + fused WIRE_I8 AR+RMSNorm+iHC (+ optional NEXT iHC pre!)
@@ -1860,7 +1934,7 @@ struct Model::Impl {
           enqueue_attn_compute(lid, rows);
           const NextIhcSpec mlp_next{lid, /*is_mlp=*/true};
           const bool mlp_done = enqueue_attn_ar_res(lid, rows, &mlp_next);
-          enqueue_moe_pre(lid, rows, /*route_all_ranks=*/false, mlp_done);
+          enqueue_moe_pre(lid, rows, /*route_all_ranks=*/false, /*copy_route_d2h=*/false, mlp_done);
         });
         hg.post[static_cast<size_t>(lid)] = rec_all([&]() {
           enqueue_moe_post(lid, rows);
@@ -1893,6 +1967,9 @@ struct Model::Impl {
                                   ") exceeds allocated scratch capacity (" + std::to_string(mr_limit) + ")");
     }
     const bool do_prof = prof.enabled && (rows <= kMaxP2pRows);
+    const bool do_pfp = pf_prof.enabled && (rows > 16);
+    if (do_pfp) pf_prof.reset();
+    const double pfp_t0 = do_pfp ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count() : 0.0;
     auto now_ms = []() {
       return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
     };
@@ -2123,19 +2200,38 @@ struct Model::Impl {
           q0.memcpy(s0.idx_host, s0.topk_idx, static_cast<size_t>(rows * cfg.topk) * 4);
           q0.memcpy(s0.w_host, s0.topk_w, static_cast<size_t>(rows * cfg.topk) * 4);
           q0.wait();
-          std::vector<std::vector<int32_t>> e_toks(static_cast<size_t>(cfg.n_routed_experts));
-          std::vector<std::vector<float>> e_wts(static_cast<size_t>(cfg.n_routed_experts));
+          const int n_exp = cfg.n_routed_experts;
+          const int total_pairs = rows * cfg.topk;
+          pf_e_cnt.assign(static_cast<size_t>(n_exp), 0);
+          for (int i = 0; i < total_pairs; ++i) {
+            const int e = s0.idx_host[i];
+            if (e >= 0 && e < n_exp) ++pf_e_cnt[static_cast<size_t>(e)];
+          }
+          pf_e_off.resize(static_cast<size_t>(n_exp + 1));
+          pf_e_cur.resize(static_cast<size_t>(n_exp));
+          int acc_off = 0;
+          for (int e = 0; e < n_exp; ++e) {
+            pf_e_off[static_cast<size_t>(e)] = acc_off;
+            pf_e_cur[static_cast<size_t>(e)] = acc_off;
+            acc_off += pf_e_cnt[static_cast<size_t>(e)];
+          }
+          pf_e_off[static_cast<size_t>(n_exp)] = acc_off;
+          if (static_cast<int>(pf_e_toks.size()) < acc_off) {
+            pf_e_toks.resize(static_cast<size_t>(acc_off));
+            pf_e_wts.resize(static_cast<size_t>(acc_off));
+          }
           for (int r = 0; r < rows; ++r) {
             for (int k = 0; k < cfg.topk; ++k) {
-              const int e = s0.idx_host[r * cfg.topk + k];
-              const float w = s0.w_host[r * cfg.topk + k];
-              if (e >= 0 && e < cfg.n_routed_experts) {
-                e_toks[static_cast<size_t>(e)].push_back(r);
-                e_wts[static_cast<size_t>(e)].push_back(w);
+              const int idx_p = r * cfg.topk + k;
+              const int e = s0.idx_host[idx_p];
+              if (e >= 0 && e < n_exp) {
+                const int dst_p = pf_e_cur[static_cast<size_t>(e)]++;
+                pf_e_toks[static_cast<size_t>(dst_p)] = r;
+                pf_e_wts[static_cast<size_t>(dst_p)] = s0.w_host[idx_p];
               }
             }
           }
-          run_moe_experts(lid, rows, e_toks, e_wts);
+          run_moe_experts(lid, rows, pf_e_off.data(), pf_e_cnt.data(), pf_e_toks.data(), pf_e_wts.data());
           for (int r = 0; r < tp; ++r) {
             qs[static_cast<size_t>(r)]->ext_oneapi_graph(hg->post[static_cast<size_t>(lid)][static_cast<size_t>(r)]);
           }
@@ -2173,9 +2269,11 @@ struct Model::Impl {
         const double ta1 = do_prof ? now_ms() : 0.0;
         if (do_prof) prof.attn_ms += ta1 - ta0;
 
+        const double pfar0 = do_pfp ? now_ms() : 0.0;
         const bool mlp_pre_done = enqueue_attn_ar_res(lid, rows, &mlp_next);
-        sync_if_prof();
+        if (do_prof || do_pfp) for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->wait();
         if (do_prof) prof.attn_ar_ms += now_ms() - ta1;
+        if (do_pfp) pf_prof.attn_ar_ms += now_ms() - pfar0;
 
         const double tm0 = do_prof ? now_ms() : 0.0;
         if (!cfg.is_moe_layer(lid)) {
@@ -2197,34 +2295,58 @@ struct Model::Impl {
           sync_if_prof();
           if (do_prof) prof.moe_ar_ms += now_ms() - tm2;
         } else {
-          enqueue_moe_pre(lid, rows, /*route_all_ranks=*/false, mlp_pre_done);
-          q0.memcpy(s0.idx_host, s0.topk_idx, static_cast<size_t>(rows * cfg.topk) * 4);
-          q0.memcpy(s0.w_host, s0.topk_w, static_cast<size_t>(rows * cfg.topk) * 4);
-          q0.wait();
-          const double tm1 = do_prof ? now_ms() : 0.0;
+          const double pm0 = do_pfp ? now_ms() : 0.0;
+          sycl::event ev_rt = enqueue_moe_pre(lid, rows, /*route_all_ranks=*/false, /*copy_route_d2h=*/true, mlp_pre_done);
+          // Wait ONLY on router D2H event while moe_in_proj + shared_experts execute asynchronously on ALL GPUs!
+          ev_rt.wait();
+          const double tm1 = (do_prof || do_pfp) ? now_ms() : 0.0;
           if (do_prof) prof.moe_route_ms += tm1 - tm0;
 
-          std::vector<std::vector<int32_t>> e_toks(static_cast<size_t>(cfg.n_routed_experts));
-          std::vector<std::vector<float>> e_wts(static_cast<size_t>(cfg.n_routed_experts));
+          const int n_exp = cfg.n_routed_experts;
+          const int total_pairs = rows * cfg.topk;
+          pf_e_cnt.assign(static_cast<size_t>(n_exp), 0);
+          for (int i = 0; i < total_pairs; ++i) {
+            const int e = s0.idx_host[i];
+            if (e >= 0 && e < n_exp) ++pf_e_cnt[static_cast<size_t>(e)];
+          }
+          pf_e_off.resize(static_cast<size_t>(n_exp + 1));
+          pf_e_cur.resize(static_cast<size_t>(n_exp));
+          int acc_off = 0;
+          for (int e = 0; e < n_exp; ++e) {
+            pf_e_off[static_cast<size_t>(e)] = acc_off;
+            pf_e_cur[static_cast<size_t>(e)] = acc_off;
+            acc_off += pf_e_cnt[static_cast<size_t>(e)];
+          }
+          pf_e_off[static_cast<size_t>(n_exp)] = acc_off;
+          if (static_cast<int>(pf_e_toks.size()) < acc_off) {
+            pf_e_toks.resize(static_cast<size_t>(acc_off));
+            pf_e_wts.resize(static_cast<size_t>(acc_off));
+          }
           for (int r = 0; r < rows; ++r) {
             for (int k = 0; k < cfg.topk; ++k) {
-              const int e = s0.idx_host[r * cfg.topk + k];
-              const float w = s0.w_host[r * cfg.topk + k];
-              if (e >= 0 && e < cfg.n_routed_experts) {
-                e_toks[static_cast<size_t>(e)].push_back(r);
-                e_wts[static_cast<size_t>(e)].push_back(w);
+              const int idx_p = r * cfg.topk + k;
+              const int e = s0.idx_host[idx_p];
+              if (e >= 0 && e < n_exp) {
+                const int dst_p = pf_e_cur[static_cast<size_t>(e)]++;
+                pf_e_toks[static_cast<size_t>(dst_p)] = r;
+                pf_e_wts[static_cast<size_t>(dst_p)] = s0.w_host[idx_p];
               }
             }
           }
-          run_moe_experts(lid, rows, e_toks, e_wts);
-          sync_if_prof();
-          const double tm2 = do_prof ? now_ms() : 0.0;
+          if (do_pfp) pf_prof.moe_route_ms += now_ms() - pm0;
+          const double pm1 = do_pfp ? now_ms() : 0.0;
+          const bool direct_bf16 = run_moe_experts(lid, rows, pf_e_off.data(), pf_e_cnt.data(),
+                                                   pf_e_toks.data(), pf_e_wts.data());
+          if (do_prof || do_pfp) for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->wait();
+          const double tm2 = (do_prof || do_pfp) ? now_ms() : 0.0;
           if (do_prof) prof.moe_exec_ms += tm2 - tm1;
+          if (do_pfp) pf_prof.moe_exec_ms += tm2 - pm1;
 
-          next_attn_pre_done = enqueue_moe_post(lid, rows, /*lat_already_in_post=*/false,
+          next_attn_pre_done = enqueue_moe_post(lid, rows, /*lat_already_in_post=*/direct_bf16,
                                                 can_fuse_next_attn ? &attn_next : nullptr);
-          sync_if_prof();
+          if (do_prof || do_pfp) for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->wait();
           if (do_prof) prof.moe_ar_ms += now_ms() - tm2;
+          if (do_pfp) pf_prof.moe_post_ms += now_ms() - tm2;
         }
 
         if (lid == 0 || lid == 1 || lid == 2 || lid == 5 || lid == 11 || lid == 21 || lid == 31 || lid == cfg.layers - 1) {
@@ -2296,6 +2418,15 @@ struct Model::Impl {
       }
     } else {
       q0.wait();
+    }
+    if (do_pfp) {
+      const double tot_ms = now_ms() - pfp_t0;
+      std::fprintf(stderr,
+                   "hy41-pf-prof (rows=%d pos=%d bcs=%d): total=%.1f ms (%.0f tok/s) | ihc=%.1f qkv_qb=%.1f abs_kv=%.1f idx=%.1f mla=%.1f projv_o=%.1f attn_ar=%.1f moe_rt=%.1f moe_ex=%.1f moe_post_ar=%.1f\n",
+                   rows, max_pos_batch, bulk_bcs_on_ ? 1 : 0, tot_ms, rows / std::max(tot_ms * 1e-3, 1e-6),
+                   pf_prof.ihc_ms, pf_prof.qkv_qb_ms, pf_prof.absorb_kv_ms, pf_prof.idx_ms,
+                   pf_prof.mla_ms, pf_prof.projv_o_ms, pf_prof.attn_ar_ms,
+                   pf_prof.moe_route_ms, pf_prof.moe_exec_ms, pf_prof.moe_post_ms);
     }
 
     if (dfly21 && dfly21->stats().cpu_mode) {

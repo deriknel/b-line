@@ -35,13 +35,13 @@ inline std::string thinking_lower_trim(const std::string &s) {
 }
 
 inline bool thinking_effort_off(const std::string &e) {
-  return e == "none" || e == "off" || e == "false" || e == "0" || e == "disabled";
+  return e == "none" || e == "off" || e == "no_think" || e == "false" || e == "0" || e == "disabled";
 }
 
 // "off" counts too - Qwen4's own name for no thinking ({"reasoning":{"effort":"off"}} was ignored,
 // so the request ran with thinking on).
 inline bool thinking_alias_effort_ok(const std::string &e) {
-  return e == "none" || e == "off" || e == "minimal" || e == "low" || e == "medium" || e == "high" || e == "xhigh" || e == "max" || e == "ultra";
+  return e == "none" || e == "off" || e == "no_think" || e == "minimal" || e == "low" || e == "medium" || e == "high" || e == "xhigh" || e == "max" || e == "ultra";
 }
 
 // "minimal=512,low=512,...,default=8192". false + err on a malformed entry.

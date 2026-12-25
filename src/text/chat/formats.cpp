@@ -276,11 +276,52 @@ class Qwen3Chat final : public text::ChatFormat {
     }
     return render_template_qwen38(msgs, have_tools ? &tl : nullptr, opt, out, err);
   }
+  static const Value *hy41_effort_alias(const Value *e, Value &store) {
+    if (!e || e->is_null()) return e;
+    if (e->is_bool()) {
+      store = Value::string(e->b ? "high" : "no_think");
+      return &store;
+    }
+    if (e->is_number()) {
+      store = Value::string(e->num == 0 ? "no_think" : "high");
+      return &store;
+    }
+    if (e->is_string()) {
+      if (e->str == "no_think" || e->str == "none" || e->str == "off" || e->str == "false" || e->str == "0" ||
+          e->str == "disabled") {
+        store = Value::string("no_think");
+        return &store;
+      }
+      if (e->str == "high" || e->str == "low" || e->str == "medium" || e->str == "minimal" || e->str == "xhigh" ||
+          e->str == "max" || e->str == "ultra") {
+        store = Value::string("high");
+        return &store;
+      }
+    }
+    return e;
+  }
   const Value *effort_alias(const Value *e, Value &store) const override {
-    return tpl_ == ChatTemplate::qwen4 ? qwen4_effort_alias(e, store) : e;
+    if (tpl_ == ChatTemplate::qwen4) return qwen4_effort_alias(e, store);
+    if (tpl_ == ChatTemplate::hy41) return hy41_effort_alias(e, store);
+    return e;
   }
   const Value *effort_for(const text::ChatOptions &opt, Value &store) const override {
-    return tpl_ == ChatTemplate::qwen4 ? qwen4_effort_for(opt, store) : opt.reasoning_effort;
+    if (tpl_ == ChatTemplate::qwen4) return qwen4_effort_for(opt, store);
+    if (tpl_ == ChatTemplate::hy41) {
+      if (opt.enable_thinking == text::Flag::no) {
+        store = Value::string("no_think");
+        return &store;
+      }
+      if (opt.reasoning_effort && !opt.reasoning_effort->is_null()) {
+        return hy41_effort_alias(opt.reasoning_effort, store);
+      }
+      if (opt.enable_thinking == text::Flag::yes) {
+        store = Value::string("high");
+        return &store;
+      }
+      return nullptr;
+    }
+    return opt.reasoning_effort;
   }
 
   // chat_template_kwargs.get("enable_thinking", True) under Python truthiness: an explicit null
@@ -319,11 +360,13 @@ class Qwen3Chat final : public text::ChatFormat {
   std::vector<std::string_view> reasoning_efforts() const override {
     if (tpl_ == ChatTemplate::qwen4) return {"off", "low", "high", "xhigh"};
     if (tpl_ == ChatTemplate::qwen38) return {"off", "low", "medium", "xhigh"};
+    if (tpl_ == ChatTemplate::hy41) return {"no_think", "high"};
     return {};
   }
   std::string_view default_reasoning_effort() const override {
     if (tpl_ == ChatTemplate::qwen4) return "high";
     if (tpl_ == ChatTemplate::qwen38) return "xhigh";
+    if (tpl_ == ChatTemplate::hy41) return "high";
     return {};
   }
 
