@@ -3002,6 +3002,7 @@ void k_idx_score_and_select(
       h.depends_on(ev_sc);
       sycl::local_accessor<uint32_t, 1> hist(sycl::range<1>(2048), h);
       sycl::local_accessor<uint32_t, 1> meta(sycl::range<1>(8), h);
+      sycl::local_accessor<int32_t, 1> sel(sycl::range<1>(512), h);  // the picked groups, sorted before they are written
       h.parallel_for(
           sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(qt) * kWg), sycl::range<1>(kWg)),
           [=](sycl::nd_item<1> it) {
@@ -3022,6 +3023,7 @@ void k_idx_score_and_select(
             };
 
             for (int i = tid; i < 2048; i += kWg) hist[i] = 0u;
+            for (int i = tid; i < 512; i += kWg) sel[i] = INT32_MAX;
             if (tid < 8) meta[tid] = 0u;
             sycl::group_barrier(it.get_group());
 
@@ -3064,12 +3066,7 @@ void k_idx_score_and_select(
                                  sycl::access::address_space::local_space>
                     cur(meta[2]);
                 const uint32_t idx = cur.fetch_add(1u);
-                if (idx < 511u) {
-                  out_row[idx * 4u + 0] = g * 4 + 0;
-                  out_row[idx * 4u + 1] = g * 4 + 1;
-                  out_row[idx * 4u + 2] = g * 4 + 2;
-                  out_row[idx * 4u + 3] = g * 4 + 3;
-                }
+                if (idx < 511u) sel[idx] = g;
               } else if (b1 == cut1) {
                 const uint32_t b2 = (u >> 10) & 2047u;
                 sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
@@ -3104,12 +3101,7 @@ void k_idx_score_and_select(
                                  sycl::access::address_space::local_space>
                     cur(meta[2]);
                 const uint32_t idx = cur.fetch_add(1u);
-                if (idx < 511u) {
-                  out_row[idx * 4u + 0] = g * 4 + 0;
-                  out_row[idx * 4u + 1] = g * 4 + 1;
-                  out_row[idx * 4u + 2] = g * 4 + 2;
-                  out_row[idx * 4u + 3] = g * 4 + 3;
-                }
+                if (idx < 511u) sel[idx] = g;
               }
             }
             sycl::group_barrier(it.get_group());
@@ -3120,20 +3112,28 @@ void k_idx_score_and_select(
               for (int g = 0; g < own_group && cur < 511u; ++g) {
                 const uint32_t u = f32_to_ord(sc_row[g]);
                 if ((u >> 21) == cut1 && ((u >> 10) & 2047u) == cut2) {
-                  out_row[cur * 4u + 0] = g * 4 + 0;
-                  out_row[cur * 4u + 1] = g * 4 + 1;
-                  out_row[cur * 4u + 2] = g * 4 + 2;
-                  out_row[cur * 4u + 3] = g * 4 + 3;
-                  ++cur;
+                  sel[cur++] = g;
                 }
               }
-              while (cur < 511u) {
-                out_row[cur * 4u + 0] = -1;
-                out_row[cur * 4u + 1] = -1;
-                out_row[cur * 4u + 2] = -1;
-                out_row[cur * 4u + 3] = -1;
-                ++cur;
+            }
+            sycl::group_barrier(it.get_group());
+
+            // The threads above append in the order they get there, and attention sums in that order: sort (bitonic, 512 keys),
+            // so the same prompt gives the same bits every time.
+            for (int k = 2; k <= 512; k <<= 1) {
+              for (int j = k >> 1; j > 0; j >>= 1) {
+                const int lo = ((tid & ~(j - 1)) << 1) | (tid & (j - 1));
+                const int32_t a = sel[lo], b = sel[lo | j];
+                if ((a > b) == ((lo & k) == 0)) {
+                  sel[lo] = b;
+                  sel[lo | j] = a;
+                }
+                sycl::group_barrier(it.get_group());
               }
+            }
+            for (int i = tid; i < 511; i += kWg) {
+              const int32_t g = sel[i];
+              for (int u = 0; u < 4; ++u) out_row[i * 4 + u] = (g == INT32_MAX) ? -1 : g * 4 + u;
             }
             // Unconditionally include causal tokens of query own group in slots 2044..2047
             if (tid < 4) {
