@@ -101,8 +101,10 @@ const char *kAdded[] = {"<|im_end|>", "<|endoftext|>", "<think>", "</think>", "<
 constexpr int kVocab = 256 + 11;
 
 // think_special: <think>, </think>, <tool_call> and </tool_call> are special tokens, as in a qwen4 checkpoint.
-std::string write_tokenizer_dir(bool think_special = false) {
-  const auto dir = std::filesystem::temp_directory_path() / ("xen-test-server-" + std::to_string(::getpid()) + (think_special ? "-special" : ""));
+// header: the token that opens a message, in <|im_start|>'s place (Muse-Glimmer: <|start|>).
+std::string write_tokenizer_dir(bool think_special = false, const std::string &header = "<|im_start|>") {
+  const auto dir = std::filesystem::temp_directory_path() / ("xen-test-server-" + std::to_string(::getpid()) + (think_special ? "-special" : "") +
+                                                             (header == "<|im_start|>" ? "" : "-header"));
   std::filesystem::create_directories(dir);
   std::string v = "{";
   for (int b = 0; b < 256; ++b) {
@@ -115,7 +117,7 @@ std::string write_tokenizer_dir(bool think_special = false) {
   for (int i = 0; i < static_cast<int>(std::size(kAdded)); ++i) {
     if (i) added += ",";
     added += "{\"id\":" + std::to_string(256 + i) + ",\"content\":";
-    json::write_string(kAdded[i], added);
+    json::write_string(std::string_view(kAdded[i]) == "<|im_start|>" ? header : std::string(kAdded[i]), added);
     added += std::string(",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":") +
              (i < 2 || i >= 6 || think_special ? "true" : "false") + "}";
   }
@@ -5751,6 +5753,58 @@ void test_prefix_mark(const std::string &tokdir) {
                  "), a completion has none");
 }
 
+// The same for Muse-Glimmer, whose messages open with <|start|> (no <|im_start|> or <|assistant|> in its vocabulary): without
+// a mark no snapshot is cut at the turn's end, and a conversation of images is read again from the last call boundary that
+// happened to fall between two images.
+void test_prefix_mark_muse() {
+  const std::string dir = write_tokenizer_dir(false, "<|start|>");
+  std::ofstream(dir + "/chat_template.jinja")
+      << "{%- for m in messages -%}{{- '<|start|>' ~ m.role ~ (' to=user' if m.role == 'assistant' else '') ~ '<|message|>' ~ m.content ~ '<|eot|>' -}}{%- endfor -%}"
+         "{%- if add_generation_prompt -%}{{- '<|start|>assistant' -}}{%- endif -%}";
+  text::Tokenizer tok;
+  std::string err, note;
+  const bool loaded = tok.load(dir, err);
+  const auto chat = text::open_chat_format("muse", dir, "jinja", &note);
+  const int32_t start = loaded ? tok.token_id("<|start|>") : -1;
+  expect(loaded && chat && start >= 0 && tok.token_id("<|im_start|>") < 0 && tok.token_id("<|assistant|>") < 0,
+         "server: a tokenizer with Muse's message header loads (" + err + note + ")");
+  if (!loaded || !chat) return;
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 4096;
+  sc.script = tok.encode("The answer is 4.");
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.slots = 2;
+  core::StubEngine stub(sc);
+  RecEngine rec(stub);
+  Running r;
+  start_server(r, rec, tok, chat.get(), 0, {}, 2);
+  const std::string turn1 = "{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"2+2?\"}";
+  int st1 = 0, st2 = 0;
+  post(r.base + "/v1/chat/completions", "{\"messages\":[" + turn1 + "],\"max_tokens\":4}", &st1);
+  post(r.base + "/v1/chat/completions",
+       "{\"messages\":[" + turn1 + ",{\"role\":\"assistant\",\"content\":\"4\"},{\"role\":\"user\",\"content\":\"and 3+3?\"}],\"max_tokens\":4}", &st2);
+  std::vector<std::pair<std::vector<int32_t>, int32_t>> got;
+  {
+    std::lock_guard<std::mutex> lk(rec.mu);
+    got = rec.got;
+  }
+  bool ok = st1 == 200 && st2 == 200 && got.size() == 2;
+  for (size_t k = 0; ok && k < got.size(); ++k) {
+    int32_t want = -1;
+    for (size_t i = 0; i < got[k].first.size(); ++i)
+      if (got[k].first[i] == start) want = static_cast<int32_t>(i);
+    ok = want > 0 && got[k].second == want;
+  }
+  // what the mark is for: the next turn's prompt repeats everything before it
+  ok = ok && got[1].first.size() > static_cast<size_t>(got[0].second) &&
+       std::equal(got[0].first.begin(), got[0].first.begin() + got[0].second, got[1].first.begin());
+  expect(ok, "server: a Muse chat request's prefix mark is its last <|start|>, and the next turn repeats the prompt up to it (marks " +
+                 (got.empty() ? std::string("none") : std::to_string(got[0].second)) + " / " + (got.size() < 2 ? std::string("none") : std::to_string(got[1].second)) +
+                 "; status " + std::to_string(st1) + " / " + std::to_string(st2) + ")");
+}
+
 // The server must hand the engine reasoning_open = true for a thinking chat request (text or image), false for
 // enable_thinking:false and for /v1/completions. parse_sampling() starts from the model defaults, so a flag set before it was lost.
 void test_reasoning_wiring(const std::string &tokdir) {
@@ -7745,6 +7799,7 @@ int main() {
   test_server(dir);
   test_health_readiness(dir);
   test_prefix_mark(dir);
+  test_prefix_mark_muse();
   test_context_error(dir);
   test_output_token_limit(dir);
   test_reasoning_wiring(dir);

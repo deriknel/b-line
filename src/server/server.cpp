@@ -488,6 +488,7 @@ struct Server::Impl final : core::EventSink {
     if (think_end < 0) think_end = tok.token_id("</think:opensource>");  // Hy4.1
     im_start = tok.token_id("<|im_start|>");
     if (im_start < 0) im_start = tok.token_id("<|assistant|>");  // role-marker templates (flint): the generation prompt's header
+    if (im_start < 0) im_start = tok.token_id("<|start|>");  // Muse-Glimmer: "<|start|>assistant"
     if (cfg.idle_touch_ms > 0) touch_prompt = tok.encode("The capital of France is");
   }
 
@@ -498,7 +499,7 @@ struct Server::Impl final : core::EventSink {
   std::unordered_map<std::string, std::shared_ptr<const core::ConstraintSpec>> specs;
   std::unordered_map<std::string, std::string> spec_errs;
   int32_t think_end = -1;
-  int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>) = the prefix cache's mark
+  int32_t im_start = -1;  // a chat prompt's last message header (<|im_start|>, flint: <|assistant|>, muse: <|start|>) = the prefix cache's mark
   core::Histogram prepare_hist;  // loop thread only
 
   // cvocab, specs, spec_errs and spec_inflight: the prepare threads share them. A compile runs outside the lock; a
