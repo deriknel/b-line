@@ -245,10 +245,73 @@ void test_real_nvme_parity() {
 
 }  // namespace
 
+void test_real_nvme_l64_l71_and_head_parity() {
+  const std::string src_dir = "/mnt/kvssd/ling-3.3-flash/src-fp8";
+  const std::string golden_dir = "/mnt/kvssd/bline-ling33-p1/tools_p1/golden_l64_l71";
+  if (!std::filesystem::exists(src_dir + "/config.json") || !std::filesystem::exists(golden_dir + "/meta.json")) {
+    std::printf("ling33-host: skipping real-weight L64..L71 + lm_head parity (fixtures absent)\n");
+    return;
+  }
+
+  auto mc = model::ModelConfig::load(src_dir);
+  auto cfg = Config::parse(mc);
+  // Full 53/53 shard checkpoint open WITH cross_check_index=true!
+  auto ck = model::Checkpoint::open(src_dir, /*cross_check_index=*/true);
+  check(ck.shards().size() == 53, "full 53/53 shards opened with cross_check_index=true");
+
+  json::Value meta;
+  check(json::parse(model::read_text_file(golden_dir + "/meta.json"), meta), "parse L64..L71 meta.json");
+  const int T = static_cast<int>(meta.get("ids")->arr.size());
+
+  std::vector<float> h = load_npy_f32(golden_dir + "/h_in_L64.npy");
+  check(static_cast<int>(h.size()) == T * cfg.hidden, "h_in_L64 shape");
+
+  for (int l = 64; l < 72; ++l) {
+    auto tr = run_decoder_layer_cpu(ck, cfg, l, h.data(), T, 16);
+    auto g_out = load_npy_f32(golden_dir + "/h_out_L" + std::to_string(l) + ".npy");
+    const double cos_out = cosine_sim(tr.out, g_out);
+    const float mad_out = max_abs_diff(tr.out, g_out);
+    std::printf("  [parity L%d lim=%.1f] out: cos=%.8f mad=%.2e\n", l, cfg.expert_limit(l), cos_out, mad_out);
+    check(cos_out >= 0.99999 && mad_out < 5e-3f, "L" + std::to_string(l) + " swiglu_limit=10 output parity");
+    h = std::move(tr.out);
+  }
+
+  // Final RMSNorm + lm_head on last token (pos T-1) vs full 157,184-vocab PyTorch golden!
+  std::vector<float> fn_w = load_tensor_f32(ck, "model.norm.weight");
+  std::vector<float> h_last(static_cast<size_t>(cfg.hidden));
+  rms_norm(h.data() + static_cast<size_t>(T - 1) * static_cast<size_t>(cfg.hidden),
+               fn_w.data(), h_last.data(), 1, cfg.hidden, cfg.rms_eps);
+  std::vector<float> lm_w = load_tensor_f32(ck, "lm_head.weight");
+  std::vector<float> logits(static_cast<size_t>(cfg.vocab), 0.0f);
+  linear_f32(h_last.data(), lm_w.data(), logits.data(), 1, cfg.vocab, cfg.hidden, 16);
+
+  auto g_logits = load_npy_f32(golden_dir + "/final_logits_last.npy");
+  const double cos_lg = cosine_sim(logits, g_logits);
+  const float mad_lg = max_abs_diff(logits, g_logits);
+  std::printf("  [parity lm_head 157184] cos=%.8f mad=%.2e\n", cos_lg, mad_lg);
+  check(cos_lg >= 0.999999 && mad_lg < 5e-3f, "final norm + lm_head 157184-vocab logit parity");
+
+  // Top-10 token order exact match!
+  std::vector<int> ord(static_cast<size_t>(cfg.vocab));
+  for (int i = 0; i < cfg.vocab; ++i) ord[static_cast<size_t>(i)] = i;
+  std::partial_sort(ord.begin(), ord.begin() + 10, ord.end(),
+                    [&](int a, int b) { return logits[static_cast<size_t>(a)] > logits[static_cast<size_t>(b)]; });
+  const auto &gt_top10 = meta.get("top10")->arr;
+  int top10_ok = 0;
+  for (int k = 0; k < 10; ++k) {
+    const int gid = static_cast<int>(gt_top10[static_cast<size_t>(k)].get("id")->num);
+    if (ord[static_cast<size_t>(k)] == gid) ++top10_ok;
+  }
+  std::printf("  [parity top-10 tokens] exact_match=%d/10 (top1 id=%d logit=%.4f)\n",
+              top10_ok, ord[0], logits[static_cast<size_t>(ord[0])]);
+  check(top10_ok == 10, "10/10 exact top-10 lm_head token parity");
+}
+
 int main() {
   test_fp8_and_block128();
   test_synthetic_ops();
   test_real_nvme_parity();
+  test_real_nvme_l64_l71_and_head_parity();
   std::printf("ling33-host: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;
 }
