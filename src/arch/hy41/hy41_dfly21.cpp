@@ -1477,22 +1477,39 @@ struct DflyLcOutGumbelArgmaxStage1K {};
 struct DflyLcOutGumbelArgmaxStage2K {};
 
 // Fused INT4-g128 out_proj [vocab, 128] + base_logits + Coupled Gumbel-Max Argmax!
-// Eliminates d_corr_logits 483 KB write + 483 KB read per draft step AND unlocks exact coupled T=1.0 drafting!
+struct alignas(32) LcStepNoise {
+  uint64_t key = 0;
+  uint64_t pos = 0;
+  float inv_t = 0.0f;
+  uint32_t _pad[3] = {0, 0, 0};
+};
+
+struct alignas(64) LcStepOut {
+  int32_t tok[4] = {0, 0, 0, 0};
+  float val[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+  float clog = 0.0f;
+  float _pad[7] = {0, 0, 0, 0, 0, 0, 0};
+};
+
+// Eliminates d_corr_logits 483 KB write + 483 KB read per draft step AND unlocks exact coupled T=1.0 drafting inside persistent graphs!
 void gpu_lc_out_add_gumbel_argmax(sycl::queue &q, int vocab, const float *z_128, const int32_t *packed,
                                   const bf16 *sc, const float *base_row, float slot_scale,
-                                  uint64_t key, uint64_t pos, float inv_t,
+                                  const LcStepNoise *d_noise,
                                   float *d_pv, int32_t *d_pi, int32_t *d_out, float *d_out_v) {
   constexpr int kBlocks = 64;
   constexpr int kSg = 16;
   constexpr int kSgsPerWg = 16;
   constexpr int kWg = kSgsPerWg * kSg;  // 256 threads = 16 SG16s/WG
-  const bool coupled = (inv_t > 0.0f);
   q.submit([&](sycl::handler &h) {
     sycl::local_accessor<float, 1> sv(kSgsPerWg * 4, h);
     sycl::local_accessor<int32_t, 1> si(kSgsPerWg * 4, h);
     h.parallel_for<DflyLcOutGumbelArgmaxStage1K>(
         sycl::nd_range<1>(static_cast<size_t>(kBlocks) * kWg, kWg),
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
+          const uint64_t key = d_noise->key;
+          const uint64_t pos = d_noise->pos;
+          const float inv_t = d_noise->inv_t;
+          const bool coupled = (inv_t > 0.0f);
           const int bid = static_cast<int>(it.get_group(0));
           const int tid = static_cast<int>(it.get_local_id(0));
           const int sg_id = tid >> 4;
@@ -1761,10 +1778,20 @@ struct Hy41Dfly21Drafter::Impl {
   bf16 *d_prev_emb = nullptr;          // [H]
   float *d_conf_out = nullptr;         // [1]
   std::map<int, ExecGraph> resident_graphs;  // keyed by lm_rows (1..7)
+  std::map<int, ExecGraph> lc_step_graphs;   // keyed by k (0..6) -> 1 graph replay vs 7 launches!
   bool resident_graph_failed = false;
+  bool lc_graph_failed = false;
 
-  // Owned static GPU buffers & persistent GPU scratch
+  // Owned static GPU buffers & pinned host staging (0 pageable DMA bounces!)
   std::vector<void *> gpu_ptrs;
+  std::vector<void *> host_ptrs;
+  LcStepNoise *d_lc_noise = nullptr;
+  LcStepOut *d_lc_out = nullptr;
+  LcStepNoise *h_lc_noise = nullptr;
+  LcStepOut *h_lc_out = nullptr;
+  bf16 *h_anchor_emb = nullptr;
+  bf16 *h_prev_emb = nullptr;
+  int32_t *h_meta_4 = nullptr;
   float *d_fp8_lut = nullptr;
   float *d_h = nullptr;
   float *d_hn = nullptr;
@@ -1811,6 +1838,14 @@ struct Hy41Dfly21Drafter::Impl {
     return p;
   }
 
+  template <typename T>
+  T *alloc_host_pinned(size_t count) {
+    T *p = sycl::aligned_alloc_host<T>(64, count, *gpu_q);
+    if (!p) dfail("sycl::aligned_alloc_host failed (" + std::to_string(count * sizeof(T)) + " bytes)");
+    host_ptrs.push_back(p);
+    return p;
+  }
+
   void ensure_ctx_scratch(size_t ctx_rows, size_t n_sel) {
     if (ctx_rows <= sc_ctx_cap && n_sel <= sc_idx_cap) return;
     if (d_ctx_lat || d_sp_idx) {
@@ -1839,6 +1874,9 @@ struct Hy41Dfly21Drafter::Impl {
       if (d_ctx_lat) sycl::free(d_ctx_lat, *gpu_q);
       if (d_sp_idx) sycl::free(d_sp_idx, *gpu_q);
       for (void *p : gpu_ptrs) {
+        if (p) sycl::free(p, *gpu_q);
+      }
+      for (void *p : host_ptrs) {
         if (p) sycl::free(p, *gpu_q);
       }
     }
@@ -2573,10 +2611,11 @@ struct Hy41Dfly21Drafter::Impl {
     }
 
     const int aid = std::clamp(anchor_tok, 0, vocab_size - 1);
-    const int32_t meta[4] = {block_pos0, ctx_len, slot, 0};
-    gpu_q->memcpy(d_anchor_emb, embed_host_bf16 + static_cast<size_t>(aid) * H, static_cast<size_t>(H) * sizeof(uint16_t));
+    std::memcpy(h_anchor_emb, embed_host_bf16 + static_cast<size_t>(aid) * H, static_cast<size_t>(H) * sizeof(uint16_t));
+    h_meta_4[0] = block_pos0; h_meta_4[1] = ctx_len; h_meta_4[2] = slot; h_meta_4[3] = 0;
+    gpu_q->memcpy(d_anchor_emb, h_anchor_emb, static_cast<size_t>(H) * sizeof(uint16_t));
     gpu_q->memcpy(d_h_tgt_scratch, d_h_tgt_bf16, static_cast<size_t>(H) * sizeof(uint16_t));
-    gpu_q->memcpy(d_meta, meta, sizeof(meta));
+    gpu_q->memcpy(d_meta, h_meta_4, 4u * sizeof(int32_t));
 
     bool ran_graph = false;
     if (use_graph && !resident_graph_failed) {
@@ -2615,43 +2654,76 @@ struct Hy41Dfly21Drafter::Impl {
     out.conf_probs.reserve(static_cast<size_t>(n_steps));
     out.top4_cands.reserve(static_cast<size_t>(n_steps));
 
-    int32_t prev = anchor_tok;
-    for (int k = 0; k < n_steps; ++k) {
-      const bf16 *prev_ptr = d_anchor_emb;
-      if (k > 0) {
-        const int pid = std::clamp(prev, 0, vocab_size - 1);
-        gpu_q->memcpy(d_prev_emb, embed_host_bf16 + static_cast<size_t>(pid) * H, static_cast<size_t>(H) * sizeof(uint16_t));
-        prev_ptr = d_prev_emb;
-      }
+    auto enqueue_lc_step = [&](int k) {
+      const bf16 *prev_ptr = (k > 0) ? d_prev_emb : d_anchor_emb;
       const float *hf_k = d_hfinal + static_cast<size_t>(k) * H;
       gpu_lc_cat_norm(*gpu_q, H, cfg.rms_norm_eps, hf_k, d_lc_hnorm, prev_ptr, d_lc_enorm, d_lc_cat);
       gpu_gemv_int4_g128(*gpu_q, cfg.lc_intermediate_size, 2 * H, d_lc_cat, lc_gate.d_pk, lc_gate.d_sc, d_lc_g);
       gpu_gemv_int4_g128(*gpu_q, cfg.lc_intermediate_size, 2 * H, d_lc_cat, lc_up.d_pk, lc_up.d_sc, d_lc_u);
       gpu_silu_mul(*gpu_q, static_cast<size_t>(cfg.lc_intermediate_size), d_lc_g, d_lc_u, d_lc_g);
       gpu_gemv_int4_g128(*gpu_q, cfg.lc_rank, cfg.lc_intermediate_size, d_lc_g, lc_down.d_pk, lc_down.d_sc, d_lc_z);
-      const SlotNoise nz = (slot >= 0 && slot < static_cast<int>(slot_noise.size())) ? slot_noise[static_cast<size_t>(slot)] : SlotNoise{};
-      const uint64_t g_pos = nz.pos + static_cast<uint64_t>(k);
-      const float g_inv_t = nz.coupled ? nz.inv_t : 0.0f;
       gpu_lc_out_add_gumbel_argmax(*gpu_q, V, d_lc_z, lc_out.d_pk, lc_out.d_sc,
                                    d_base_logits + static_cast<size_t>(k) * V, lc_slot_scale[static_cast<size_t>(k)],
-                                   nz.key, g_pos, g_inv_t, d_am_v, d_am_i, d_am_out, d_am_out_v);
+                                   d_lc_noise, d_am_v, d_am_i, d_am_out, d_am_out_v);
       gpu_conf_logit(*gpu_q, H, cfg.lc_rank, conf_b, d_conf_w, hf_k, d_lc_z, d_conf_out);
+    };
 
-      int32_t tok4[4] = {0, 0, 0, 0};
-      float val4[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
-      float clog = 0.0f;
-      gpu_q->memcpy(tok4, d_am_out, 4u * sizeof(int32_t));
-      gpu_q->memcpy(val4, d_am_out_v, 4u * sizeof(float));
-      gpu_q->memcpy(&clog, d_conf_out, sizeof(float));
+    const SlotNoise nz = (slot >= 0 && slot < static_cast<int>(slot_noise.size())) ? slot_noise[static_cast<size_t>(slot)] : SlotNoise{};
+    int32_t prev = anchor_tok;
+    for (int k = 0; k < n_steps; ++k) {
+      if (k > 0) {
+        const int pid = std::clamp(prev, 0, vocab_size - 1);
+        std::memcpy(h_prev_emb, embed_host_bf16 + static_cast<size_t>(pid) * H, static_cast<size_t>(H) * sizeof(uint16_t));
+        gpu_q->memcpy(d_prev_emb, h_prev_emb, static_cast<size_t>(H) * sizeof(uint16_t));
+      }
+      h_lc_noise->key = nz.key;
+      h_lc_noise->pos = nz.pos + static_cast<uint64_t>(k);
+      h_lc_noise->inv_t = nz.coupled ? nz.inv_t : 0.0f;
+      gpu_q->memcpy(d_lc_noise, h_lc_noise, sizeof(LcStepNoise));
+
+      bool ran_lc_graph = false;
+      if (use_graph && !resident_graph_failed && !lc_graph_failed) {
+        auto it = lc_step_graphs.find(k);
+        if (it == lc_step_graphs.end()) {
+          namespace sx = sycl::ext::oneapi::experimental;
+          sx::command_graph<sx::graph_state::modifiable> g(gpu_q->get_context(), gpu_q->get_device());
+          bool recording = false;
+          try {
+            g.begin_recording(*gpu_q);
+            recording = true;
+            enqueue_lc_step(k);
+            g.end_recording();
+            recording = false;
+            auto [ins, _] = lc_step_graphs.emplace(k, g.finalize());
+            it = ins;
+          } catch (const std::exception &ex) {
+            if (recording) { try { g.end_recording(); } catch (...) {} }
+            lc_graph_failed = true;
+            lc_step_graphs.clear();
+            std::fprintf(stderr, "hy41 dfly21: warn: LC step graph recording failed (%s); using direct path\n", ex.what());
+          }
+        }
+        if (!lc_graph_failed && it != lc_step_graphs.end()) {
+          gpu_q->ext_oneapi_graph(it->second);
+          ran_lc_graph = true;
+        }
+      }
+      if (!ran_lc_graph) {
+        enqueue_lc_step(k);
+      }
+
+      // Single 64-byte pinned D2H replacing 3 separate pageable memcpy calls!
+      gpu_q->memcpy(h_lc_out, d_lc_out, sizeof(LcStepOut));
       gpu_q->wait();
 
-      const int32_t tok_k = tok4[0];
+      const int32_t tok_k = h_lc_out->tok[0];
+      const float clog = h_lc_out->clog;
       const float cprob = 1.0f / (1.0f + std::exp(-clog));
       out.draft_tokens.push_back(tok_k);
       out.conf_logits.push_back(clog);
       out.conf_probs.push_back(cprob);
       std::array<std::pair<int32_t, float>, 4> c4{};
-      for (int ci = 0; ci < 4; ++ci) c4[static_cast<size_t>(ci)] = {tok4[ci], val4[ci]};
+      for (int ci = 0; ci < 4; ++ci) c4[static_cast<size_t>(ci)] = {h_lc_out->tok[ci], h_lc_out->val[ci]};
       out.top4_cands.push_back(c4);
       if (k > 0 && conf_cut > 0.0f && cprob < conf_cut) break;
       prev = tok_k;
@@ -2798,8 +2870,16 @@ Hy41Dfly21Drafter::Hy41Dfly21Drafter(sycl::queue *gpu_q, const std::string &pack
     impl_->d_lc_z = impl_->alloc_gpu<float>(static_cast<size_t>(c.lc_rank));
     impl_->d_am_v = impl_->alloc_gpu<float>(256);
     impl_->d_am_i = impl_->alloc_gpu<int32_t>(256);
-    impl_->d_am_out = impl_->alloc_gpu<int32_t>(4);
-    impl_->d_am_out_v = impl_->alloc_gpu<float>(4);
+    impl_->d_lc_noise = impl_->alloc_gpu<LcStepNoise>(1);
+    impl_->d_lc_out = impl_->alloc_gpu<LcStepOut>(1);
+    impl_->d_am_out = impl_->d_lc_out->tok;
+    impl_->d_am_out_v = impl_->d_lc_out->val;
+    impl_->d_conf_out = &impl_->d_lc_out->clog;
+    impl_->h_lc_noise = impl_->alloc_host_pinned<LcStepNoise>(1);
+    impl_->h_lc_out = impl_->alloc_host_pinned<LcStepOut>(1);
+    impl_->h_anchor_emb = impl_->alloc_host_pinned<bf16>(static_cast<size_t>(H));
+    impl_->h_prev_emb = impl_->alloc_host_pinned<bf16>(static_cast<size_t>(H));
+    impl_->h_meta_4 = impl_->alloc_host_pinned<int32_t>(4);
     impl_->d_meta = impl_->alloc_gpu<int32_t>(4);
     impl_->d_anchor_emb = impl_->alloc_gpu<bf16>(static_cast<size_t>(H));
     impl_->d_mask_emb = impl_->alloc_gpu<bf16>(static_cast<size_t>(H));
@@ -2807,7 +2887,6 @@ Hy41Dfly21Drafter::Hy41Dfly21Drafter(sycl::queue *gpu_q, const std::string &pack
     impl_->d_mtp_cat = impl_->alloc_gpu<float>(static_cast<size_t>(2 * H));
     impl_->d_mtp_f = impl_->alloc_gpu<float>(static_cast<size_t>(H));
     impl_->d_prev_emb = impl_->alloc_gpu<bf16>(static_cast<size_t>(H));
-    impl_->d_conf_out = impl_->alloc_gpu<float>(1);
   }
 
   impl_->stats.load_seconds =
