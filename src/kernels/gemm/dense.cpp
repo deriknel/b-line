@@ -221,7 +221,7 @@ sycl::event launch_c(sycl::queue &q, int rows, const bf16 *xin, const DenseWeigh
       auto call = [&](size_t elem, int k0) SYCL_ESIMD_FUNCTION {
         const esimd::simd<bf16, kCallElems> b = load_call<KIND>(w, elem);
         {
-          esimd::simd<uint16_t, kLR * kKCall> u = esimd::load_2d<uint16_t, kKCall, kLR>(x16, k * 2 - 1, R - 1, k * 2 - 1, k0, 0);
+          esimd::simd<uint16_t, kLR * kKCall> u = esimd::load_2d<uint16_t, kKCall, kLR>(x16, k * 2 - 1, live - 1, k * 2 - 1, k0, 0);
           esimd::simd<bf16, kLR * kKCall> at = u.template bit_cast_view<bf16>().read();
           c0 = xmx::dpas<8, 8, float, float, bf16, bf16>(c0, b, at.template select<8 * kKCall, 1>(0).read());
           c1 = xmx::dpas<8, 8, float, float, bf16, bf16>(c1, b, at.template select<8 * kKCall, 1>(8 * kKCall).read());
@@ -233,7 +233,7 @@ sycl::event launch_c(sycl::queue &q, int rows, const bf16 *xin, const DenseWeigh
         if constexpr (NCH > 4) {
           // A short last block (live <= 32) has no rows for the second half.
           if (live > 32) {
-            esimd::simd<uint16_t, kLR * kKCall> u = esimd::load_2d<uint16_t, kKCall, kLR>(x16, k * 2 - 1, R - 1, k * 2 - 1, k0, 32);
+            esimd::simd<uint16_t, kLR * kKCall> u = esimd::load_2d<uint16_t, kKCall, kLR>(x16, k * 2 - 1, live - 1, k * 2 - 1, k0, 32);
             esimd::simd<bf16, kLR * kKCall> at = u.template bit_cast_view<bf16>().read();
             c4 = xmx::dpas<8, 8, float, float, bf16, bf16>(c4, b, at.template select<8 * kKCall, 1>(0).read());
             c5 = xmx::dpas<8, 8, float, float, bf16, bf16>(c5, b, at.template select<8 * kKCall, 1>(8 * kKCall).read());
