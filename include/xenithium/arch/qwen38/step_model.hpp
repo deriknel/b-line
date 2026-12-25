@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -70,7 +71,14 @@ class StepModelAdapter final : public core::StepModel {
   int prefill_layers() const override { return m_.config().layers; }
   // Four cards: every prompt call while others decode is a whole prefill_chunk call run in parts of whole layers
   // (serve.cpp prefill_part_ms 90), long prompts too, instead of the stall budget's calls.
-  bool prefill_long_parts() const override { return m_.cards() == 4; }
+  // XEN_QWEN38_PF_LONG_PARTS=1 / 0 forces it on / off for any card count (unset: four cards only).
+  bool prefill_long_parts() const override {
+    static const int force = [] {
+      const char *e = std::getenv("XEN_QWEN38_PF_LONG_PARTS");
+      return e && *e ? (e[0] == '0' ? 0 : 1) : -1;
+    }();
+    return force < 0 ? m_.cards() == 4 : force == 1;
+  }
   void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) override;
   bool prefill_advance(int layers) override { return m_.prefill_advance(layers); }
   void prefill_abort() override { m_.prefill_abort(); }

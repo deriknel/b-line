@@ -957,6 +957,8 @@ class FakeModel final : public core::StepModel {
   // its last layer ran. A step on the pending slot or another prefill while one is pending is an error.
   int split_layers = 0, split_begins = 0, split_parts = 0, split_aborts = 0, steps_between_parts = 0;
   int prefill_layers() const override { return split_layers; }
+  bool long_parts = false;
+  bool prefill_long_parts() const override { return long_parts; }
   void prefill_begin(int s, const int32_t *t, int n, int32_t next) override {
     if (pend_ || split_layers <= 0) ++errors;
     pend_ = true;
@@ -3072,6 +3074,75 @@ void test_batch_engine() {
     expect(long_calls <= 1, "batch engine: the shorter prompt prefills first (the long one ran " + std::to_string(long_calls) + " calls before it finished)");
     expect(c.toks[2] == solo_long && c.toks[3] == solo_mid, "batch engine: budgeted prefill + decode interleaving == each alone");
     expect(fm.errors == 0, "batch engine: no slot misuse with the prefill budget");
+  }
+  // StepModel::prefill_long_parts: beside decoding, whole-chunk calls in layer parts instead of the stall budget's calls
+  {
+    const auto long_p = prompt_of(9, 600), mid_p = prompt_of(10, 300);
+    std::vector<int32_t> solo_long, solo_mid;
+    for (int which = 0; which < 2; ++which) {
+      FakeModel fm(1, 8192, 256, V);
+      core::BatchConfig bc;
+      bc.log_interval_s = 0;
+      core::BatchEngine e(fm, bc);
+      Collect c;
+      e.start(&c);
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.max_tokens = 10;
+      e.submit(1, which ? mid_p : long_p, p);
+      c.wait(1);
+      e.stop();
+      (which ? solo_mid : solo_long) = c.toks[1];
+    }
+    FakeModel fm(3, 8192, 256, V);
+    fm.split_layers = 8;
+    fm.long_parts = true;
+    fm.pf_us_fixed = 2000;
+    fm.pf_us_row = 50;
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    bc.prefill_stall_ms = 6;  // would cap calls at 64 rows without long parts
+    bc.prefill_part_ms = 1e-6;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams dp;
+    dp.temperature = 0;
+    dp.max_tokens = 1 << 20;
+    e.submit(1, prompt_of(8, 5), dp);  // decodes all along
+    while (true) {
+      {
+        std::lock_guard<std::mutex> lk(c.mu);
+        if (!c.toks[1].empty()) break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.max_tokens = 10;
+    e.submit(2, long_p, p);
+    e.submit(3, mid_p, p);
+    c.wait(2);
+    e.cancel(1);
+    c.wait(3);
+    e.stop();
+    int calls = 0, rows = 0;
+    bool whole = true;
+    std::map<int, int> total, done;
+    for (const auto &pc : fm.pf_log)
+      if (pc.slot != 0) total[pc.slot] += pc.n;
+    for (const auto &pc : fm.pf_log) {
+      if (pc.slot == 0) continue;
+      ++calls;
+      rows += pc.n;
+      whole &= pc.n == std::min(256, total[pc.slot] - done[pc.slot]);
+      done[pc.slot] += pc.n;
+    }
+    expect(whole && rows == 900 && calls == 5, "batch engine: long parts: beside decoding the calls are whole chunks (" + std::to_string(calls) + " calls, " + std::to_string(rows) + " rows)");
+    expect(fm.split_begins == calls && fm.steps_between_parts > 0,
+           "batch engine: long parts: every call beside decoding ran in parts with decode steps between (" + std::to_string(fm.split_begins) + " split, " +
+               std::to_string(fm.steps_between_parts) + " steps between)");
+    expect(c.toks[2] == solo_long && c.toks[3] == solo_mid && fm.errors == 0, "batch engine: long parts + decode interleaving == each alone");
   }
   // Burst admission (BatchConfig::pf_burst_min). Many short prompts arrive while one request decodes: without
   // the burst the loop runs one prefill call per decode step; with it the calls run back to back for at most pf_burst_ms,

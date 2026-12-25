@@ -1612,6 +1612,16 @@ const char *brief_of(std::string_view key) {
        "Gives (`1`): + faster merged prefill calls and less inter-card traffic.\n"
        "Takes (`1`): nothing.\n"
        "Output: the same."},
+      {"XEN_QWEN38_PF_LONG_PARTS",
+       "qwen38: while other streams generate, read a new prompt in whole prefill-chunk calls split into parts of whole layers (a generation step between parts) instead of the stall budget's short calls.\n"
+       "\n"
+       "`empty`  on four cards only (the default)\n"
+       "`1`  on for any card count\n"
+       "`0`  off for any card count\n"
+       "\n"
+       "Gives (`1` on one / two cards): + prompt speed and time to first token of a prompt read beside running streams.\n"
+       "Takes (`1`): nothing.\n"
+       "Output: the same."},
       {"XEN_PLE_MLOCK",
        "With XEN_PLE_RESIDENT on: whether the resident PLE table is locked in host RAM with mlock (warns and continues unlocked if limits refuse).\n"
        "\n"
@@ -2873,6 +2883,12 @@ std::vector<Spec> schema() {
   }
   {
     auto &s = add("XEN_QWEN38_PF_FUSED_OWNER", "Owner-routed MoE/GDN on fused merged prefill", dg, Kind::Bool);
+    s.diag = true;
+    s.scope = Scope::Qwen38;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_QWEN38_PF_LONG_PARTS", "Whole-chunk prompt calls in parts beside decoding", dg, Kind::Bool);
     s.diag = true;
     s.scope = Scope::Qwen38;
     s.allow_empty = true;
