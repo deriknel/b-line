@@ -588,6 +588,10 @@ void test_catalog(const std::string &root) {
                !unused_reason(*vi, "llama", voff).empty() && unused_reason(*vp, "qwen35", von).empty() &&
                !unused_reason(*vp, "qwen35", voff).empty() && !check_value(*vp, "1000", "qwen38", "").empty() && check_value(*vn, "64", "qwen38", "").empty(),
            "image input (round 167): qwen38 / qwen35 only (Scope::Vision, named so in the help), defaults 0 / 1048576 / 16 and flags from the docs, size settings shown with it on");
+    const Spec *ec = cat.find("XEN_VISION_EMB_CACHE_MB");
+    expect(ec && ec->known && ec->in_docs && ec->diag && unused_reason(*ec, "muse", von).empty() && !unused_reason(*ec, "muse", voff).empty() &&
+               check_value(*ec, "16384", "muse", "").empty() && !check_value(*ec, "65537", "muse", "").empty(),
+           "XEN_VISION_EMB_CACHE_MB: a documented switch the server reads, up to 65536, shown with image input on");
     const Spec *mu = cat.find("XEN_MEDIA_URLS"), *md = cat.find("XEN_MEDIA_DOMAINS"), *mt = cat.find("XEN_MEDIA_TIMEOUT");
     Values uoff = von;
     uoff["XEN_MEDIA_URLS"] = "0";

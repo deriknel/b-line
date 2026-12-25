@@ -1172,6 +1172,15 @@ const char *brief_of(std::string_view key) {
        "\n"
        "Gives (more): + time to first token when images repeat across requests.\n"
        "Takes (more): - VRAM: each takes ~5 MiB (qwen38) or ~10 MiB (27B) per card at the default size."},
+      {"XEN_VISION_EMB_CACHE_MB",
+       "Muse, NemoChonk, Inkling 2 and Hy4.1 with image input: host RAM in MiB for the encoder's output of recent images. An image a chat sends again on its next turn is then not encoded again.\n"
+       "\n"
+       "`128`  the default\n"
+       "`0`  off\n"
+       "\n"
+       "Gives (more): + time to first token in chats with many images.\n"
+       "Takes (more): - host RAM, as images arrive: about 17 MiB per 1,296-token image on Muse.\n"
+       "Note: the least recently used image goes first, so a chat with more images than fit encodes all of them again each turn."},
       {"XEN_MEDIA_URLS",
        "With image input on: requests may link images by `http://` or `https://` URL, and the server downloads them.\n"
        "\n"
@@ -2301,6 +2310,16 @@ std::vector<Spec> schema() {
     s.lo = 1;
     s.hi = 256;
     s.choices = {"4", "16", "64"};
+  }
+  {  // the encoded-image cache the server reads itself (core::media_emb_cache_default_bytes)
+    auto &s = add("XEN_VISION_EMB_CACHE_MB", "Encoded image cache", net, Kind::Int);
+    s.lo = 0;
+    s.hi = 65536;
+    s.choices = {"128", "4096", "16384"};
+    s.names = {{"0", "off"}};
+    s.unit = "MiB";
+    s.diag = true;
+    s.allow_empty = true;
   }
   {  // Media URLs
     auto &s = add("XEN_MEDIA_URLS", "Images by http(s) link", net, Kind::Bool);
@@ -3470,7 +3489,8 @@ std::string unused_reason(const Spec &s, std::string_view arch, const Values &va
     return "needs the prefix cache on";
   if (s.key == "XEN_RESERVE" && (arch == "qwen35" || arch == "llama" || arch == "flint") && v("XEN_KV_POOL_TOKENS") != "auto")
     return "qwen35 / llama / flint read it only with an auto KV pool";
-  if ((s.key == "XEN_VISION_MAX_PIXELS" || s.key == "XEN_VISION_IMAGES" || s.key == "XEN_VISION_FFMPEG" || s.key.rfind("XEN_MEDIA", 0) == 0 ||
+  if ((s.key == "XEN_VISION_MAX_PIXELS" || s.key == "XEN_VISION_IMAGES" || s.key == "XEN_VISION_EMB_CACHE_MB" ||
+       s.key == "XEN_VISION_FFMPEG" || s.key.rfind("XEN_MEDIA", 0) == 0 ||
        s.key.rfind("XEN_VIDEO", 0) == 0) &&
       v("XEN_VISION") != "1")
     return "needs image input on";
