@@ -40,7 +40,7 @@ struct ModelOptions {
   int max_ctx = 32768;                        // up to 1,048,576
   int slots = 8;                              // 1..16 concurrent slots
   int batch = 512;                            // max prefill chunk (oneDNN XMX!)
-  int kv_mode = 1;                            // 0 = int8, 1 = int4-g32 (3.80 GiB @ 1M!)
+  int kv_mode = 1;                            // 0 = int8, 1 = int4-g32, 2 = int4-swa8 (30 SWA=bf16 >=int8, 12 Global=int4-g32)
   int hot_experts_override = -1;              // -1 = auto-fit per card VRAM; >=0 = explicit per-layer VRAM experts
   double reserve_vram_gib = 0.0;              // extra headroom reserved on every card
   double vision_vram_gib = 0.0;               // vision tower headroom on the last card (drafter is on card 0)

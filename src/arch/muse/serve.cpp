@@ -34,15 +34,15 @@ int drafter_depth_of(const serve::Options &o) {
 bool muse_needs_col_split(const serve::Options &o) {
   const bool vision_on = (o.vision != 0 || o.vision_cpu != 0);
   const bool kv_host = muse_kv_host_env_on(std::getenv("XEN_MUSE_KV_HOST"));
-  return o.kv == "int8" || o.kv == "int4" || o.slots > 1 || vision_on || !o.kv_spill_dir.empty() ||
+  return o.kv == "int8" || o.kv == "int4" || o.kv == "int4-swa8" || o.slots > 1 || vision_on || !o.kv_spill_dir.empty() ||
          !o.engram_graft.empty() || !o.qsa_model.empty() || kv_host || (o.drafter != 0 && !o.drafter_model.empty());
 }
 
 void check(const serve::Options &o) {
   if ((o.tp != 1 && o.tp != 2 && o.tp != 4) || o.card != 0)
     throw serve::OptionError("Muse runs on 1, 2, or 4 cards: --tp 1|2|4 --card 0");
-  if (o.kv != "bf16" && o.kv != "int8" && o.kv != "int4")
-    throw serve::OptionError("Muse serves --kv bf16, int8, or int4 (int4 KV: all 52 layers rotated g64 asym int4 K/V, 4.5 bits/elem)");
+  if (o.kv != "bf16" && o.kv != "int8" && o.kv != "int4" && o.kv != "int4-swa8")
+    throw serve::OptionError("Muse serves --kv bf16, int8, int4, or int4-swa8 (int4-swa8: 39 SWA layers int8 + 13 global layers int4)");
   const bool vision_on = (o.vision != 0 || o.vision_cpu != 0);
   const bool need_col = muse_needs_col_split(o);
   const Tp2RowPolicy tp2_pol = resolve_muse_tp2_row_policy(o.tp, need_col, std::getenv("XEN_MUSE_TP2_ROW"));
@@ -278,7 +278,8 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
   p.context = o.context;
   p.seqs = o.slots;
   p.kv_bytes = o.kv == "bf16" ? 2 : 1;
-  p.kv_v4 = o.kv == "int4";
+  p.kv_v4 = (o.kv == "int4" || o.kv == "int4-swa8");
+  p.kv_swa_i8 = (o.kv == "int4-swa8");
   p.force_col_split = muse_needs_col_split(o);
   const model::Budget b = arch->budget(ck, p);
   serve::MemPlan m;

@@ -36,6 +36,7 @@
 #include "xenithium/arch/hy41/hy41_moe_esimd.hpp"
 #include "xenithium/arch/hy41/weights.hpp"
 #include "xenithium/model/checkpoint.hpp"
+#include "xenithium/model/hybrid_kv.hpp"
 #include "xenithium/model/config.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/l0.hpp"
@@ -73,7 +74,7 @@ int auto_hot_experts_per_layer(const Config &cfg, int tp, int slots, int max_ctx
                                size_t card_vram_bytes, double extra_reserve_gib, bool use_dense_i8,
                                const Hy41PackSummary &pack_fmts, int swa_ring_cap) {
   const int e_local = cfg.expert_range(0, tp).count;
-  const double kv_bpe = (kv_mode == 1) ? 0.5625 : 1.0625;
+  const double kv_bpe = (model::hy41_dsa_kernel_kv_mode(kv_mode) == 1) ? 0.5625 : 1.0625;
   const size_t dsa_kv = static_cast<size_t>(cfg.n_dsa_layers()) * static_cast<size_t>(slots) *
                         static_cast<size_t>(max_ctx) *
                         static_cast<size_t>(static_cast<double>(cfg.kv_lora_rank + cfg.qk_rope_head_dim) * kv_bpe);
@@ -1696,12 +1697,12 @@ struct Model::Impl {
         k_hy41_qb_qa_kv_idx_m1(
             q, qb_n, qa_ptr, s.q_a, lw.q_a_ln, lw.q_b_proj.i8_w, lw.q_b_proj.i8_sc, lw.q_b_proj.stream_l2, s.q_full,
             kva_ptr, lw.kv_a_ln, cfg.rms_eps, rope_theta, s.d_slots, s.d_pos,
-            is_swa, swa_ring_cap, opt.max_ctx, opt.kv_mode,
+            is_swa, swa_ring_cap, opt.max_ctx, model::hy41_dsa_kernel_kv_mode(opt.kv_mode),
             is_swa ? s.swa_kv_bf16[static_cast<size_t>(cache_slot)] : nullptr,
             (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_i8[static_cast<size_t>(cache_slot)] : nullptr,
             (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_s_f32[static_cast<size_t>(cache_slot)] : nullptr,
-            (!is_swa && opt.kv_mode == 1) ? s.dsa_kv_i4[static_cast<size_t>(cache_slot)] : nullptr,
-            (!is_swa && opt.kv_mode == 1) ? s.dsa_kv_i4_s[static_cast<size_t>(cache_slot)] : nullptr,
+            (!is_swa && opt.kv_mode != 0) ? s.dsa_kv_i4[static_cast<size_t>(cache_slot)] : nullptr,
+            (!is_swa && opt.kv_mode != 0) ? s.dsa_kv_i4_s[static_cast<size_t>(cache_slot)] : nullptr,
             dfly_tap, is_tree ? s.d_rope_pos : nullptr,
             fuse_idx_in_qb ? max_groups : 0,
             fuse_idx_in_qb ? idx_ktok_ptr : nullptr,
@@ -1719,12 +1720,12 @@ struct Model::Impl {
         k_mla_qa_norm_and_kv_store(
             q, rows, cfg.q_lora_rank, cfg.kv_lora_rank, cfg.qk_rope_head_dim,
             qa_ptr, lw.q_a_ln, kva_ptr, lw.kv_a_ln, cfg.rms_eps, rope_theta,
-            s.d_slots, s.d_pos, is_swa, swa_ring_cap, opt.max_ctx, opt.kv_mode,
+            s.d_slots, s.d_pos, is_swa, swa_ring_cap, opt.max_ctx, model::hy41_dsa_kernel_kv_mode(opt.kv_mode),
             is_swa ? s.swa_kv_bf16[static_cast<size_t>(cache_slot)] : nullptr,
             (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_i8[static_cast<size_t>(cache_slot)] : nullptr,
             (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_s_f32[static_cast<size_t>(cache_slot)] : nullptr,
-            (!is_swa && opt.kv_mode == 1) ? s.dsa_kv_i4[static_cast<size_t>(cache_slot)] : nullptr,
-            (!is_swa && opt.kv_mode == 1) ? s.dsa_kv_i4_s[static_cast<size_t>(cache_slot)] : nullptr,
+            (!is_swa && opt.kv_mode != 0) ? s.dsa_kv_i4[static_cast<size_t>(cache_slot)] : nullptr,
+            (!is_swa && opt.kv_mode != 0) ? s.dsa_kv_i4_s[static_cast<size_t>(cache_slot)] : nullptr,
             dfly_tap, is_tree ? s.d_rope_pos : nullptr);
         if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.absorb_kv_ms += t1 - t_p0; t_p0 = t1; }
 
@@ -1774,12 +1775,12 @@ struct Model::Impl {
       const int mla_n_splits = (rows == 1) ? 16 : ((rows <= 4) ? 8 : 4);
       k_mla_attend_latent_sinks(
           q, rows, nh, cfg.kv_lora_rank, cfg.qk_rope_head_dim, s.q_abs, lw.sinks,
-          s.d_slots, s.d_pos, is_swa, cfg.sliding_window, swa_ring_cap, opt.max_ctx, opt.kv_mode,
+          s.d_slots, s.d_pos, is_swa, cfg.sliding_window, swa_ring_cap, opt.max_ctx, model::hy41_dsa_kernel_kv_mode(opt.kv_mode),
           is_swa ? s.swa_kv_bf16[static_cast<size_t>(cache_slot)] : nullptr,
           (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_i8[static_cast<size_t>(cache_slot)] : nullptr,
           (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_s_f32[static_cast<size_t>(cache_slot)] : nullptr,
-          (!is_swa && opt.kv_mode == 1) ? s.dsa_kv_i4[static_cast<size_t>(cache_slot)] : nullptr,
-          (!is_swa && opt.kv_mode == 1) ? s.dsa_kv_i4_s[static_cast<size_t>(cache_slot)] : nullptr,
+          (!is_swa && opt.kv_mode != 0) ? s.dsa_kv_i4[static_cast<size_t>(cache_slot)] : nullptr,
+          (!is_swa && opt.kv_mode != 0) ? s.dsa_kv_i4_s[static_cast<size_t>(cache_slot)] : nullptr,
           sparse_ptr, sparse_k, s.o_lat,
           (rows <= 8) ? s.mla_split_acc : nullptr,
           (rows <= 8) ? s.mla_split_ml : nullptr,
@@ -2978,7 +2979,7 @@ std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &a
           k_hy41_compact_tree_kv_all(
               q, sl, seg.base_pos, n, cs_r.d_tree_path,
               n_swa, m_->swa_ring_cap, cs_r.swa_kv_ptrs_dev,
-              n_dsa, m_->opt.max_ctx, m_->opt.kv_mode,
+              n_dsa, m_->opt.max_ctx, model::hy41_dsa_kernel_kv_mode(m_->opt.kv_mode),
               cs_r.dsa_i8_ptrs_dev, cs_r.dsa_s_ptrs_dev,
               cs_r.dsa_i4_ptrs_dev, cs_r.dsa_i4s_ptrs_dev);
         }

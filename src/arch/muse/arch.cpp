@@ -240,14 +240,19 @@ model::Budget Muse::budget(const model::Checkpoint &ck, const model::DeployParam
     row("norms x" + std::to_string(4 * c_.layers + 1), norms, norms, "replicated bf16 vectors (layer norms centered 1 + w; final plain)");
   }
   const bool kv4 = p.kv_bytes == 1 && p.kv_v4;
-  const double kv_layer = kv4 ? (2.0 * hkv_card * (c_.head_dim * 0.5 + 8.0))
-                              : (2.0 * hkv_card * c_.head_dim * p.kv_bytes + (p.kv_bytes == 1 ? 2.0 * hkv_card * 4.0 : 0.0));
-  b.kv_bytes_per_token = c_.n_global * kv_layer;
+  const bool swa8 = kv4 && p.kv_swa_i8;
+  const double kv_layer_i4 = 2.0 * hkv_card * (c_.head_dim * 0.5 + 8.0);
+  const double kv_layer_i8 = 2.0 * hkv_card * c_.head_dim + 2.0 * hkv_card * 4.0;
+  const double kv_layer_bf16 = 2.0 * hkv_card * c_.head_dim * 2.0;
+  const double kv_layer_glob = kv4 ? kv_layer_i4 : (p.kv_bytes == 1 ? kv_layer_i8 : kv_layer_bf16);
+  const double kv_layer_loc = swa8 ? kv_layer_i8 : kv_layer_glob;
+  b.kv_bytes_per_token = c_.n_global * kv_layer_glob;
   {
-    const double ring = c_.n_local * static_cast<double>(c_.sliding_window) * kv_layer * p.seqs;
-    const double glob = c_.n_global * static_cast<double>(p.context) * kv_layer * p.seqs;
+    const double ring = c_.n_local * static_cast<double>(c_.sliding_window) * kv_layer_loc * p.seqs;
+    const double glob = c_.n_global * static_cast<double>(p.context) * kv_layer_glob * p.seqs;
+    const std::string kv_lbl = swa8 ? "int4-swa8 (SWA=8-bit + Global=4-bit)" : (kv4 ? "4-bit" : p.kv_bytes == 1 ? "8-bit" : "bf16");
     row("KV cache (" + std::to_string(p.context) + " x " + std::to_string(p.seqs) + " slot, SWA ring " + std::to_string(c_.sliding_window) + ")",
-        ring + glob, glob, std::string(kv4 ? "4-bit" : p.kv_bytes == 1 ? "8-bit" : "bf16") + " KV per card: " + std::to_string(c_.n_global) + " global layers at context + " +
+        ring + glob, glob, kv_lbl + " KV per card: " + std::to_string(c_.n_global) + " global layers at context + " +
                                      std::to_string(c_.n_local) + " sliding rings");
   }
   (void)ck;

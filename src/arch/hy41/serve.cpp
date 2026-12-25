@@ -19,6 +19,7 @@
 #include "xenithium/arch/hy41/model.hpp"
 #include "xenithium/serve/vision_headroom.hpp"
 #include "xenithium/model/checkpoint.hpp"
+#include "xenithium/model/hybrid_kv.hpp"
 #include "xenithium/util/cards.hpp"
 #include "xenithium/util/json.hpp"
 #include "xenithium/util/video.hpp"
@@ -243,8 +244,8 @@ void check_options(const serve::Options &o) {
   if (tp < 1 || tp > 4) {
     throw serve::OptionError("hy41 supports --tp 1, 2, 3, or 4 (got " + std::to_string(tp) + ")");
   }
-  if (o.kv != "int8" && o.kv != "int4" && !o.kv.empty()) {
-    throw serve::OptionError("hy41 supports --kv int8 or --kv int4 (got " + o.kv + ")");
+  if (o.kv != "int8" && o.kv != "int4" && o.kv != "int4-swa8" && !o.kv.empty()) {
+    throw serve::OptionError("hy41 supports --kv int8, int4, or int4-swa8 (got " + o.kv + ")");
   }
   if (o.slots < 1 || o.slots > 16) {
     throw serve::OptionError("hy41 supports --slots 1..16");
@@ -384,7 +385,7 @@ class Backend final : public serve::Backend {
     mo.max_ctx = o.context > 0 ? static_cast<int>(o.context) : 32768;
     mo.slots = o.slots > 0 ? o.slots : 8;
     mo.batch = o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 1024) : 512;
-    mo.kv_mode = (o.kv_explicit && o.kv == "int8") ? 0 : 1;  // default int4-g32 (3.80 GiB @ 1M!)
+    mo.kv_mode = model::hy41_kv_mode_code(o.kv, o.kv_explicit);  // 0=int8, 1=int4-g32, 2=int4-swa8
     if (o.hot > 0) mo.hot_experts_override = static_cast<int>(o.hot);
     if (o.reserve_explicit) mo.reserve_vram_gib = std::max(0.0, o.reserve_gib);
     if (vision::hy41_vision_enabled(o.vision, o.vision_explicit, o.vision_cpu) && o.vision_cpu == 0) mo.vision_vram_gib = hy41_vision_vram_gib(o);
