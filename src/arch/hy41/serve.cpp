@@ -384,7 +384,7 @@ class Backend final : public serve::Backend {
     }
     mo.max_ctx = o.context > 0 ? static_cast<int>(o.context) : 32768;
     mo.slots = o.slots > 0 ? o.slots : 8;
-    mo.batch = o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 2048) : 512;
+    mo.batch = o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 4096) : 512;
     mo.kv_mode = model::hy41_kv_mode_code(o.kv, o.kv_explicit);  // 0=int8, 1=int4-g32, 2=int4-swa8
     if (o.hot > 0) mo.hot_experts_override = static_cast<int>(o.hot);
     if (o.reserve_explicit) mo.reserve_vram_gib = std::max(0.0, o.reserve_gib);
@@ -424,7 +424,7 @@ std::string plan_fn(const serve::Options &o, const model::ModelConfig &mc, std::
   const int tp = o.tp > 0 ? o.tp : 4;
   const int64_t ctx = o.context > 0 ? o.context : 32768;
   const int slots = o.slots > 0 ? o.slots : 8;
-  const int chunk = o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 2048) : 512;
+  const int chunk = o.prefill_chunk > 0 ? std::min(o.prefill_chunk, 4096) : 512;
   const int swa_cap = ((c.sliding_window + std::max(chunk, 16) + 32 + 15) / 16) * 16;
   const bool i4 = !(o.kv_explicit && o.kv == "int8");
   const double kv_gib = (static_cast<double>(c.n_dsa_layers()) * slots * ctx * 576.0 * (i4 ? 0.5625 : 1.0625) +

@@ -282,6 +282,28 @@ void k_hy41_moe_mixed_batched_esimd_bf16(sycl::queue &q, int total_rows, int max
                                          bool int4_soa16 = false, int out_row_stride = 0,
                                          int hadamard_block = 0);
 
+// M=32 Cooperative-SLM XMX prefill job for Wave 2 IQ (IQ3_S / IQ2_S / IQ2_XXS) & mixed (INT4/IQ) experts.
+// Reads & decodes every IQ superblock ONCE per 32 tokens (4x fewer weight reads & grid gathers vs M=8).
+struct Hy41IqPrefill32Job {
+  const uint16_t *gu_soa16 = nullptr;
+  const uint16_t *dn_soa16 = nullptr;
+  int32_t tok_pos[32] = {};
+  float tok_w[32] = {};
+  int n_tok = 0;
+  int pad = 0;
+};
+
+void k_hy41_moe_mixed_prefill32_xmx(sycl::queue &q, int total_rows, int n_jobs,
+                                    int moe_hidden, int moe_inter,
+                                    Hy41MatrixFmt gu_fmt, Hy41MatrixFmt dn_fmt,
+                                    const Hy41IqTablesDev *tables, const bf16 *lat_in,
+                                    const Hy41Int4Prefill32Job *int4_jobs_dev,
+                                    const Hy41IqPrefill32Job *iq_jobs_dev,
+                                    float swiglu_limit, bf16 *act_scratch, float *part_scratch,
+                                    float *lat_out_f32, bool zero_out = true,
+                                    bf16 *lat_out_bf16 = nullptr, int out_row_stride = 0,
+                                    int hadamard_block = 0);
+
 // Zero-spill 128-GRF BMG ESIMD raw -> SOA-16 on-device repack kernels for BCS PCIe cold-expert streaming
 // (PORTING-COOKBOOK §B.7 #4). Bit-identical to repack_hy41_int4_soa16 / repack_hy41_iq_soa16.
 sycl::event k_hy41_repack_int4_raw_to_soa16_esimd(

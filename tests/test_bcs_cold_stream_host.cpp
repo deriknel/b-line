@@ -422,6 +422,19 @@ void test_c03_c04_guards() {
              b_l33.total_vram_bytes == 48u * 1024u * 1024u + 512u * 1024u,
          "C04 Ling-3.3 VRAM budget deduction: 2 x 24 MiB + 512 KiB = 48.5 MiB");
 
+  // Hy4.1 32 MiB slab (max_g=32) doubles experts/group & halves BCS barriers across all 4 formats
+  constexpr size_t kHySlab32 = 32u * 1024u * 1024u;
+  const auto hy32_i4 = rt::compute_slab_layout(kHySlab32, 2359296u, 73728u, 1179648u, 36864u, 32);
+  const auto hy32_q3 = rt::compute_slab_layout(kHySlab32, 2027520u, 0u, 1013760u, 0u, 32);
+  const auto hy32_q2s = rt::compute_slab_layout(kHySlab32, 1511424u, 0u, 755712u, 0u, 32);
+  const auto hy32_q2xxs = rt::compute_slab_layout(kHySlab32, 1216512u, 0u, 608256u, 0u, 32);
+  expect(hy32_i4.g_cap == 9 && hy32_q3.g_cap == 11 && hy32_q2s.g_cap == 14 && hy32_q2xxs.g_cap == 18,
+         "Hy4.1 32 MiB slab max_g=32 exact: INT4=9, IQ3_S=11, IQ2_S=14, IQ2_XXS=18");
+  const auto b_hy32 = rt::compute_bcs_stream_budget(true, false, 210, 32, 8, 64, true);
+  expect(b_hy32.enabled && b_hy32.slab_bytes == kHySlab32 &&
+             b_hy32.total_vram_bytes == 96u * 1024u * 1024u + 512u * 1024u,
+         "C04 Hy4.1 32 MiB VRAM budget deduction: 3 x 32 MiB + 512 KiB = 96.5 MiB");
+
   // Slab MB clamping
   const auto b_lo = rt::compute_bcs_stream_budget(true, false, 10, 2, 8, 64, true);
   const auto b_hi = rt::compute_bcs_stream_budget(true, false, 10, 256, 16, 64, false);

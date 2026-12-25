@@ -165,6 +165,7 @@ struct IqAvx2Tables {
   alignas(32) uint32_t sign_mask[256][8];
   alignas(32) uint32_t sign7_mask[128][8];  // direct 7-bit IQ2_XXS sign index -> 8x FP32 sign masks (4 KB)
   alignas(32) float iq2xxs_f32[256][8];     // 8 KB L1D-resident
+  alignas(32) float iq2s_f32[1024][8];      // 32 KB L1D/L2-resident (eliminates per-octet u64->u8->u32->f32!)
   alignas(32) float iq3s_f32[512][4];       // 8 KB L1D-resident
   IqAvx2Tables() {
     for (int s = 0; s < 256; ++s) {
@@ -177,6 +178,10 @@ struct IqAvx2Tables {
     for (int i = 0; i < 256; ++i) {
       const uint64_t g = xenithium::nemochonk::iq::kIq2xxsGrid[i];
       for (int j = 0; j < 8; ++j) iq2xxs_f32[i][j] = static_cast<float>((g >> (8 * j)) & 0xFFu);
+    }
+    for (int i = 0; i < 1024; ++i) {
+      const uint64_t g = xenithium::nemochonk::iq::kIq2sGrid[i];
+      for (int j = 0; j < 8; ++j) iq2s_f32[i][j] = static_cast<float>((g >> (8 * j)) & 0xFFu);
     }
     for (int i = 0; i < 512; ++i) {
       const uint32_t g = xenithium::nemochonk::iq::kIq3sGrid[i];
@@ -244,9 +249,7 @@ inline void dot_iq_row_avx2(const uint8_t *src_row, int cols, uint8_t fmt,
         for (int t = 0; t < K; ++t) { sub0[t] = _mm256_setzero_ps(); sub1[t] = _mm256_setzero_ps(); }
         for (int l = 0; l < 4; ++l) {
           const int gidx = static_cast<int>(qs_ib[l]) | ((static_cast<int>(qhb) << (8 - 2 * l)) & 0x300);
-          const uint64_t g64 = xenithium::nemochonk::iq::kIq2sGrid[gidx];
-          const __m128i raw8 = _mm_cvtsi64_si128(static_cast<int64_t>(g64));
-          const __m256 mag = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(raw8));
+          const __m256 mag = _mm256_load_ps(tbl.iq2s_f32[gidx]);
           const __m256 sm = _mm256_castsi256_ps(
               _mm256_load_si256(reinterpret_cast<const __m256i *>(tbl.sign_mask[sg_ib[l]])));
           const __m256 w = _mm256_xor_ps(mag, sm);
@@ -552,6 +555,8 @@ struct Hy41CpuMoePool::Impl {
   std::vector<float> act_odd_buf;  // [n_sub * 8 * (moe_inter / 2)]
   std::vector<float> act_f32_buf;  // [n_sub * 8 * moe_inter] (for IQ down_proj)
   std::vector<float> dn_part_buf;  // [n_sub * 8 * moe_hidden]
+  std::vector<uint16_t> lat_rot_buf;  // reusable Hadamard input scratch
+  std::vector<float> tmp_had_act;     // reusable Hadamard activation scratch
 
   explicit Impl(int nt) : n_threads(std::max(1, nt)) {
     if (n_threads > 1) {
@@ -748,7 +753,6 @@ struct Hy41CpuMoePool::Impl {
     if ((any_gu_iq && (moe_hidden % 256) != 0) || (any_dn_iq && (moe_inter % 256) != 0)) {
       throw std::invalid_argument("Hy41CpuMoePool: IQ format requires dims multiples of 256");
     }
-    std::vector<uint16_t> lat_rot_buf;
     const uint16_t *lat_in_use = lat_in_bf16;
     if (hadamard_block > 0) {
       kernels::validate_hadamard_block(hadamard_block, moe_hidden, "hy41 cpu_moe hidden");
@@ -772,7 +776,15 @@ struct Hy41CpuMoePool::Impl {
       for (int r = 0; r < total_rows; ++r) {
         const uint16_t *src = lat_in_use + static_cast<size_t>(r) * static_cast<size_t>(moe_hidden);
         float *dst = x_f32_buf.data() + static_cast<size_t>(r) * static_cast<size_t>(moe_hidden);
-        for (int c = 0; c < moe_hidden; ++c) dst[c] = bf16_bits_to_f32(src[c]);
+        int c = 0;
+#if defined(__AVX2__)
+        for (; c + 8 <= moe_hidden; c += 8) {
+          const __m128i b16 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(src + c));
+          const __m256i u32 = _mm256_slli_epi32(_mm256_cvtepu16_epi32(b16), 16);
+          _mm256_storeu_ps(dst + c, _mm256_castsi256_ps(u32));
+        }
+#endif
+        for (; c < moe_hidden; ++c) dst[c] = bf16_bits_to_f32(src[c]);
       }
     }
     if (any_dn_int4) {
@@ -786,13 +798,13 @@ struct Hy41CpuMoePool::Impl {
 
     // 2. Stage A: gate_up + SwiGLU(limit) + BF16 rounding -> even/odd split activations
     // Tile size = 32 output rows (16 even/odd pairs -> zero false sharing!)
-    constexpr int kTile = 32;
-    const int gu_tiles = (moe_inter + kTile - 1) / kTile;
+    const int tile_a = (n_sub <= 2 && !any_dn_int4 && (moe_inter % 16) == 0) ? 16 : 32;
+    const int gu_tiles = (moe_inter + tile_a - 1) / tile_a;
     parallel_for(n_sub * gu_tiles, [&](int task_id) {
       const int sj_idx = task_id / gu_tiles;
       const int tile = task_id % gu_tiles;
-      const int r0 = tile * kTile;
-      const int r1 = std::min(moe_inter, r0 + kTile);
+      const int r0 = tile * tile_a;
+      const int r1 = std::min(moe_inter, r0 + tile_a);
       const SubJob &sj = sub_jobs[static_cast<size_t>(sj_idx)];
       const int k = sj.k;
 
@@ -845,7 +857,8 @@ struct Hy41CpuMoePool::Impl {
     });
 
     if (hadamard_block > 0) {
-      std::vector<float> tmp_act(static_cast<size_t>(moe_inter));
+      tmp_had_act.resize(static_cast<size_t>(moe_inter));
+      auto &tmp_act = tmp_had_act;
       for (int sj_idx = 0; sj_idx < n_sub; ++sj_idx) {
         const SubJob &sj = sub_jobs[static_cast<size_t>(sj_idx)];
         const bool dn_iq = (0u != sj.dn_fmt);
@@ -869,12 +882,13 @@ struct Hy41CpuMoePool::Impl {
     }
 
     // 3. Stage B: down_proj * tok_w -> per-subjob partial buffers (100% deterministic!)
-    const int dn_tiles = (moe_hidden + kTile - 1) / kTile;
+    const int tile_b = (n_sub <= 2 && (moe_hidden % 16) == 0) ? 16 : 32;
+    const int dn_tiles = (moe_hidden + tile_b - 1) / tile_b;
     parallel_for(n_sub * dn_tiles, [&](int task_id) {
       const int sj_idx = task_id / dn_tiles;
       const int tile = task_id % dn_tiles;
-      const int r0 = tile * kTile;
-      const int r1 = std::min(moe_hidden, r0 + kTile);
+      const int r0 = tile * tile_b;
+      const int r1 = std::min(moe_hidden, r0 + tile_b);
       const SubJob &sj = sub_jobs[static_cast<size_t>(sj_idx)];
       const int k = sj.k;
 
@@ -919,7 +933,15 @@ struct Hy41CpuMoePool::Impl {
       for (int t = 0; t < sj.k; ++t) {
         float *dst = lat_out_f32 + static_cast<size_t>(sj.tok_pos[t]) * static_cast<size_t>(moe_hidden);
         const float *src = p_base + static_cast<size_t>(t) * static_cast<size_t>(moe_hidden);
-        for (int o = 0; o < moe_hidden; ++o) dst[o] += src[o];
+        int o = 0;
+#if defined(__AVX2__)
+        for (; o + 8 <= moe_hidden; o += 8) {
+          const __m256 a = _mm256_loadu_ps(dst + o);
+          const __m256 b = _mm256_loadu_ps(src + o);
+          _mm256_storeu_ps(dst + o, _mm256_add_ps(a, b));
+        }
+#endif
+        for (; o < moe_hidden; ++o) dst[o] += src[o];
       }
     }
   }
