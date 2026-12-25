@@ -98,14 +98,37 @@ Ling33GpuEngine::Ling33GpuEngine(Fabric &fab, const model::Checkpoint &ck, const
   opt_.bcs_pf_on = env_bool("XEN_LING33_BCS_PREFILL", opt_.bcs_pf_on);
   opt_.copy_lookup = env_bool("XEN_LING33_COPY_LOOKUP", opt_.copy_lookup);
   graphs_enabled_ = env_bool("XEN_LING33_GRAPHS", opt_.graphs);
+  pf_pcie_stream_opt_ = env_bool("XEN_LING33_PF_PCIE_STREAM", false);
+  if (const char *em = std::getenv("XEN_LING33_PF_STREAM_MIN_ROWS"); em && *em) {
+    pf_stream_min_rows_ = std::max(1, std::atoi(em));
+  }
+  if (const char *es = std::getenv("XEN_LING33_PF_STREAM_SLAB_MB"); es && *es) {
+    pf_stream_slab_mb_ = static_cast<size_t>(std::clamp(std::atoi(es), 16, 64));
+  }
   max_pf_rows_ = std::clamp(opt_.prefill_chunk > 0 ? opt_.prefill_chunk : 64, 1, 64);
   max_buf_rows_ = std::max(opt_.max_rows, max_pf_rows_);
   spec_tape_rows_ = std::clamp(opt_.copy_lookup_rows, 1, std::min(opt_.max_rows, 16));
 
+  bool any_integrated = false;
+  for (int r = 0; r < tp_; ++r) {
+    if (fab_.device(static_cast<size_t>(r)).has(sycl::aspect::ext_oneapi_is_integrated_gpu)) {
+      any_integrated = true;
+    }
+  }
   summary_ = detect_ling33_pack_summary(ck, cfg_);
   plan_ = plan_ling33_placement(cfg_, summary_, tp_, opt_.vram_gib, opt_.reserve_gib,
                                 opt_.max_ctx, opt_.slots, opt_.kv_int4 ? 0 : 1,
                                 opt_.cpu_embed, opt_.kv_token_split);
+  const int e_local0 = cfg_.expert_range(0, tp_).count;
+  const auto pf_budget = rt::compute_bcs_stream_budget(
+      pf_pcie_stream_opt_, any_integrated, e_local0 - plan_.hot_experts_per_layer_per_card,
+      pf_stream_slab_mb_, 16u, 64u, /*need_third_work_slab=*/false);
+  if (pf_budget.enabled) {
+    const double pf_gib = static_cast<double>(pf_budget.total_vram_bytes) / 1073741824.0;
+    plan_ = plan_ling33_placement(cfg_, summary_, tp_, opt_.vram_gib, opt_.reserve_gib + pf_gib,
+                                  opt_.max_ctx, opt_.slots, opt_.kv_int4 ? 0 : 1,
+                                  opt_.cpu_embed, opt_.kv_token_split);
+  }
 
   // Size host-RAM prefix cache snapshots strictly within prefix_cache_gib!
   if (opt_.prefix_cache && opt_.prefix_cache_gib > 0.0) {
@@ -121,6 +144,47 @@ Ling33GpuEngine::Ling33GpuEngine(Fabric &fab, const model::Checkpoint &ck, const
 
   try {
     load_weights(ck);
+
+    bool any_cold = false;
+    for (int r = 0; r < tp_; ++r) {
+      for (const auto &ld : ranks_[static_cast<size_t>(r)].layers) {
+        if (ld.exp_cold_count > 0) any_cold = true;
+      }
+    }
+    if (any_cold && pf_pcie_stream_opt_ && !any_integrated) {
+      const size_t slab_bytes = pf_stream_slab_mb_ * 1024u * 1024u;
+      const size_t rk_bytes = static_cast<size_t>(max_buf_rows_) * static_cast<size_t>(cfg_.topk) * sizeof(int32_t);
+      bool all_ok = true;
+      for (int r = 0; r < tp_; ++r) {
+        auto &rs = ranks_[static_cast<size_t>(r)];
+        if (!rs.pf_streamer.init(fab_, static_cast<size_t>(r), slab_bytes, /*need_third_work_slab=*/false)) {
+          all_ok = false;
+          break;
+        }
+        rs.pf_topk_ids_host = static_cast<int32_t *>(fab_.alloc_host(rk_bytes));
+        for (int b = 0; b < 2; ++b) {
+          rs.pf_rk_slot_host[b] = static_cast<int32_t *>(fab_.alloc_host(rk_bytes));
+          rs.pf_rk_slot_dev[b] = static_cast<int32_t *>(fab_.alloc(static_cast<size_t>(r), rk_bytes));
+        }
+        rs.pf_groups.reserve(128);
+        rs.pf_group_ces.reserve(512);
+        rs.pf_group_spans.reserve(512);
+      }
+      if (all_ok) {
+        pf_pcie_stream_active_ = true;
+      } else {
+        for (int r = 0; r < tp_; ++r) {
+          auto &rs = ranks_[static_cast<size_t>(r)];
+          rs.pf_streamer.shutdown(fab_);
+          if (rs.pf_topk_ids_host) { fab_.release(rs.pf_topk_ids_host); rs.pf_topk_ids_host = nullptr; }
+          for (int b = 0; b < 2; ++b) {
+            if (rs.pf_rk_slot_host[b]) { fab_.release(rs.pf_rk_slot_host[b]); rs.pf_rk_slot_host[b] = nullptr; }
+            if (rs.pf_rk_slot_dev[b]) { fab_.release(rs.pf_rk_slot_dev[b]); rs.pf_rk_slot_dev[b] = nullptr; }
+          }
+        }
+        pf_pcie_stream_active_ = false;
+      }
+    }
 
     std::vector<sycl::queue *> qs;
     qs.reserve(static_cast<size_t>(tp_));
@@ -147,6 +211,14 @@ Ling33GpuEngine::~Ling33GpuEngine() noexcept {
     for (int r = 0; r < tp_; ++r) {
       auto &rs = ranks_[static_cast<size_t>(r)];
       auto &q = fab_.compute(static_cast<size_t>(r));
+      q.wait();  // drain all in-flight CCS kernels before releasing BCS staging slabs/slot buffers
+      rs.pf_moe_valid[0] = rs.pf_moe_valid[1] = false;
+      rs.pf_streamer.shutdown(fab_);
+      if (rs.pf_topk_ids_host) { fab_.release(rs.pf_topk_ids_host); rs.pf_topk_ids_host = nullptr; }
+      for (int b = 0; b < 2; ++b) {
+        if (rs.pf_rk_slot_host[b]) { fab_.release(rs.pf_rk_slot_host[b]); rs.pf_rk_slot_host[b] = nullptr; }
+        if (rs.pf_rk_slot_dev[b]) { fab_.release(rs.pf_rk_slot_dev[b]); rs.pf_rk_slot_dev[b] = nullptr; }
+      }
       free_ling33_iq_tables(q, rs.iq_tables);
 
       auto rel = [&](void *p) { if (p) fab_.release(p); };
@@ -1048,7 +1120,129 @@ void Ling33GpuEngine::run_prefill_chunk(int slot, const int32_t *tokens, int chu
         }
         const float exp_lim = cfg_.expert_limit(l);
         const int exp_tot = ld.exp_hot_count + ld.exp_cold_count;
-        if (ld.fmt.gu_fmt == Ling33ExpertFmt::int4_g128) {
+        const bool use_bcs_stream =
+            pf_pcie_stream_active_ && (chunk >= pf_stream_min_rows_) && (ld.exp_cold_count > 0) && rs.pf_streamer.active();
+        if (use_bcs_stream) {
+          if (!q.is_in_order()) {
+            throw std::invalid_argument("ling33: BCS cold streaming requires an in-order SYCL queue");
+          }
+          const int total_rk = chunk * cfg_.topk;
+          q.memcpy(rs.pf_topk_ids_host, rs.topk_ids, static_cast<size_t>(total_rk) * sizeof(int32_t)).wait();
+          rs.pf_cold_cnt_tmp.assign(static_cast<size_t>(ld.exp_cold_count), 0);
+          for (int i = 0; i < total_rk; ++i) {
+            const int le = rs.pf_topk_ids_host[i] - ld.exp_begin;
+            if (le >= ld.exp_hot_count && le < exp_tot) {
+              rs.pf_cold_cnt_tmp[static_cast<size_t>(le - ld.exp_hot_count)]++;
+            }
+          }
+          const bool is_int4 = (ld.fmt.gu_fmt == Ling33ExpertFmt::int4_g128);
+          size_t gu_a_e = 0, gu_b_e = 0, dn_a_e = 0, dn_b_e = 0;
+          rt::ColdExpertHostBases hb{};
+          if (is_int4) {
+            gu_a_e = static_cast<size_t>(2 * cfg_.moe_intermediate) * static_cast<size_t>(cfg_.hidden / 8) * sizeof(uint32_t);
+            gu_b_e = static_cast<size_t>(2 * cfg_.moe_intermediate) * static_cast<size_t>(cfg_.hidden / 128) * sizeof(uint16_t);
+            dn_a_e = static_cast<size_t>(cfg_.hidden) * static_cast<size_t>(cfg_.moe_intermediate / 8) * sizeof(uint32_t);
+            dn_b_e = static_cast<size_t>(cfg_.hidden) * static_cast<size_t>(cfg_.moe_intermediate / 128) * sizeof(uint16_t);
+            hb.gu_a = reinterpret_cast<const uint8_t *>(ld.cold_gu_int4_pk_host);
+            hb.gu_b = reinterpret_cast<const uint8_t *>(ld.cold_gu_int4_sc_host);
+            hb.dn_a = reinterpret_cast<const uint8_t *>(ld.cold_dn_int4_pk_host);
+            hb.dn_b = reinterpret_cast<const uint8_t *>(ld.cold_dn_int4_sc_host);
+          } else {
+            const size_t bb = static_cast<size_t>(ling33_iq_block_bytes(ld.fmt.gu_fmt));
+            gu_a_e = static_cast<size_t>(2 * cfg_.moe_intermediate) * static_cast<size_t>(cfg_.hidden / 256) * bb;
+            dn_a_e = static_cast<size_t>(cfg_.hidden) * static_cast<size_t>(cfg_.moe_intermediate / 256) * bb;
+            hb.gu_a = reinterpret_cast<const uint8_t *>(ld.cold_gu_iq_host);
+            hb.dn_a = reinterpret_cast<const uint8_t *>(ld.cold_dn_iq_host);
+          }
+          const rt::SlabLayout lay = rt::compute_slab_layout(rs.pf_streamer.slab_bytes(), gu_a_e, gu_b_e, dn_a_e, dn_b_e, 16);
+          rt::plan_cold_expert_groups(
+              rs.pf_cold_cnt_tmp.data(), ld.exp_cold_count, lay, hb,
+              rs.pf_streamer.stage_slab(0), rs.pf_streamer.stage_slab(1),
+              /*job_m_cap=*/1, /*max_jobs_per_group=*/65536,
+              rs.pf_groups, rs.pf_group_ces, rs.pf_group_spans);
+
+          auto await_moe = [&](int b) {
+            const int idx = b & 1;
+            if (rs.pf_moe_valid[idx]) {
+              rs.pf_moe_ev[idx].wait();
+              rs.pf_moe_valid[idx] = false;
+            }
+          };
+
+          // Overlap BCS Group 0 DMA (direct SOA-16, zero repack!) with hot-only MoE pass on `q`
+          const int K = static_cast<int>(rs.pf_groups.size());
+          if (K > 0) {
+            await_moe(0);  // symmetric cross-layer CCS drain on both staging slots before kicking Group 0
+            await_moe(1);
+            rs.pf_streamer.submit_group(0, rs.pf_group_spans.data() + rs.pf_groups[0].span_begin,
+                                        static_cast<size_t>(rs.pf_groups[0].n_spans));
+          }
+
+          if (ld.exp_hot_count == 0) {
+            q.memset(rs.moe_part, 0, static_cast<size_t>(chunk) * static_cast<size_t>(cfg_.hidden) * sizeof(float));
+          } else if (is_int4) {
+            k_ling33_moe_int4_g128_esimd(q, chunk, cfg_.topk, cfg_.hidden, cfg_.moe_intermediate,
+                                         ld.exp_begin, ld.exp_hot_count, ld.exp_hot_count, moe_x, rs.topk_ids, rs.topk_w,
+                                         ld.gu_int4_pk, ld.gu_int4_sc, ld.dn_int4_pk, ld.dn_int4_sc,
+                                         nullptr, nullptr, nullptr, nullptr,
+                                         rs.moe_act, rs.moe_part, exp_lim, cfg_.hadamard_block);
+          } else if (ling33_fmt_is_iq(ld.fmt.gu_fmt)) {
+            k_ling33_moe_iq_esimd(q, ld.fmt.gu_fmt, chunk, cfg_.topk, cfg_.hidden, cfg_.moe_intermediate,
+                                  ld.exp_begin, ld.exp_hot_count, ld.exp_hot_count, moe_x, rs.topk_ids, rs.topk_w,
+                                  ld.gu_iq_soa16, ld.dn_iq_soa16, nullptr, nullptr,
+                                  rs.iq_tables, rs.moe_act, rs.moe_part, exp_lim, cfg_.hadamard_block);
+          }
+
+          rs.pf_ce_to_slot_tmp.assign(static_cast<size_t>(ld.exp_cold_count), -1);
+          for (int k = 0; k < K; ++k) {
+            const int buf = k & 1;
+            const int next = (k + 1) & 1;
+            const auto &grp = rs.pf_groups[static_cast<size_t>(k)];
+            uint8_t *stage = rs.pf_streamer.stage_slab(buf);
+
+            // (a) RAW guard on stage[buf]
+            rs.pf_streamer.wait_group(buf);
+            // (b) Kick Group k+1 DMA into stage[next] BEFORE enqueuing Group k MoE compute
+            if (k + 1 < K) {
+              await_moe(next);  // WAR guard on stage[next]
+              rs.pf_streamer.submit_group(next, rs.pf_group_spans.data() + rs.pf_groups[static_cast<size_t>(k + 1)].span_begin,
+                                          static_cast<size_t>(rs.pf_groups[static_cast<size_t>(k + 1)].n_spans));
+            }
+            // (c) WAR guard on pf_rk_slot_host[buf] & pf_rk_slot_dev[buf]
+            await_moe(buf);
+
+            for (int ls = 0; ls < grp.n_exp; ++ls) {
+              rs.pf_ce_to_slot_tmp[static_cast<size_t>(rs.pf_group_ces[static_cast<size_t>(grp.exp_begin + ls)])] = ls;
+            }
+            for (int i = 0; i < total_rk; ++i) {
+              const int le = rs.pf_topk_ids_host[i] - ld.exp_begin;
+              const int ce = (le >= ld.exp_hot_count && le < exp_tot) ? (le - ld.exp_hot_count) : -1;
+              rs.pf_rk_slot_host[buf][i] = (ce >= 0) ? rs.pf_ce_to_slot_tmp[static_cast<size_t>(ce)] : -1;
+            }
+            for (int ls = 0; ls < grp.n_exp; ++ls) {
+              rs.pf_ce_to_slot_tmp[static_cast<size_t>(rs.pf_group_ces[static_cast<size_t>(grp.exp_begin + ls)])] = -1;
+            }
+            q.memcpy(rs.pf_rk_slot_dev[buf], rs.pf_rk_slot_host[buf], static_cast<size_t>(total_rk) * sizeof(int32_t));
+            if (is_int4) {
+              rs.pf_moe_ev[buf] = k_ling33_moe_slab_int4_esimd(
+                  q, chunk, cfg_.topk, cfg_.hidden, cfg_.moe_intermediate,
+                  moe_x, rs.pf_rk_slot_dev[buf], rs.topk_w,
+                  reinterpret_cast<const uint32_t *>(stage + lay.gu_a_off),
+                  reinterpret_cast<const uint16_t *>(stage + lay.gu_b_off),
+                  reinterpret_cast<const uint32_t *>(stage + lay.dn_a_off),
+                  reinterpret_cast<const uint16_t *>(stage + lay.dn_b_off),
+                  rs.moe_act, rs.moe_part, exp_lim, cfg_.hadamard_block);
+            } else {
+              rs.pf_moe_ev[buf] = k_ling33_moe_slab_iq_esimd(
+                  q, ld.fmt.gu_fmt, chunk, cfg_.topk, cfg_.hidden, cfg_.moe_intermediate,
+                  moe_x, rs.pf_rk_slot_dev[buf], rs.topk_w,
+                  reinterpret_cast<const uint16_t *>(stage + lay.gu_a_off),
+                  reinterpret_cast<const uint16_t *>(stage + lay.dn_a_off),
+                  rs.iq_tables, rs.moe_act, rs.moe_part, exp_lim, cfg_.hadamard_block);
+            }
+            rs.pf_moe_valid[buf] = true;
+          }
+        } else if (ld.fmt.gu_fmt == Ling33ExpertFmt::int4_g128) {
           k_ling33_moe_int4_g128_esimd(q, chunk, cfg_.topk, cfg_.hidden, cfg_.moe_intermediate,
                                        ld.exp_begin, ld.exp_hot_count, exp_tot, moe_x, rs.topk_ids, rs.topk_w,
                                        ld.gu_int4_pk, ld.gu_int4_sc, ld.dn_int4_pk, ld.dn_int4_sc,

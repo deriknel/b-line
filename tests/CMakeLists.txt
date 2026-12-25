@@ -394,3 +394,6 @@ xenithium_test(hy41-sparse-reuse-host SOURCE test_hy41_sparse_reuse_host.cpp LIB
 xenithium_test(hadamard-weight-host SOURCE test_hadamard_weight_host.cpp LIBS xenithium_model xenithium_hy41_cpu_moe xenithium_util Threads::Threads)
 target_include_directories(xenithium-test-hadamard-weight-host PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 target_include_directories(xenithium-test-hy41-sparse-reuse-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
+
+xenithium_test(bcs-cold-stream-host SOURCE test_bcs_cold_stream_host.cpp LIBS xenithium_util)
+target_include_directories(xenithium-test-bcs-cold-stream-host PRIVATE /include)

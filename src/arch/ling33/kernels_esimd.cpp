@@ -2659,4 +2659,307 @@ sycl::event k_ling33_wire_i8_reduce_add_esimd(
   });
 }
 
+// ---------------------------------------------------------------------------
+// Direct SOA-16 BCS-streamed cold-expert slab MoE kernels (PORTING-COOKBOOK §B.7 #4)
+// ---------------------------------------------------------------------------
+
+struct MoeSlabInt4GuArgs {
+  const bf16 *x_in;
+  const int32_t *rk_slab_slot;
+  const uint32_t *slab_gu_pk;
+  const uint16_t *slab_gu_sc;
+  bf16 *act_scratch;
+  int rows;
+  int topk;
+  int hidden;
+  int moe_inter;
+  float swiglu_limit;
+};
+static_assert(sizeof(MoeSlabInt4GuArgs) <= 128, "compact ESIMD payload");
+
+struct MoeSlabInt4DnArgs {
+  const bf16 *act_scratch;
+  const int32_t *rk_slab_slot;
+  const float *topk_w;
+  const uint32_t *slab_dn_pk;
+  const uint16_t *slab_dn_sc;
+  float *out_f32_accum;
+  int rows;
+  int topk;
+  int hidden;
+  int moe_inter;
+};
+static_assert(sizeof(MoeSlabInt4DnArgs) <= 128, "compact ESIMD payload");
+
+struct MoeSlabIqGuArgs {
+  const bf16 *x_in;
+  const int32_t *rk_slab_slot;
+  const uint16_t *slab_gu_iq;
+  const uint64_t *grid_bf16;
+  const uint8_t *ksigns_128;
+  bf16 *act_scratch;
+  int rows;
+  int topk;
+  int hidden;
+  int moe_inter;
+  int block_bytes;
+  float swiglu_limit;
+};
+static_assert(sizeof(MoeSlabIqGuArgs) <= 128, "compact ESIMD payload");
+
+struct MoeSlabIqDnArgs {
+  const bf16 *act_scratch;
+  const int32_t *rk_slab_slot;
+  const float *topk_w;
+  const uint16_t *slab_dn_iq;
+  const uint64_t *grid_bf16;
+  const uint8_t *ksigns_128;
+  float *out_f32_accum;
+  int rows;
+  int topk;
+  int hidden;
+  int moe_inter;
+  int block_bytes;
+};
+static_assert(sizeof(MoeSlabIqDnArgs) <= 128, "compact ESIMD payload");
+
+template <bool StreamL2> struct Ling33MoeSlabInt4GuK;
+template <bool StreamL2> struct Ling33MoeSlabInt4DnK;
+template <int IqKind, bool StreamL2> struct Ling33MoeSlabIqGuK;
+template <int IqKind, bool StreamL2> struct Ling33MoeSlabIqDnK;
+
+sycl::event k_ling33_moe_slab_int4_esimd(
+    sycl::queue &q, int rows, int topk, int hidden, int moe_inter,
+    const bf16 *x_in, const int32_t *rk_slab_slot, const float *topk_w,
+    const uint32_t *slab_gu_pk, const uint16_t *slab_gu_sc,
+    const uint32_t *slab_dn_pk, const uint16_t *slab_dn_sc,
+    bf16 *act_scratch, float *out_f32_accum, float swiglu_limit, int hadamard_block) {
+  if (rows <= 0 || topk <= 0 || (hidden % 128) != 0 || (moe_inter % 128) != 0) {
+    throw std::invalid_argument("k_ling33_moe_slab_int4_esimd: invalid dims");
+  }
+  if (hadamard_block > 0) kernels::validate_hadamard_block(hadamard_block, moe_inter, "ling33 slab int4 moe_inter");
+  const bool use_stuc = ling33_allow_stream_l2(q, true);
+  const MoeSlabInt4GuArgs ga{x_in, rk_slab_slot, slab_gu_pk, slab_gu_sc, act_scratch,
+                             rows, topk, hidden, moe_inter, swiglu_limit};
+  const MoeSlabInt4DnArgs da{act_scratch, rk_slab_slot, topk_w, slab_dn_pk, slab_dn_sc, out_f32_accum,
+                             rows, topk, hidden, moe_inter};
+  const size_t kWg = 16;
+
+  auto launch = [&](auto st_tag) -> sycl::event {
+    constexpr bool StreamL2 = decltype(st_tag)::value;
+    const size_t gu_work = static_cast<size_t>(rows) * static_cast<size_t>(topk) * static_cast<size_t>(moe_inter);
+    sycl::event ev_gu = q.submit([&](sycl::handler &h) {
+      h.parallel_for<Ling33MoeSlabInt4GuK<StreamL2>>(
+          sycl::nd_range<1>(sycl::range<1>(gu_work), sycl::range<1>(kWg)),
+          [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            const size_t gid = it.get_global_id(0);
+            const size_t pair = gid / static_cast<size_t>(ga.moe_inter);
+            const int o = static_cast<int>(gid - pair * static_cast<size_t>(ga.moe_inter));
+            const int r = static_cast<int>(pair / static_cast<size_t>(ga.topk));
+            const int k = static_cast<int>(pair - static_cast<size_t>(r) * static_cast<size_t>(ga.topk));
+            const size_t rk = static_cast<size_t>(r) * static_cast<size_t>(ga.topk) + static_cast<size_t>(k);
+            const int idx_e = ga.rk_slab_slot[rk];
+            if (idx_e < 0) return;
+
+            const int n_grp = ga.hidden / 128;
+            const int gu_tiles = (2 * ga.moe_inter) / 16;
+            const int g_tile = o / 16;
+            const int u_tile = (o + ga.moe_inter) / 16;
+            const int lane = o & 15;
+            const size_t exp_pk_stride = static_cast<size_t>(gu_tiles) * static_cast<size_t>(n_grp) * 256u;
+            const size_t exp_sc_stride = static_cast<size_t>(gu_tiles) * static_cast<size_t>(n_grp) * 16u;
+            const uint32_t *g_pk = ga.slab_gu_pk + static_cast<size_t>(idx_e) * exp_pk_stride + static_cast<size_t>(g_tile) * static_cast<size_t>(n_grp) * 256u;
+            const uint16_t *g_sc = ga.slab_gu_sc + static_cast<size_t>(idx_e) * exp_sc_stride + static_cast<size_t>(g_tile) * static_cast<size_t>(n_grp) * 16u;
+            const uint32_t *u_pk = ga.slab_gu_pk + static_cast<size_t>(idx_e) * exp_pk_stride + static_cast<size_t>(u_tile) * static_cast<size_t>(n_grp) * 256u;
+            const uint16_t *u_sc = ga.slab_gu_sc + static_cast<size_t>(idx_e) * exp_sc_stride + static_cast<size_t>(u_tile) * static_cast<size_t>(n_grp) * 16u;
+            const bf16 *xp = ga.x_in + static_cast<size_t>(r) * static_cast<size_t>(ga.hidden);
+
+            float g_acc = 0.0f, u_acc = 0.0f;
+            for (int grp = 0; grp < n_grp; ++grp) {
+              esimd::simd<bf16, 128> xb = esimd::block_load<bf16, 128>(xp + grp * 128);
+              const float sg = fp16_bits_to_f32(g_sc[grp * 16 + lane]);
+              const float su = fp16_bits_to_f32(u_sc[grp * 16 + lane]);
+              esimd::simd<uint32_t, 16> gp = load_maybe_stream<uint32_t, 16, StreamL2>(g_pk + grp * 256 + lane * 16);
+              esimd::simd<uint32_t, 16> up = load_maybe_stream<uint32_t, 16, StreamL2>(u_pk + grp * 256 + lane * 16);
+              esimd::simd<float, 16> gs(0.0f), us(0.0f);
+              for (int b = 0; b < 8; ++b) {
+                esimd::simd<float, 16> xf = xb.select<16, 8>(b);
+                esimd::simd<int32_t, 16> gi = esimd::simd<int32_t, 16>((gp >> (4 * b)) & 0xFu) - 8;
+                esimd::simd<int32_t, 16> ui = esimd::simd<int32_t, 16>((up >> (4 * b)) & 0xFu) - 8;
+                gs += xf * esimd::simd<float, 16>(gi);
+                us += xf * esimd::simd<float, 16>(ui);
+              }
+              g_acc += hsum16(gs) * sg;
+              u_acc += hsum16(us) * su;
+            }
+            ga.act_scratch[rk * static_cast<size_t>(ga.moe_inter) + static_cast<size_t>(o)] =
+                static_cast<bf16>(scalar_swiglu_clamped(g_acc, u_acc, ga.swiglu_limit));
+          });
+    });
+
+    if (hadamard_block > 0) {
+      ev_gu = kernels::hadamard_transform_bf16(q, act_scratch, act_scratch, rows * topk, moe_inter, hadamard_block, 0, 0, &ev_gu);
+    }
+    const size_t dn_work = static_cast<size_t>(rows) * static_cast<size_t>(hidden);
+    return q.submit([&](sycl::handler &h) {
+      h.depends_on(ev_gu);
+      h.parallel_for<Ling33MoeSlabInt4DnK<StreamL2>>(
+          sycl::nd_range<1>(sycl::range<1>(dn_work), sycl::range<1>(kWg)),
+          [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            const size_t gid = it.get_global_id(0);
+            const int r = static_cast<int>(gid / static_cast<size_t>(da.hidden));
+            const int o = static_cast<int>(gid - static_cast<size_t>(r) * static_cast<size_t>(da.hidden));
+            const int n_grp = da.moe_inter / 128;
+            const int dn_tiles = da.hidden / 16;
+            const int tile = o / 16;
+            const int lane = o & 15;
+            const size_t exp_pk_stride = static_cast<size_t>(dn_tiles) * static_cast<size_t>(n_grp) * 256u;
+            const size_t exp_sc_stride = static_cast<size_t>(dn_tiles) * static_cast<size_t>(n_grp) * 16u;
+            float total = 0.0f;
+            bool touched = false;
+            for (int k = 0; k < da.topk; ++k) {
+              const size_t rk = static_cast<size_t>(r) * static_cast<size_t>(da.topk) + static_cast<size_t>(k);
+              const int idx_e = da.rk_slab_slot[rk];
+              if (idx_e < 0) continue;
+              touched = true;
+              const float rw = da.topk_w[rk];
+              const bf16 *ap = da.act_scratch + rk * static_cast<size_t>(da.moe_inter);
+              const uint32_t *d_pk = da.slab_dn_pk + static_cast<size_t>(idx_e) * exp_pk_stride + static_cast<size_t>(tile) * static_cast<size_t>(n_grp) * 256u;
+              const uint16_t *d_sc = da.slab_dn_sc + static_cast<size_t>(idx_e) * exp_sc_stride + static_cast<size_t>(tile) * static_cast<size_t>(n_grp) * 16u;
+              float d_acc = 0.0f;
+              for (int grp = 0; grp < n_grp; ++grp) {
+                esimd::simd<bf16, 128> ab = esimd::block_load<bf16, 128>(ap + grp * 128);
+                const float sd = fp16_bits_to_f32(d_sc[grp * 16 + lane]);
+                esimd::simd<uint32_t, 16> dp = load_maybe_stream<uint32_t, 16, StreamL2>(d_pk + grp * 256 + lane * 16);
+                esimd::simd<float, 16> ds(0.0f);
+                for (int b = 0; b < 8; ++b) {
+                  esimd::simd<float, 16> af = ab.select<16, 8>(b);
+                  esimd::simd<int32_t, 16> di = esimd::simd<int32_t, 16>((dp >> (4 * b)) & 0xFu) - 8;
+                  ds += af * esimd::simd<float, 16>(di);
+                }
+                d_acc += hsum16(ds) * sd;
+              }
+              total += rw * d_acc;
+            }
+            if (touched) da.out_f32_accum[gid] += total;
+          });
+    });
+  };
+  return use_stuc ? launch(std::true_type{}) : launch(std::false_type{});
+}
+
+sycl::event k_ling33_moe_slab_iq_esimd(
+    sycl::queue &q, Ling33ExpertFmt fmt, int rows, int topk, int hidden, int moe_inter,
+    const bf16 *x_in, const int32_t *rk_slab_slot, const float *topk_w,
+    const uint16_t *slab_gu_iq, const uint16_t *slab_dn_iq,
+    const Ling33IqTablesDev &tables,
+    bf16 *act_scratch, float *out_f32_accum, float swiglu_limit, int hadamard_block) {
+  if (!ling33_fmt_is_iq(fmt) || rows <= 0 || topk <= 0 || (hidden % 256) != 0 || (moe_inter % 256) != 0) {
+    throw std::invalid_argument("k_ling33_moe_slab_iq_esimd: invalid IQ format or dims");
+  }
+  if (hadamard_block > 0) kernels::validate_hadamard_block(hadamard_block, moe_inter, "ling33 slab iq moe_inter");
+  const int bb = ling33_iq_block_bytes(fmt);
+  const uint64_t *grid = nullptr;
+  int kind = 0;
+  switch (fmt) {
+    case Ling33ExpertFmt::iq3_s:   kind = 0; grid = tables.iq3s_bf16; break;
+    case Ling33ExpertFmt::iq2_s:   kind = 1; grid = tables.iq2s_bf16; break;
+    case Ling33ExpertFmt::iq2_xs:  kind = 2; grid = tables.iq2xs_bf16; break;
+    case Ling33ExpertFmt::iq2_xxs: kind = 3; grid = tables.iq2xxs_bf16; break;
+    default: throw std::invalid_argument("k_ling33_moe_slab_iq_esimd: non-IQ format");
+  }
+
+  const bool use_stuc = ling33_allow_stream_l2(q, true);
+  const MoeSlabIqGuArgs ga{x_in, rk_slab_slot, slab_gu_iq, grid, tables.ksigns_128, act_scratch,
+                           rows, topk, hidden, moe_inter, bb, swiglu_limit};
+  const MoeSlabIqDnArgs da{act_scratch, rk_slab_slot, topk_w, slab_dn_iq, grid, tables.ksigns_128, out_f32_accum,
+                           rows, topk, hidden, moe_inter, bb};
+  const size_t kWg = 16;
+
+  auto dispatch_kind = [&](auto kind_tag, auto st_tag) -> sycl::event {
+    constexpr int IqKind = decltype(kind_tag)::value;
+    constexpr bool StreamL2 = decltype(st_tag)::value;
+    const size_t gu_work = static_cast<size_t>(rows) * static_cast<size_t>(topk) * static_cast<size_t>(moe_inter);
+    sycl::event ev_gu = q.submit([&](sycl::handler &h) {
+      h.parallel_for<Ling33MoeSlabIqGuK<IqKind, StreamL2>>(
+          sycl::nd_range<1>(sycl::range<1>(gu_work), sycl::range<1>(kWg)),
+          [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            const size_t gid = it.get_global_id(0);
+            const size_t pair = gid / static_cast<size_t>(ga.moe_inter);
+            const int o = static_cast<int>(gid - pair * static_cast<size_t>(ga.moe_inter));
+            const int r = static_cast<int>(pair / static_cast<size_t>(ga.topk));
+            const int k = static_cast<int>(pair - static_cast<size_t>(r) * static_cast<size_t>(ga.topk));
+            const size_t rk = static_cast<size_t>(r) * static_cast<size_t>(ga.topk) + static_cast<size_t>(k);
+            const int idx_e = ga.rk_slab_slot[rk];
+            if (idx_e < 0) return;
+
+            const int n_blk = ga.hidden / 256;
+            const int u16_per_blk = ga.block_bytes / 2;
+            const size_t blk_stride = static_cast<size_t>(u16_per_blk) * 16u;
+            const size_t tile_stride = static_cast<size_t>(n_blk) * blk_stride;
+            const size_t exp_stride = static_cast<size_t>((2 * ga.moe_inter) / 16) * tile_stride;
+            const int lane = o & 15;
+            const uint16_t *g_tile = ga.slab_gu_iq + static_cast<size_t>(idx_e) * exp_stride + static_cast<size_t>(o / 16) * tile_stride;
+            const uint16_t *u_tile = ga.slab_gu_iq + static_cast<size_t>(idx_e) * exp_stride + static_cast<size_t>((o + ga.moe_inter) / 16) * tile_stride;
+            const bf16 *xp = ga.x_in + static_cast<size_t>(r) * static_cast<size_t>(ga.hidden);
+
+            float g_acc = 0.0f, u_acc = 0.0f;
+            for (int b = 0; b < n_blk; ++b) {
+              const bf16 *xb = xp + b * 256;
+              g_acc += iq_block_dot_1lane<IqKind, StreamL2>(g_tile + static_cast<size_t>(b) * blk_stride, lane, xb, ga.grid_bf16, ga.ksigns_128);
+              u_acc += iq_block_dot_1lane<IqKind, StreamL2>(u_tile + static_cast<size_t>(b) * blk_stride, lane, xb, ga.grid_bf16, ga.ksigns_128);
+            }
+            ga.act_scratch[rk * static_cast<size_t>(ga.moe_inter) + static_cast<size_t>(o)] =
+                static_cast<bf16>(scalar_swiglu_clamped(g_acc, u_acc, ga.swiglu_limit));
+          });
+    });
+
+    if (hadamard_block > 0) {
+      ev_gu = kernels::hadamard_transform_bf16(q, act_scratch, act_scratch, rows * topk, moe_inter, hadamard_block, 0, 0, &ev_gu);
+    }
+    const size_t dn_work = static_cast<size_t>(rows) * static_cast<size_t>(hidden);
+    return q.submit([&](sycl::handler &h) {
+      h.depends_on(ev_gu);
+      h.parallel_for<Ling33MoeSlabIqDnK<IqKind, StreamL2>>(
+          sycl::nd_range<1>(sycl::range<1>(dn_work), sycl::range<1>(kWg)),
+          [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            const size_t gid = it.get_global_id(0);
+            const int r = static_cast<int>(gid / static_cast<size_t>(da.hidden));
+            const int o = static_cast<int>(gid - static_cast<size_t>(r) * static_cast<size_t>(da.hidden));
+            const int n_blk = da.moe_inter / 256;
+            const int u16_per_blk = da.block_bytes / 2;
+            const size_t blk_stride = static_cast<size_t>(u16_per_blk) * 16u;
+            const size_t tile_stride = static_cast<size_t>(n_blk) * blk_stride;
+            const size_t exp_stride = static_cast<size_t>(da.hidden / 16) * tile_stride;
+            const int lane = o & 15;
+
+            float total = 0.0f;
+            bool touched = false;
+            for (int k = 0; k < da.topk; ++k) {
+              const size_t rk = static_cast<size_t>(r) * static_cast<size_t>(da.topk) + static_cast<size_t>(k);
+              const int idx_e = da.rk_slab_slot[rk];
+              if (idx_e < 0) continue;
+              touched = true;
+              const uint16_t *d_tile = da.slab_dn_iq + static_cast<size_t>(idx_e) * exp_stride + static_cast<size_t>(o / 16) * tile_stride;
+              const bf16 *ap = da.act_scratch + rk * static_cast<size_t>(da.moe_inter);
+              float d_acc = 0.0f;
+              for (int b = 0; b < n_blk; ++b) {
+                d_acc += iq_block_dot_1lane<IqKind, StreamL2>(d_tile + static_cast<size_t>(b) * blk_stride, lane, ap + b * 256, da.grid_bf16, da.ksigns_128);
+              }
+              total += da.topk_w[rk] * d_acc;
+            }
+            if (touched) da.out_f32_accum[gid] += total;
+          });
+    });
+  };
+
+  auto dispatch_st = [&](auto kind_tag) {
+    return use_stuc ? dispatch_kind(kind_tag, std::true_type{}) : dispatch_kind(kind_tag, std::false_type{});
+  };
+  if (kind == 0) return dispatch_st(std::integral_constant<int, 0>{});
+  if (kind == 1) return dispatch_st(std::integral_constant<int, 1>{});
+  if (kind == 2) return dispatch_st(std::integral_constant<int, 2>{});
+  return dispatch_st(std::integral_constant<int, 3>{});
+}
+
 }  // namespace xenithium::arch::ling33

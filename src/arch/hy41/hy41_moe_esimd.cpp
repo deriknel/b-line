@@ -3647,4 +3647,145 @@ void k_hy41_moe_int4_soa16_prefill32_xmx(sycl::queue &q, int total_rows, int n_j
   }
 }
 
+struct Hy41RepackInt4Args {
+  const uint32_t *pk_in;
+  const uint16_t *sc_in;
+  uint32_t *pk_out;
+  uint16_t *sc_out;
+  int n_tiles;
+  int n_grp;
+  int k_u32;
+  int n_exp;
+};
+static_assert(sizeof(Hy41RepackInt4Args) <= 64, "compact ESIMD payload");
+
+struct Hy41RepackInt4Soa16K;
+
+sycl::event k_hy41_repack_int4_raw_to_soa16_esimd(
+    sycl::queue &q, int n_exp, int out_dim, int cols,
+    const uint32_t *pk_in, const uint16_t *sc_in,
+    uint32_t *pk_out, uint16_t *sc_out) {
+  if (n_exp <= 0) return sycl::event{};
+  if (!pk_in || !sc_in || !pk_out || !sc_out || out_dim <= 0 || cols <= 0 ||
+      (out_dim % 16) != 0 || (cols % 128) != 0) {
+    throw std::invalid_argument("k_hy41_repack_int4_raw_to_soa16_esimd: invalid geometry");
+  }
+  const int n_tiles = out_dim / 16;
+  const int n_grp = cols / 128;
+  const int k_u32 = cols / 8;
+  const size_t total_blocks = static_cast<size_t>(n_exp) * static_cast<size_t>(n_tiles) * static_cast<size_t>(n_grp);
+  const Hy41RepackInt4Args a{pk_in, sc_in, pk_out, sc_out, n_tiles, n_grp, k_u32, n_exp};
+  return q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41RepackInt4Soa16K>(
+        sycl::nd_range<1>(sycl::range<1>(total_blocks * 16u), sycl::range<1>(16u)),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          // SLM: 16x17 u32 (1088 B, stride-17 bank-conflict-free) + 16 u32 scales (64 B) = 1152 B
+          esimd::slm_init(1152u);
+          const size_t blk = it.get_group(0);
+          const uint32_t l = static_cast<uint32_t>(it.get_local_id(0));
+          const size_t blk_per_e = static_cast<size_t>(a.n_tiles) * static_cast<size_t>(a.n_grp);
+          const size_t e = blk / blk_per_e;
+          const size_t rem = blk - e * blk_per_e;
+          const size_t t = rem / static_cast<size_t>(a.n_grp);
+          const size_t g = rem - t * static_cast<size_t>(a.n_grp);
+          const size_t out_dim_sz = static_cast<size_t>(a.n_tiles) * 16u;
+          const size_t row = t * 16u + static_cast<size_t>(l);
+
+          const size_t pk_in_off = (e * out_dim_sz + row) * static_cast<size_t>(a.k_u32) + g * 16u;
+          const esimd::simd<uint32_t, 16> v = esimd::block_load<uint32_t, 16>(a.pk_in + pk_in_off);
+          const esimd::simd<uint32_t, 16> w_off(l * 17u * 4u, 4u);
+          esimd::slm_scatter<uint32_t, 16>(w_off, v);
+
+          const uint32_t sc = a.sc_in[(e * out_dim_sz + row) * static_cast<size_t>(a.n_grp) + g];
+          esimd::slm_scatter<uint32_t, 1>(esimd::simd<uint32_t, 1>(1088u + l * 4u),
+                                          esimd::simd<uint32_t, 1>(sc));
+          esimd::barrier();
+
+          const uint32_t w = l;
+          const esimd::simd<uint32_t, 16> col_off(w * 4u, 17u * 4u);
+          const esimd::simd<uint32_t, 16> col_v = esimd::slm_gather<uint32_t, 16>(col_off);
+          const size_t pk_out_off =
+              ((e * static_cast<size_t>(a.n_tiles) + t) * static_cast<size_t>(a.n_grp) + g) * 256u +
+              static_cast<size_t>(w) * 16u;
+          esimd::block_store<uint32_t, 16>(a.pk_out + pk_out_off, col_v);
+
+          if (l == 0u) {
+            const esimd::simd<uint32_t, 16> sc_u32 = esimd::slm_block_load<uint32_t, 16>(1088u);
+            const esimd::simd<uint16_t, 16> sc_u16 = sc_u32;
+            const size_t sc_out_off =
+                ((e * static_cast<size_t>(a.n_tiles) + t) * static_cast<size_t>(a.n_grp) + g) * 16u;
+            esimd::block_store<uint16_t, 16>(a.sc_out + sc_out_off, sc_u16);
+          }
+        });
+  });
+}
+
+struct Hy41RepackIqArgs {
+  const uint16_t *src;
+  uint16_t *dst;
+  int n_tiles;
+  int nb;
+  int n_u16;
+  int n_exp;
+};
+static_assert(sizeof(Hy41RepackIqArgs) <= 64, "compact ESIMD payload");
+
+struct Hy41RepackIqSoa16K;
+
+sycl::event k_hy41_repack_iq_raw_to_soa16_esimd(
+    sycl::queue &q, int n_exp, int out_dim, int cols, Hy41IqFmt fmt,
+    const uint16_t *src_raw, uint16_t *dst_soa16) {
+  if (n_exp <= 0) return sycl::event{};
+  const size_t blk_bytes = hy41_iq_block_bytes(fmt);
+  const int n_u16 = static_cast<int>(blk_bytes / 2u);
+  if (!src_raw || !dst_soa16 || out_dim <= 0 || cols <= 0 ||
+      (out_dim % 16) != 0 || (cols % 256) != 0 || blk_bytes == 0u ||
+      (blk_bytes % 2u) != 0 || n_u16 <= 0 || n_u16 > 64) {
+    throw std::invalid_argument("k_hy41_repack_iq_raw_to_soa16_esimd: invalid geometry");
+  }
+  const int n_tiles = out_dim / 16;
+  const int nb = cols / 256;
+  const size_t total_blocks = static_cast<size_t>(n_exp) * static_cast<size_t>(n_tiles) * static_cast<size_t>(nb);
+  const Hy41RepackIqArgs a{src_raw, dst_soa16, n_tiles, nb, n_u16, n_exp};
+  return q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41RepackIqSoa16K>(
+        sycl::nd_range<1>(sycl::range<1>(total_blocks * 16u), sycl::range<1>(16u)),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          // SLM: 16x65 u32 (4160 B -> 4224 B, stride-65 dwords: gcd(65, 32)==1, zero bank conflicts!)
+          esimd::slm_init(4224u);
+          const size_t blk = it.get_group(0);
+          const uint32_t lane = static_cast<uint32_t>(it.get_local_id(0));
+          const size_t blk_per_e = static_cast<size_t>(a.n_tiles) * static_cast<size_t>(a.nb);
+          const size_t e = blk / blk_per_e;
+          const size_t rem = blk - e * blk_per_e;
+          const size_t t = rem / static_cast<size_t>(a.nb);
+          const size_t b = rem - t * static_cast<size_t>(a.nb);
+          const size_t out_dim_sz = static_cast<size_t>(a.n_tiles) * 16u;
+          const size_t row = t * 16u + static_cast<size_t>(lane);
+          const size_t src_base =
+              ((e * out_dim_sz + row) * static_cast<size_t>(a.nb) + b) * static_cast<size_t>(a.n_u16);
+
+          // Bounds-exact 2-byte-safe scalar input loop (handles odd n_u16 = 33, 41, 55 with 0 overread)
+          const uint32_t slm_row = lane * 65u * 4u;
+          for (int w = 0; w < a.n_u16; ++w) {
+            const uint32_t val = a.src[src_base + static_cast<size_t>(w)];
+            esimd::slm_scatter<uint32_t, 1>(
+                esimd::simd<uint32_t, 1>(slm_row + static_cast<uint32_t>(w) * 4u),
+                esimd::simd<uint32_t, 1>(val));
+          }
+          esimd::barrier();
+
+          const size_t dst_base =
+              ((e * static_cast<size_t>(a.n_tiles) + t) * static_cast<size_t>(a.nb) + b) *
+              static_cast<size_t>(a.n_u16) * 16u;
+          for (int w = static_cast<int>(lane); w < a.n_u16; w += 16) {
+            const esimd::simd<uint32_t, 16> col_off(static_cast<uint32_t>(w) * 4u, 65u * 4u);
+            const esimd::simd<uint32_t, 16> col_u32 = esimd::slm_gather<uint32_t, 16>(col_off);
+            const esimd::simd<uint16_t, 16> col_u16 = col_u32;
+            esimd::block_store<uint16_t, 16>(a.dst + dst_base + static_cast<size_t>(w) * 16u, col_u16);
+          }
+        });
+  });
+}
+
 }  // namespace xenithium::arch::hy41

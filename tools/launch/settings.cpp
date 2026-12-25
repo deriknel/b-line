@@ -1172,6 +1172,30 @@ const char *brief_of(std::string_view key) {
        "\n"
        "Gives (more): + time to first token when images repeat across requests.\n"
        "Takes (more): - VRAM: each takes ~5 MiB (qwen38) or ~10 MiB (27B) per card at the default size."},
+      {"XEN_HY41_PF_PCIE_STREAM",
+       "Hy4.1 hybrid VRAM+RAM prefill (cold_ram > 0, discrete GPUs only): streams cold experts over PCIe via Battlemage BCS copy engines into a VRAM ping-pong slab for GPU XMX/ESIMD prefill. Decode stays on CPU AVX2.\n"
+       "\n"
+       "`0`  off (the default)\n"
+       "`1`  on (auto-off when pure VRAM or on integrated GPUs)\n"
+       "\n"
+       "Gives (1): + 2x-4x hybrid prefill speed.\n"
+       "Takes (1): - ~48 MiB VRAM/card when cold_ram > 0 (0 B when pure VRAM)."},
+      {"XEN_HY41_PF_STREAM_MIN_ROWS",
+       "With XEN_HY41_PF_PCIE_STREAM=1: minimum prefill batch rows before switching cold experts from CPU AVX2 to BCS PCIe streaming. Default `64`."},
+      {"XEN_HY41_PF_STREAM_SLAB_MB",
+       "With XEN_HY41_PF_PCIE_STREAM=1: per-slab VRAM size in MiB (`8`..`64`, default `16`; 3 slabs = 48 MiB when cold_ram > 0)."},
+      {"XEN_LING33_PF_PCIE_STREAM",
+       "Ling-3.3 hybrid VRAM+RAM prefill (cold_ram > 0, discrete GPUs only): streams SOA-16 cold experts over PCIe via Battlemage BCS copy engines into a 2-slab VRAM ping-pong buffer (zero repack).\n"
+       "\n"
+       "`0`  off (the default)\n"
+       "`1`  on (auto-off when pure VRAM or on integrated GPUs)\n"
+       "\n"
+       "Gives (1): + 5x-12x hybrid prefill speed.\n"
+       "Takes (1): - ~48 MiB VRAM/card when cold_ram > 0 (0 B when pure VRAM)."},
+      {"XEN_LING33_PF_STREAM_MIN_ROWS",
+       "With XEN_LING33_PF_PCIE_STREAM=1: minimum prefill chunk rows before switching cold experts to BCS PCIe streaming. Default `16`."},
+      {"XEN_LING33_PF_STREAM_SLAB_MB",
+       "With XEN_LING33_PF_PCIE_STREAM=1: per-slab VRAM size in MiB (`16`..`64`, default `24`; 2 slabs = 48 MiB when cold_ram > 0)."},
       {"XEN_VISION_EMB_CACHE_MB",
        "Muse, NemoChonk, Inkling 2 and Hy4.1 with image input: host RAM in MiB for the encoder's output of recent images. An image a chat sends again on its next turn is then not encoded again.\n"
        "\n"
@@ -2859,6 +2883,50 @@ std::vector<Spec> schema() {
     s.diag = true;
     s.choices = {"", "peer", "all", "none"};
     s.names = {{"", "mailboxes (default)"}, {"peer", "mailboxes"}, {"all", "all device memory"}, {"none", "none (driver's choice)"}};
+  }
+  {  // BCS PCIe cold-expert prefill streaming (PORTING-COOKBOOK §B.7 #4, opt-in default 0)
+    auto &s = add("XEN_HY41_PF_PCIE_STREAM", "Hy4.1 BCS PCIe prefill stream", dg, Kind::Bool);
+    s.diag = true;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_HY41_PF_STREAM_MIN_ROWS", "Hy4.1 BCS stream min rows", dg, Kind::Int);
+    s.lo = 1;
+    s.hi = 2048;
+    s.choices = {"32", "64", "128"};
+    s.diag = true;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_HY41_PF_STREAM_SLAB_MB", "Hy4.1 BCS stream slab", dg, Kind::Int);
+    s.lo = 8;
+    s.hi = 64;
+    s.choices = {"8", "16", "32"};
+    s.unit = "MiB";
+    s.diag = true;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_LING33_PF_PCIE_STREAM", "Ling-3.3 BCS PCIe prefill stream", dg, Kind::Bool);
+    s.diag = true;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_LING33_PF_STREAM_MIN_ROWS", "Ling-3.3 BCS stream min rows", dg, Kind::Int);
+    s.lo = 1;
+    s.hi = 256;
+    s.choices = {"8", "16", "32"};
+    s.diag = true;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_LING33_PF_STREAM_SLAB_MB", "Ling-3.3 BCS stream slab", dg, Kind::Int);
+    s.lo = 16;
+    s.hi = 64;
+    s.choices = {"16", "24", "48"};
+    s.unit = "MiB";
+    s.diag = true;
+    s.allow_empty = true;
   }
   {  // c254: the host-staged transport (read by the server from its environment)
     auto &s = add("XEN_P2P_MODE", "Inter-card transport", dg, Kind::Choice);

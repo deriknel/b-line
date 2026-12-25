@@ -15,6 +15,7 @@
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/kv_spill.hpp"
+#include "xenithium/rt/bcs_cold_stream.hpp"
 #include "xenithium/rt/fabric.hpp"
 
 namespace xenithium::arch::ling33 {
@@ -286,6 +287,19 @@ class Ling33GpuEngine final : public core::StepModel {
     uint16_t *wire_rx_sc = nullptr;
     const int8_t **peer_rx_q8_dev = nullptr;
     const uint16_t **peer_rx_sc_dev = nullptr;
+
+    // Double-buffered Level-Zero BCS PCIe cold-expert prefill streamer (PORTING-COOKBOOK §B.7 #4, direct SOA-16!)
+    rt::BcsColdExpertStreamer pf_streamer;
+    sycl::event pf_moe_ev[2];
+    bool pf_moe_valid[2] = {false, false};
+    int32_t *pf_topk_ids_host = nullptr;
+    int32_t *pf_rk_slot_host[2] = {nullptr, nullptr};
+    int32_t *pf_rk_slot_dev[2] = {nullptr, nullptr};
+    std::vector<rt::ColdExpertGroup> pf_groups;
+    std::vector<int32_t> pf_group_ces;
+    std::vector<rt::BcsCopySpan> pf_group_spans;
+    std::vector<int32_t> pf_cold_cnt_tmp;
+    std::vector<int32_t> pf_ce_to_slot_tmp;
   };
 
   void load_weights(const model::Checkpoint &ck);
@@ -327,6 +341,10 @@ class Ling33GpuEngine final : public core::StepModel {
   int spec_tape_rows_ = 8;
   bool spec_tape_allocated_ = false;
   bool graphs_enabled_ = true;
+  bool pf_pcie_stream_opt_ = false;
+  bool pf_pcie_stream_active_ = false;
+  int pf_stream_min_rows_ = 16;
+  size_t pf_stream_slab_mb_ = 24;
   bool last_step_recorded_ = false;
   const Ling33VisionHook *vision_hook_ = nullptr;
   std::vector<RankState> ranks_;

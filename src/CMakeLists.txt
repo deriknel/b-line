@@ -69,7 +69,7 @@ target_include_directories(xenithium_engram_graft PUBLIC ${CMAKE_CURRENT_SOURCE_
 target_link_libraries(xenithium_engram_graft PUBLIC xenithium_model xenithium_text Threads::Threads)
 
 # ---- device libraries ------------------------------------------------------------------------------------------------
-add_library(xenithium_rt STATIC rt/l0.cpp rt/device.cpp rt/fabric.cpp rt/card.cpp)
+add_library(xenithium_rt STATIC rt/l0.cpp rt/device.cpp rt/fabric.cpp rt/card.cpp rt/bcs_cold_stream.cpp)
 xenithium_sycl(xenithium_rt)
 target_link_libraries(xenithium_rt PUBLIC xenithium_util Threads::Threads)
 

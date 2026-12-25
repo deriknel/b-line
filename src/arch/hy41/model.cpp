@@ -40,6 +40,7 @@
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/hybrid_kv.hpp"
 #include "xenithium/model/config.hpp"
+#include "xenithium/rt/bcs_cold_stream.hpp"
 #include "xenithium/rt/fabric.hpp"
 #include "xenithium/rt/l0.hpp"
 
@@ -48,7 +49,8 @@ namespace xenithium::arch::hy41 {
 namespace {
 
 constexpr int kMaxP2pRows = 512;         // P2P ESIMD mailbox covers decode, verify AND full 512-row prefill chunks (~24 MiB/card)!
-constexpr int kMaxBatchedJobs = 512;     // wave size for batched ESIMD XMX MoE (~36 MiB scratch/card, single-wave 512-tok prefill!)
+constexpr int kMaxBatchedJobs = 512;
+constexpr int kHy41PfColdMaxJobs = 256;  // 256 x M=32 == 8192 <= pf_slot_rows (exact scratch bound)     // wave size for batched ESIMD XMX MoE (~36 MiB scratch/card, single-wave 512-tok prefill!)
 constexpr int kSwaSafetySlots = 32;      // extra SWA ring slots so ZE-16 & BurstEdit M=32 rollback never clobbers live window
 constexpr int kDflyLayers[5] = {25, 29, 33, 37, 41};
 
@@ -74,7 +76,12 @@ size_t matrix_expert_bytes(Hy41MatrixFmt fmt, int rows, int cols, int int4_group
 
 int auto_hot_experts_per_layer(const Config &cfg, int tp, int slots, int max_ctx, int kv_mode,
                                size_t card_vram_bytes, double extra_reserve_gib, bool use_dense_i8,
-                               const Hy41PackSummary &pack_fmts, int swa_ring_cap) {
+                               const Hy41PackSummary &pack_fmts, int swa_ring_cap, int mr_batch = 512) {
+  const size_t extra_mr_scratch =
+      (mr_batch > 512)
+          ? static_cast<size_t>(mr_batch - 512) *
+                (static_cast<size_t>((cfg.vocab + tp - 1) / tp) * 4u + size_t{320} * 1024u)
+          : 0u;
   const int e_local = cfg.expert_range(0, tp).count;
   const double kv_bpe = (model::hy41_dsa_kernel_kv_mode(kv_mode) == 1) ? 0.5625 : 1.0625;
   const size_t dsa_kv = static_cast<size_t>(cfg.n_dsa_layers()) * static_cast<size_t>(slots) *
@@ -104,7 +111,7 @@ int auto_hot_experts_per_layer(const Config &cfg, int tp, int slots, int max_ctx
     const size_t base_dense = use_dense_i8 ? static_cast<size_t>(1.55e9 + 6.30e9 / tp)
                                            : static_cast<size_t>(2.85e9 + 7.10e9 / tp);
     const size_t dense_est = (base_dense > dq_save_est) ? (base_dense - dq_save_est) : base_dense;
-    const size_t non_exp_est = dense_est + dsa_kv + swa_kv + extra_res + size_t{1792} * 1024 * 1024;
+    const size_t non_exp_est = dense_est + dsa_kv + swa_kv + extra_res + extra_mr_scratch + size_t{1792} * 1024 * 1024;
     const size_t usable =
         (card_vram_bytes > size_t{2} * 1024 * 1024 * 1024) ? (card_vram_bytes - size_t{1280} * 1024 * 1024) : card_vram_bytes;
     if (usable <= non_exp_est) return 0;
@@ -125,7 +132,7 @@ int auto_hot_experts_per_layer(const Config &cfg, int tp, int slots, int max_ctx
   const size_t base_dense_iq = use_dense_i8 ? static_cast<size_t>(1.30e9 + 6.00e9 / tp)
                                             : static_cast<size_t>(2.85e9 + 7.10e9 / tp);
   const size_t dense_est = (base_dense_iq > dq_save_est) ? (base_dense_iq - dq_save_est) : base_dense_iq;
-  const size_t scratch_res = size_t{550} * 1024 * 1024;
+  const size_t scratch_res = size_t{550} * 1024 * 1024 + extra_mr_scratch;
   const size_t non_exp_est = dense_est + dsa_kv + swa_kv + extra_res + scratch_res;
   const size_t usable =
       (card_vram_bytes > size_t{2} * 1024 * 1024 * 1024) ? (card_vram_bytes - size_t{384} * 1024 * 1024) : card_vram_bytes;
@@ -270,6 +277,27 @@ struct CardScratch {
   ze_event_pool_handle_t bcs_epool = nullptr;
   ze_event_handle_t bcs_ev[2] = {nullptr, nullptr};
 
+  // Double-buffered Level-Zero BCS PCIe cold-expert prefill streamer (PORTING-COOKBOOK §B.7 #4)
+  rt::BcsColdExpertStreamer pf_streamer;
+  sycl::event pf_repack_ev[2];
+  bool pf_repack_valid[2] = {false, false};
+  sycl::event pf_grp_done_ev[2];
+  bool pf_grp_done_valid[2] = {false, false};
+  Hy41Int4Prefill32Job *pf_cold_jobs32_host[2] = {nullptr, nullptr};
+  Hy41Int4Prefill32Job *pf_cold_jobs32_dev[2] = {nullptr, nullptr};
+  Hy41Int4PrefillJob *pf_cold_jobs16_host[2] = {nullptr, nullptr};
+  Hy41Int4PrefillJob *pf_cold_jobs16_dev[2] = {nullptr, nullptr};
+  Hy41IqBatchedJob *pf_cold_iq_host[2] = {nullptr, nullptr};
+  Hy41IqBatchedJob *pf_cold_iq_dev[2] = {nullptr, nullptr};
+  Hy41Int4BatchedJob *pf_cold_i4_host[2] = {nullptr, nullptr};
+  Hy41Int4BatchedJob *pf_cold_i4_dev[2] = {nullptr, nullptr};
+  std::vector<rt::ColdExpertGroup> pf_groups;
+  std::vector<int32_t> pf_group_ces;
+  std::vector<rt::BcsCopySpan> pf_group_spans;
+  std::vector<int32_t> pf_cold_cnt_tmp;
+  std::vector<int32_t> pf_cold_ge_tmp;
+  rt::SlabLayout pf_layer_layout{};
+
   // KV caches: 30 SWA layers (BF16 ring buffer [slots, swa_ring_cap, 576]) + 12 DSA layers
   std::vector<bf16 *> swa_kv_bf16;
   std::vector<int8_t *> dsa_kv_i8;
@@ -295,6 +323,9 @@ struct CardScratch {
   ~CardScratch() { free_all(); }
   void free_all() {
     if (!q) return;
+    q->wait();
+    pf_repack_valid[0] = pf_repack_valid[1] = false;
+    pf_grp_done_valid[0] = pf_grp_done_valid[1] = false;
     for (void *p : dev_allocs) sycl::free(p, *q);
     for (void *p : host_allocs) sycl::free(p, *q);
     dev_allocs.clear();
@@ -409,6 +440,10 @@ struct Model::Impl {
   int p2p_max_rows = kMaxP2pRows;
   uint32_t *p2p_mb[4] = {nullptr, nullptr, nullptr, nullptr};
   bool bulk_bcs_on_ = false;
+  bool pf_pcie_stream_opt = false;
+  bool pf_pcie_stream_active = false;
+  int pf_stream_min_rows = 64;
+  size_t pf_stream_slab_mb = 16;
   struct PfProf {
     bool enabled = false;
     double ihc_ms = 0, qkv_qb_ms = 0, absorb_kv_ms = 0, idx_ms = 0, mla_ms = 0, projv_o_ms = 0;
@@ -525,6 +560,13 @@ struct Model::Impl {
     }
     prof.enabled = env_flag_on("XEN_HY41_PROF", false);
     use_cpu_moe = env_flag_on("XEN_HY41_CPU_MOE", true);
+    pf_pcie_stream_opt = env_flag_on("XEN_HY41_PF_PCIE_STREAM", false);
+    if (const char *em = std::getenv("XEN_HY41_PF_STREAM_MIN_ROWS"); em && *em) {
+      pf_stream_min_rows = std::max(1, std::atoi(em));
+    }
+    if (const char *es = std::getenv("XEN_HY41_PF_STREAM_SLAB_MB"); es && *es) {
+      pf_stream_slab_mb = static_cast<size_t>(std::clamp(std::atoi(es), 8, 64));
+    }
     use_wire_i8 = env_flag_on("XEN_HY41_WIRE_I8", true);
     use_dense_i8 = env_flag_on("XEN_HY41_DENSE_I8", true);
     use_gpu_route = env_flag_on("XEN_HY41_GPU_ROUTE", true);
@@ -591,13 +633,29 @@ struct Model::Impl {
     const auto ck = model::Checkpoint::open(opt.model_dir);
     const auto pack_fmts = detect_hy41_pack_summary(ck, cfg.layers, cfg.first_k_dense_replace, cfg.n_routed_experts, cfg.moe_hidden, cfg.moe_intermediate);
 
+    bool any_integrated = false;
+    for (int r = 0; r < tp; ++r) {
+      if (fab->device(static_cast<size_t>(r)).has(sycl::aspect::ext_oneapi_is_integrated_gpu)) {
+        any_integrated = true;
+      }
+    }
+    const int mr_plan = std::max({opt.batch, opt.slots, kMaxP2pRows});
     int hot_e = opt.hot_experts_override;
     if (hot_e < 0) {
       if (const char *eh = std::getenv("XEN_HY41_HOT_EXPERTS"); eh && *eh) {
         hot_e = std::atoi(eh);
       } else {
         hot_e = auto_hot_experts_per_layer(cfg, tp, opt.slots, opt.max_ctx, opt.kv_mode, min_avail_vram,
-                                           total_reserve_gib, use_dense_i8, pack_fmts, swa_ring_cap);
+                                           total_reserve_gib, use_dense_i8, pack_fmts, swa_ring_cap, mr_plan);
+        const int e_local0 = cfg.expert_range(0, tp).count;
+        const auto pf_budget = rt::compute_bcs_stream_budget(
+            pf_pcie_stream_opt, any_integrated, e_local0 - hot_e, pf_stream_slab_mb, 8u, 64u,
+            /*need_third_work_slab=*/true);
+        if (pf_budget.enabled) {
+          const double pf_gib = static_cast<double>(pf_budget.total_vram_bytes) / 1073741824.0;
+          hot_e = auto_hot_experts_per_layer(cfg, tp, opt.slots, opt.max_ctx, opt.kv_mode, min_avail_vram,
+                                             total_reserve_gib + pf_gib, use_dense_i8, pack_fmts, swa_ring_cap, mr_plan);
+        }
       }
     }
     cw.resize(static_cast<size_t>(tp));
@@ -826,6 +884,24 @@ struct Model::Impl {
         s.bcs_recv[0] = s.alloc_dev<bf16>(static_cast<size_t>(p2p_max_rows) * static_cast<size_t>(cfg.hidden));
         s.bcs_recv[1] = s.alloc_dev<bf16>(static_cast<size_t>(p2p_max_rows) * static_cast<size_t>(cfg.hidden));
       }
+      if (any_cold && pf_pcie_stream_opt && !any_integrated) {
+        const size_t slab_bytes = pf_stream_slab_mb * 1024u * 1024u;
+        if (s.pf_streamer.init(*fab, static_cast<size_t>(r), slab_bytes, /*need_third_work_slab=*/true)) {
+          for (int b = 0; b < 2; ++b) {
+            s.pf_cold_jobs32_host[b] = s.alloc_host<Hy41Int4Prefill32Job>(static_cast<size_t>(kHy41PfColdMaxJobs));
+            s.pf_cold_jobs32_dev[b] = s.alloc_dev<Hy41Int4Prefill32Job>(static_cast<size_t>(kHy41PfColdMaxJobs));
+            s.pf_cold_jobs16_host[b] = s.alloc_host<Hy41Int4PrefillJob>(static_cast<size_t>(kHy41PfColdMaxJobs));
+            s.pf_cold_jobs16_dev[b] = s.alloc_dev<Hy41Int4PrefillJob>(static_cast<size_t>(kHy41PfColdMaxJobs));
+            s.pf_cold_iq_host[b] = s.alloc_host<Hy41IqBatchedJob>(static_cast<size_t>(kHy41PfColdMaxJobs));
+            s.pf_cold_iq_dev[b] = s.alloc_dev<Hy41IqBatchedJob>(static_cast<size_t>(kHy41PfColdMaxJobs));
+            s.pf_cold_i4_host[b] = s.alloc_host<Hy41Int4BatchedJob>(static_cast<size_t>(kHy41PfColdMaxJobs));
+            s.pf_cold_i4_dev[b] = s.alloc_dev<Hy41Int4BatchedJob>(static_cast<size_t>(kHy41PfColdMaxJobs));
+          }
+          s.pf_groups.reserve(128);
+          s.pf_group_ces.reserve(512);
+          s.pf_group_spans.reserve(512);
+        }
+      }
       s.q->memset(s.p2p_err_dev, 0, sizeof(uint32_t)).wait();
 
       if (cw[static_cast<size_t>(r)].lm_head_vpc > 0) {
@@ -1010,9 +1086,21 @@ struct Model::Impl {
     if (const char *dt = std::getenv("XEN_HY41_DUMP_TAPS"); dt && *dt) dump_taps_path = dt;
 
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (any_cold && pf_pcie_stream_opt && !any_integrated) {
+      bool all_ok = true;
+      for (int r = 0; r < tp; ++r) {
+        if (!cs[static_cast<size_t>(r)].pf_streamer.active()) all_ok = false;
+      }
+      if (all_ok) {
+        pf_pcie_stream_active = true;
+      } else {
+        for (int r = 0; r < tp; ++r) cs[static_cast<size_t>(r)].pf_streamer.shutdown(*fab);
+        pf_pcie_stream_active = false;
+      }
+    }
     std::fprintf(stderr,
                  "hy41: loaded TP=%d (EP experts/card=%d, hot_vram=%d, cold_ram=%d, hot_ranker=%s[%.1f%%], "
-                 "dense=%s, experts=%s, cpu_moe=%s, p2p_ar=%s, graphs=%s) in %.2fs | "
+                 "dense=%s, experts=%s, cpu_moe=%s, pf_bcs_stream=%s, p2p_ar=%s, graphs=%s) in %.2fs | "
                  "card0 weights=%.2f GiB, kv=%.2f GiB, cold_ram=%.2f GiB | engram=%s (%s)\n",
                  tp, cw[0].layers[1].e_local, cw[0].layers[1].hot_experts,
                  cw[0].layers[1].e_local - cw[0].layers[1].hot_experts,
@@ -1020,6 +1108,7 @@ struct Model::Impl {
                  cw[0].dense_quant_label.c_str(),
                  cw[0].has_any_iq_experts ? "Wave2-IQ-XMX" : "INT4-g128",
                  cpu_moe ? (cpu_moe->using_avx2() ? "EPYC-AVX2" : "CPU-scalar") : "off",
+                 pf_pcie_stream_active ? "on" : "off",
                  use_p2p_ar ? (use_wire_i8 ? "L0-P2P-WIRE_I8" : "L0-P2P-BF16") : "host-pinned",
                  use_graphs ? ((!any_cold && use_gpu_route) ? "L0-42L-single" : "L0-per-layer") : "off",
                  secs,
@@ -1042,6 +1131,9 @@ struct Model::Impl {
         }
         if (s.bcs_epool) { zeEventPoolDestroy(s.bcs_epool); s.bcs_epool = nullptr; }
         if (s.bcs_list) { zeCommandListDestroy(s.bcs_list); s.bcs_list = nullptr; }
+        s.pf_repack_valid[0] = s.pf_repack_valid[1] = false;
+        s.pf_grp_done_valid[0] = s.pf_grp_done_valid[1] = false;
+        s.pf_streamer.shutdown(*fab);
       }
       for (int r = 0; r < 4; ++r) {
         if (p2p_mb[r]) {
@@ -1182,9 +1274,10 @@ struct Model::Impl {
     const size_t dn_pk_e = static_cast<size_t>(cfg.moe_hidden) * static_cast<size_t>(cfg.moe_intermediate / 8);
     const size_t dn_sc_e = static_cast<size_t>(cfg.moe_hidden) * static_cast<size_t>(cfg.moe_intermediate / 128);
 
-    // 1) Collect ALL cold-expert CPU jobs across all ranks & launch asynchronously on EPYC AVX2+FMA!
+    const bool use_pf_pcie_stream = pf_pcie_stream_active && (rows >= pf_stream_min_rows);
+    // 1) Collect ALL cold-expert CPU jobs across all ranks (skipped when BCS PCIe prefill streaming handles cold experts!)
     std::vector<Hy41CpuExpertJob> cpu_jobs;
-    if (cpu_moe) {
+    if (cpu_moe && !use_pf_pcie_stream) {
       cpu_jobs.reserve(64);
       for (int rank = 0; rank < tp; ++rank) {
         const auto &lw = cw[static_cast<size_t>(rank)].layers[static_cast<size_t>(lid)];
@@ -1255,6 +1348,74 @@ struct Model::Impl {
         }
       }
     }
+    auto await_repack = [](CardScratch &sc, int b) {
+      const int idx = b & 1;
+      if (sc.pf_repack_valid[idx]) {
+        sc.pf_repack_ev[idx].wait();
+        sc.pf_repack_valid[idx] = false;
+      }
+    };
+    auto await_grp_done = [](CardScratch &sc, int b) {
+      const int idx = b & 1;
+      if (sc.pf_grp_done_valid[idx]) {
+        sc.pf_grp_done_ev[idx].wait();
+        sc.pf_grp_done_valid[idx] = false;
+      }
+    };
+    auto kick_bcs_group = [&](CardScratch &sc, int b, const rt::ColdExpertGroup &grp) {
+      // Full cross-queue WAR guard on stage[b] + job descriptors[b] (previous iter or previous layer)
+      await_grp_done(sc, b);
+      await_repack(sc, b);
+      sc.pf_streamer.submit_group(b, sc.pf_group_spans.data() + grp.span_begin, static_cast<size_t>(grp.n_spans));
+    };
+
+    // 2a) When BCS cold streaming is active, deterministically plan cold groups and kick Group 0 DMA
+    //     BEFORE launching hot VRAM experts so Group 0 streams over PCIe concurrently with hot MoE compute!
+    if (use_pf_pcie_stream) {
+      for (int rank = 0; rank < tp; ++rank) {
+        auto &q = *qs[static_cast<size_t>(rank)];
+        auto &s = cs[static_cast<size_t>(rank)];
+        const auto &lw = cw[static_cast<size_t>(rank)].layers[static_cast<size_t>(lid)];
+        s.pf_groups.clear();
+        const int cold_e = lw.e_local - lw.hot_experts;
+        if (cold_e <= 0 || !s.pf_streamer.active()) continue;
+        if (!q.is_in_order()) {
+          throw std::invalid_argument("hy41: BCS cold streaming requires an in-order SYCL queue");
+        }
+        s.pf_cold_cnt_tmp.assign(static_cast<size_t>(cold_e), 0);
+        s.pf_cold_ge_tmp.assign(static_cast<size_t>(cold_e), -1);
+        for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
+          const int slot = lw.local_to_slot[static_cast<size_t>(loc_e)];
+          if (slot < lw.hot_experts) continue;
+          const int ce = slot - lw.hot_experts;
+          const int g_e = lw.e_begin + loc_e;
+          s.pf_cold_cnt_tmp[static_cast<size_t>(ce)] = e_cnt[g_e];
+          s.pf_cold_ge_tmp[static_cast<size_t>(ce)] = g_e;
+        }
+        const bool gu_iq = hy41_fmt_is_iq(lw.gu_fmt);
+        const bool dn_iq = hy41_fmt_is_iq(lw.dn_fmt);
+        const size_t gu_a_e = gu_iq ? lw.gu_iq_expert_bytes : (gu_pk_e * sizeof(uint32_t));
+        const size_t gu_b_e = gu_iq ? 0u : (gu_sc_e * sizeof(bf16));
+        const size_t dn_a_e = dn_iq ? lw.dn_iq_expert_bytes : (dn_pk_e * sizeof(uint32_t));
+        const size_t dn_b_e = dn_iq ? 0u : (dn_sc_e * sizeof(bf16));
+        s.pf_layer_layout = rt::compute_slab_layout(s.pf_streamer.slab_bytes(), gu_a_e, gu_b_e, dn_a_e, dn_b_e, 16);
+        rt::ColdExpertHostBases hb{};
+        hb.gu_a = gu_iq ? lw.gu_iq_raw_host : reinterpret_cast<const uint8_t *>(lw.gu_packed_host);
+        hb.gu_b = gu_iq ? nullptr : reinterpret_cast<const uint8_t *>(lw.gu_scale_host);
+        hb.dn_a = dn_iq ? lw.dn_iq_raw_host : reinterpret_cast<const uint8_t *>(lw.dn_packed_host);
+        hb.dn_b = dn_iq ? nullptr : reinterpret_cast<const uint8_t *>(lw.dn_scale_host);
+        const int cold_job_m_cap = (gu_iq || dn_iq) ? 8 : (do_pf_m32 ? 32 : 16);
+        rt::plan_cold_expert_groups(
+            s.pf_cold_cnt_tmp.data(), cold_e, s.pf_layer_layout, hb,
+            s.pf_streamer.stage_slab(0), s.pf_streamer.stage_slab(1),
+            cold_job_m_cap, kHy41PfColdMaxJobs,
+            s.pf_groups, s.pf_group_ces, s.pf_group_spans);
+        if (!s.pf_groups.empty()) {
+          kick_bcs_group(s, 0, s.pf_groups[0]);
+        }
+      }
+    }
+
     for (int rank = 0; rank < tp; ++rank) {
       auto &q = *qs[static_cast<size_t>(rank)];
       auto &s = cs[static_cast<size_t>(rank)];
@@ -1339,7 +1500,7 @@ struct Model::Impl {
       }
 
       // Fast M=32 Cooperative-SLM s4x8 Single-Read-Per-Expert Prefill (reads each expert ONCE per 32 tokens!)
-      if (do_pf_m32 && lw.int4_is_soa16 && (cpu_moe || lw.hot_experts == lw.e_local)) {
+      if (do_pf_m32 && lw.int4_is_soa16 && (cpu_moe || use_pf_pcie_stream || lw.hot_experts == lw.e_local)) {
         pf32_jobs_buf.clear();
         for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
           const int slot = lw.local_to_slot[static_cast<size_t>(loc_e)];
@@ -1395,7 +1556,7 @@ struct Model::Impl {
       }
 
       // Fast M=16 Single-Read-Per-Expert Grouped XMX Prefill for Wave 1 INT4-SOA16 (s4x8 400 TOPS + direct BF16 reduce!)
-      if (!allow_xmx && rows > 8 && lw.int4_is_soa16 && (cpu_moe || lw.hot_experts == lw.e_local)) {
+      if (!allow_xmx && rows > 8 && lw.int4_is_soa16 && (cpu_moe || use_pf_pcie_stream || lw.hot_experts == lw.e_local)) {
         pf16_jobs_buf.clear();
         for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
           const int slot = lw.local_to_slot[static_cast<size_t>(loc_e)];
@@ -1529,7 +1690,7 @@ struct Model::Impl {
       }
 
       // Legacy PCIe-bounce fallback ONLY if XEN_HY41_CPU_MOE=0 and cold experts exist
-      if (!cpu_moe && lw.hot_experts < lw.e_local) {
+      if (!cpu_moe && !use_pf_pcie_stream && lw.hot_experts < lw.e_local) {
         if (cfg.hadamard_block > 0) {
           throw std::runtime_error("hy41: hadamard_block > 0 cold experts require CPU MoE pool (do not set XEN_HY41_CPU_MOE=0)");
         }
@@ -1555,6 +1716,236 @@ struct Model::Impl {
                                          cfg.swiglu_limit, s.moe_act_single, s.lat_out_f32);
         }
         q.wait();
+      }
+    }
+
+    // 2b) Double-buffered BCS PCIe-streamed GPU cold-expert execution (PORTING-COOKBOOK §B.7 #4):
+    //     overlaps BCS Group k+1 DMA with CCS GPU raw->SOA16 repack + MoE compute of Group k!
+    if (use_pf_pcie_stream) {
+      auto run_cold_stream_rank = [&](int rank) {
+        auto &q = *qs[static_cast<size_t>(rank)];
+        auto &s = cs[static_cast<size_t>(rank)];
+        auto &wcard = cw[static_cast<size_t>(rank)];
+        const auto &lw = wcard.layers[static_cast<size_t>(lid)];
+        const int K = static_cast<int>(s.pf_groups.size());
+        if (K <= 0) return;
+        const bf16 *lat_in_moe = (cfg.hadamard_block > 0) ? s.lat_in_rot : s.lat_in;
+        const bool gu_iq = hy41_fmt_is_iq(lw.gu_fmt);
+        const bool dn_iq = hy41_fmt_is_iq(lw.dn_fmt);
+        const bool layer_has_iq = gu_iq || dn_iq;
+        const bool need_int4 = (!gu_iq) || (!dn_iq);
+        const rt::SlabLayout &lay = s.pf_layer_layout;
+        uint8_t *work = s.pf_streamer.work_slab();
+
+        for (int k = 0; k < K; ++k) {
+          const int buf = k & 1;
+          const int next = (k + 1) & 1;
+          const auto &grp = s.pf_groups[static_cast<size_t>(k)];
+          uint8_t *stage = s.pf_streamer.stage_slab(buf);
+
+          // (a) RAW guard on stage[buf]: wait until Group k DMA has landed in VRAM
+          s.pf_streamer.wait_group(buf);
+
+          // (b) Kick Group k+1 DMA into stage[next] BEFORE enqueuing Group k GPU compute
+          //     so BCS (Group k+1) and CCS (Repack k + MoE k) run 100% concurrently!
+          if (k + 1 < K) {
+            kick_bcs_group(s, next, s.pf_groups[static_cast<size_t>(k + 1)]);
+          }
+
+          // (c) Belt-and-suspenders WAR guard on pf_cold_jobs_*[buf] & repack_ev[buf]
+          await_grp_done(s, buf);
+          await_repack(s, buf);
+
+          // (d) Enqueue zero-spill GPU raw->SOA16 repack (stage[buf] -> work) on in-order `q`
+          if (gu_iq) {
+            k_hy41_repack_iq_raw_to_soa16_esimd(
+                q, grp.n_exp, 2 * cfg.moe_intermediate, cfg.moe_hidden, hy41_to_iq_fmt(lw.gu_fmt),
+                reinterpret_cast<const uint16_t *>(stage + lay.gu_a_off),
+                reinterpret_cast<uint16_t *>(work + lay.gu_a_off));
+          } else {
+            k_hy41_repack_int4_raw_to_soa16_esimd(
+                q, grp.n_exp, 2 * cfg.moe_intermediate, cfg.moe_hidden,
+                reinterpret_cast<const uint32_t *>(stage + lay.gu_a_off),
+                reinterpret_cast<const uint16_t *>(stage + lay.gu_b_off),
+                reinterpret_cast<uint32_t *>(work + lay.gu_a_off),
+                reinterpret_cast<uint16_t *>(work + lay.gu_b_off));
+          }
+          if (dn_iq) {
+            s.pf_repack_ev[buf] = k_hy41_repack_iq_raw_to_soa16_esimd(
+                q, grp.n_exp, cfg.moe_hidden, cfg.moe_intermediate, hy41_to_iq_fmt(lw.dn_fmt),
+                reinterpret_cast<const uint16_t *>(stage + lay.dn_a_off),
+                reinterpret_cast<uint16_t *>(work + lay.dn_a_off));
+          } else {
+            s.pf_repack_ev[buf] = k_hy41_repack_int4_raw_to_soa16_esimd(
+                q, grp.n_exp, cfg.moe_hidden, cfg.moe_intermediate,
+                reinterpret_cast<const uint32_t *>(stage + lay.dn_a_off),
+                reinterpret_cast<const uint16_t *>(stage + lay.dn_b_off),
+                reinterpret_cast<uint32_t *>(work + lay.dn_a_off),
+                reinterpret_cast<uint16_t *>(work + lay.dn_b_off));
+          }
+          s.pf_repack_valid[buf] = true;
+
+          // (e) Build Group k job descriptors pointing into `work` (wave-chunking if an isolated
+          //     single expert ever exceeds kHy41PfColdMaxJobs) & launch existing zero-spill MoE!
+          if (layer_has_iq) {
+            int nj = 0;
+            auto flush_iq_wave = [&]() {
+              if (nj <= 0) return;
+              if (nj > kHy41PfColdMaxJobs) throw std::runtime_error("hy41: cold IQ job wave overflow");
+              q.memcpy(s.pf_cold_iq_dev[buf], s.pf_cold_iq_host[buf], static_cast<size_t>(nj) * sizeof(Hy41IqBatchedJob));
+              if (need_int4) {
+                q.memcpy(s.pf_cold_i4_dev[buf], s.pf_cold_i4_host[buf], static_cast<size_t>(nj) * sizeof(Hy41Int4BatchedJob));
+              }
+              k_hy41_moe_mixed_batched_esimd(
+                  q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
+                  lw.gu_fmt, lw.dn_fmt, &wcard.iq_tables, lat_in_moe,
+                  need_int4 ? s.pf_cold_i4_dev[buf] : nullptr, s.pf_cold_iq_dev[buf],
+                  cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.lat_out_f32,
+                  /*zero_out=*/false, /*max_nt_hint=*/8, /*int4_soa16=*/true, cfg.hadamard_block);
+              nj = 0;
+            };
+            for (int ls = 0; ls < grp.n_exp; ++ls) {
+              const int ce = s.pf_group_ces[static_cast<size_t>(grp.exp_begin + ls)];
+              const int g_e = s.pf_cold_ge_tmp[static_cast<size_t>(ce)];
+              const int nt = e_cnt[g_e];
+              const int32_t *toks = e_tok_flat + e_off[g_e];
+              const float *wts = e_wt_flat + e_off[g_e];
+              for (int off = 0; off < nt; off += 8) {
+                if (nj == kHy41PfColdMaxJobs) {
+                  flush_iq_wave();
+                  q.wait();
+                }
+                const int cnt = std::min(8, nt - off);
+                Hy41IqBatchedJob qjb{};
+                qjb.gu_soa16 = gu_iq ? reinterpret_cast<const uint16_t *>(work + lay.gu_a_off + static_cast<size_t>(ls) * lay.gu_a_e) : nullptr;
+                qjb.dn_soa16 = dn_iq ? reinterpret_cast<const uint16_t *>(work + lay.dn_a_off + static_cast<size_t>(ls) * lay.dn_a_e) : nullptr;
+                qjb.n_tok = cnt;
+                for (int j = 0; j < cnt; ++j) {
+                  qjb.tok_pos[j] = toks[off + j];
+                  qjb.tok_w[j] = wts[off + j];
+                }
+                s.pf_cold_iq_host[buf][nj] = qjb;
+                if (need_int4) {
+                  Hy41Int4BatchedJob ijb{};
+                  ijb.gu_packed = !gu_iq ? reinterpret_cast<const uint32_t *>(work + lay.gu_a_off + static_cast<size_t>(ls) * lay.gu_a_e) : nullptr;
+                  ijb.gu_scale = !gu_iq ? reinterpret_cast<const bf16 *>(work + lay.gu_b_off + static_cast<size_t>(ls) * lay.gu_b_e) : nullptr;
+                  ijb.dn_packed = !dn_iq ? reinterpret_cast<const uint32_t *>(work + lay.dn_a_off + static_cast<size_t>(ls) * lay.dn_a_e) : nullptr;
+                  ijb.dn_scale = !dn_iq ? reinterpret_cast<const bf16 *>(work + lay.dn_b_off + static_cast<size_t>(ls) * lay.dn_b_e) : nullptr;
+                  ijb.n_tok = cnt;
+                  for (int j = 0; j < cnt; ++j) {
+                    ijb.tok_pos[j] = toks[off + j];
+                    ijb.tok_w[j] = wts[off + j];
+                  }
+                  s.pf_cold_i4_host[buf][nj] = ijb;
+                }
+                ++nj;
+              }
+            }
+            flush_iq_wave();
+          } else if (do_pf_m32) {
+            int nj = 0;
+            auto flush_m32_wave = [&]() {
+              if (nj <= 0) return;
+              if (nj > kHy41PfColdMaxJobs) throw std::runtime_error("hy41: cold M32 job wave overflow");
+              q.memcpy(s.pf_cold_jobs32_dev[buf], s.pf_cold_jobs32_host[buf], static_cast<size_t>(nj) * sizeof(Hy41Int4Prefill32Job));
+              k_hy41_moe_int4_soa16_prefill32_xmx(
+                  q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
+                  lat_in_moe, s.pf_cold_jobs32_dev[buf], cfg.swiglu_limit,
+                  s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/false,
+                  nullptr, 0, cfg.hadamard_block);
+              nj = 0;
+            };
+            for (int ls = 0; ls < grp.n_exp; ++ls) {
+              const int ce = s.pf_group_ces[static_cast<size_t>(grp.exp_begin + ls)];
+              const int g_e = s.pf_cold_ge_tmp[static_cast<size_t>(ce)];
+              const int nt = e_cnt[g_e];
+              const int32_t *toks = e_tok_flat + e_off[g_e];
+              const float *wts = e_wt_flat + e_off[g_e];
+              for (int off = 0; off < nt; off += 32) {
+                if (nj == kHy41PfColdMaxJobs) {
+                  flush_m32_wave();
+                  q.wait();
+                }
+                const int cnt = std::min(32, nt - off);
+                Hy41Int4Prefill32Job jb{};
+                jb.gu_packed = reinterpret_cast<const uint32_t *>(work + lay.gu_a_off + static_cast<size_t>(ls) * lay.gu_a_e);
+                jb.gu_scale = reinterpret_cast<const bf16 *>(work + lay.gu_b_off + static_cast<size_t>(ls) * lay.gu_b_e);
+                jb.dn_packed = reinterpret_cast<const uint32_t *>(work + lay.dn_a_off + static_cast<size_t>(ls) * lay.dn_a_e);
+                jb.dn_scale = reinterpret_cast<const bf16 *>(work + lay.dn_b_off + static_cast<size_t>(ls) * lay.dn_b_e);
+                jb.n_tok = cnt;
+                for (int j = 0; j < cnt; ++j) {
+                  jb.tok_pos[j] = toks[off + j];
+                  jb.tok_w[j] = wts[off + j];
+                }
+                s.pf_cold_jobs32_host[buf][nj++] = jb;
+              }
+            }
+            flush_m32_wave();
+          } else {
+            int nj = 0;
+            auto flush_m16_wave = [&]() {
+              if (nj <= 0) return;
+              if (nj > kHy41PfColdMaxJobs) throw std::runtime_error("hy41: cold M16 job wave overflow");
+              q.memcpy(s.pf_cold_jobs16_dev[buf], s.pf_cold_jobs16_host[buf], static_cast<size_t>(nj) * sizeof(Hy41Int4PrefillJob));
+              k_hy41_moe_int4_soa16_prefill_xmx(
+                  q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
+                  lat_in_moe, s.pf_cold_jobs16_dev[buf], cfg.swiglu_limit,
+                  s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/false,
+                  nullptr, 0, cfg.hadamard_block);
+              nj = 0;
+            };
+            for (int ls = 0; ls < grp.n_exp; ++ls) {
+              const int ce = s.pf_group_ces[static_cast<size_t>(grp.exp_begin + ls)];
+              const int g_e = s.pf_cold_ge_tmp[static_cast<size_t>(ce)];
+              const int nt = e_cnt[g_e];
+              const int32_t *toks = e_tok_flat + e_off[g_e];
+              const float *wts = e_wt_flat + e_off[g_e];
+              for (int off = 0; off < nt; off += 16) {
+                if (nj == kHy41PfColdMaxJobs) {
+                  flush_m16_wave();
+                  q.wait();
+                }
+                const int cnt = std::min(16, nt - off);
+                Hy41Int4PrefillJob jb{};
+                jb.gu_packed = reinterpret_cast<const uint32_t *>(work + lay.gu_a_off + static_cast<size_t>(ls) * lay.gu_a_e);
+                jb.gu_scale = reinterpret_cast<const bf16 *>(work + lay.gu_b_off + static_cast<size_t>(ls) * lay.gu_b_e);
+                jb.dn_packed = reinterpret_cast<const uint32_t *>(work + lay.dn_a_off + static_cast<size_t>(ls) * lay.dn_a_e);
+                jb.dn_scale = reinterpret_cast<const bf16 *>(work + lay.dn_b_off + static_cast<size_t>(ls) * lay.dn_b_e);
+                jb.n_tok = cnt;
+                for (int j = 0; j < cnt; ++j) {
+                  jb.tok_pos[j] = toks[off + j];
+                  jb.tok_w[j] = wts[off + j];
+                }
+                s.pf_cold_jobs16_host[buf][nj++] = jb;
+              }
+            }
+            flush_m16_wave();
+          }
+
+          s.pf_grp_done_ev[buf] = q.ext_oneapi_submit_barrier();
+          s.pf_grp_done_valid[buf] = true;
+        }
+      };
+
+      if (tp == 1) {
+        run_cold_stream_rank(0);
+      } else {
+        std::vector<std::thread> ths;
+        std::exception_ptr err;
+        std::mutex err_mu;
+        for (int rank = 0; rank < tp; ++rank) {
+          if (cs[static_cast<size_t>(rank)].pf_groups.empty()) continue;
+          ths.emplace_back([&, rank]() {
+            try {
+              run_cold_stream_rank(rank);
+            } catch (...) {
+              std::lock_guard<std::mutex> lk(err_mu);
+              if (!err) err = std::current_exception();
+            }
+          });
+        }
+        for (auto &t : ths) t.join();
+        if (err) std::rethrow_exception(err);
       }
     }
 

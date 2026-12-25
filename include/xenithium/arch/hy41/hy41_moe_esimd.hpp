@@ -282,4 +282,15 @@ void k_hy41_moe_mixed_batched_esimd_bf16(sycl::queue &q, int total_rows, int max
                                          bool int4_soa16 = false, int out_row_stride = 0,
                                          int hadamard_block = 0);
 
+// Zero-spill 128-GRF BMG ESIMD raw -> SOA-16 on-device repack kernels for BCS PCIe cold-expert streaming
+// (PORTING-COOKBOOK §B.7 #4). Bit-identical to repack_hy41_int4_soa16 / repack_hy41_iq_soa16.
+sycl::event k_hy41_repack_int4_raw_to_soa16_esimd(
+    sycl::queue &q, int n_exp, int out_dim, int cols,
+    const uint32_t *pk_in, const uint16_t *sc_in,
+    uint32_t *pk_out, uint16_t *sc_out);
+
+sycl::event k_hy41_repack_iq_raw_to_soa16_esimd(
+    sycl::queue &q, int n_exp, int out_dim, int cols, Hy41IqFmt fmt,
+    const uint16_t *src_raw, uint16_t *dst_soa16);
+
 }  // namespace xenithium::arch::hy41

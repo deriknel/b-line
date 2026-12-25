@@ -218,4 +218,21 @@ sycl::event k_ling33_wire_i8_reduce_add_esimd(
     const uint16_t *const *peer_sc_ptrs_dev,
     bf16 *hidden_inout);
 
+// Direct SOA-16 BCS-streamed cold-expert slab MoE kernels (PORTING-COOKBOOK §B.7 #4, zero repack!).
+// Reads active cold experts directly from VRAM `stage[buf]` via `rk_slab_slot[r * topk + k]` (-1 = skip)
+// and accumulates into `out_f32_accum` (+=), preserving hot-pass output and full hadamard_block support.
+sycl::event k_ling33_moe_slab_int4_esimd(
+    sycl::queue &q, int rows, int topk, int hidden, int moe_inter,
+    const bf16 *x_in, const int32_t *rk_slab_slot, const float *topk_w,
+    const uint32_t *slab_gu_pk, const uint16_t *slab_gu_sc,
+    const uint32_t *slab_dn_pk, const uint16_t *slab_dn_sc,
+    bf16 *act_scratch, float *out_f32_accum, float swiglu_limit, int hadamard_block = 0);
+
+sycl::event k_ling33_moe_slab_iq_esimd(
+    sycl::queue &q, Ling33ExpertFmt fmt, int rows, int topk, int hidden, int moe_inter,
+    const bf16 *x_in, const int32_t *rk_slab_slot, const float *topk_w,
+    const uint16_t *slab_gu_iq, const uint16_t *slab_dn_iq,
+    const Ling33IqTablesDev &tables,
+    bf16 *act_scratch, float *out_f32_accum, float swiglu_limit, int hadamard_block = 0);
+
 }  // namespace xenithium::arch::ling33
