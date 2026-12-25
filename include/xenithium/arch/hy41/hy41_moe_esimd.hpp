@@ -104,6 +104,26 @@ void k_hy41_moe_int4_soa16_prefill_xmx(sycl::queue &q, int total_rows, int n_job
                                        float *lat_out_f32, bool zero_out = true,
                                        bf16 *lat_out_bf16 = nullptr, int out_row_stride = 0);
 
+// M=32 Single-Read-Per-Expert Cooperative SLM s4x8 XMX MoE Prefill (2x less DRAM @ batch=1024, -30% jobs @ batch=512!)
+struct Hy41Int4Prefill32Job {
+  const uint32_t *gu_packed;
+  const bf16 *gu_scale;
+  const uint32_t *dn_packed;
+  const bf16 *dn_scale;
+  int32_t tok_pos[32];
+  float tok_w[32];
+  int32_t n_tok;  // 1..32
+  int32_t pad;
+};
+static_assert(sizeof(Hy41Int4Prefill32Job) == 296, "compact M=32 prefill job descriptor");
+
+void k_hy41_moe_int4_soa16_prefill32_xmx(sycl::queue &q, int total_rows, int n_jobs,
+                                         int moe_hidden, int moe_inter,
+                                         const bf16 *lat_in, const Hy41Int4Prefill32Job *jobs_dev,
+                                         float swiglu_limit, bf16 *act_scratch, float *part_scratch,
+                                         float *lat_out_f32, bool zero_out = true,
+                                         bf16 *lat_out_bf16 = nullptr, int out_row_stride = 0);
+
 // ---------------------------------------------------------------------------
 // 2) Wave 2 SOA-16 IQ3_S / IQ2_S / IQ2_XXS Multi-Row (k=1..8) ESIMD Kernels
 // ---------------------------------------------------------------------------

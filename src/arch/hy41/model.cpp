@@ -163,8 +163,10 @@ struct CardScratch {
   bf16 *mlp_up = nullptr;           // [max_rows, 13824]
   bf16 *shared_act = nullptr;       // [max_rows, 1536] (dedicated shared_experts SwiGLU buf — never aliased with XMX scratch!)
   bf16 *moe_post_in = nullptr;      // [max_rows, 1536 + si] fused [lat_out_bf16 | shared_act] for 1-GEMV moe_out_proj!
-  Hy41Int4PrefillJob *pf_i4_jobs_dev = nullptr;   // [256] M=16 single-read-per-expert prefill jobs
-  Hy41Int4PrefillJob *pf_i4_jobs_host = nullptr;  // [256] pinned host staging
+  Hy41Int4PrefillJob *pf_i4_jobs_dev = nullptr;      // [256] M=16 prefill jobs (kill-switch fallback)
+  Hy41Int4PrefillJob *pf_i4_jobs_host = nullptr;     // [256] pinned host staging
+  Hy41Int4Prefill32Job *pf_i4_jobs32_dev = nullptr;  // [256] M=32 cooperative-SLM prefill jobs
+  Hy41Int4Prefill32Job *pf_i4_jobs32_host = nullptr; // [256] pinned host staging
   bf16 *mlp_out = nullptr;          // [max_rows, H]
   float *router_lg = nullptr;       // [max_rows, 512]
   int32_t *topk_idx = nullptr;      // [max_rows, 16]
@@ -374,6 +376,7 @@ struct Model::Impl {
   bool h2d_ev_valid[2][4] = {};
   uint32_t p2p_seq = 0;
   uint32_t p2p_slot_words = 0;
+  int p2p_max_rows = kMaxP2pRows;
   uint32_t *p2p_mb[4] = {nullptr, nullptr, nullptr, nullptr};
   bool bulk_bcs_on_ = false;
   struct PfProf {
@@ -464,6 +467,7 @@ struct Model::Impl {
   std::vector<int32_t> pf_e_toks;
   std::vector<float> pf_e_wts;
   std::vector<Hy41Int4PrefillJob> pf16_jobs_buf;
+  std::vector<Hy41Int4Prefill32Job> pf32_jobs_buf;
 
   int last_rows = 0;
   std::vector<int32_t> last_picks_host;
@@ -602,8 +606,9 @@ struct Model::Impl {
     const char *p2p_mode_env = std::getenv("XEN_P2P_MODE");
     const bool p2p_forced_host = (p2p_mode_env != nullptr && std::string_view(p2p_mode_env) == "host");
     use_p2p_ar = (tp > 1) && !p2p_forced_host && fab->all_direct_peer() && env_flag_on("XEN_HY41_P2P_AR", true);
+    p2p_max_rows = std::max(kMaxP2pRows, opt.batch);
     if (use_p2p_ar) {
-      p2p_slot_words = static_cast<uint32_t>((kMaxP2pRows * cfg.hidden) / 2);
+      p2p_slot_words = static_cast<uint32_t>((p2p_max_rows * cfg.hidden) / 2);
       p2p_slot_words = (p2p_slot_words + 31u) & ~31u;
       const size_t mb_words = 3u * static_cast<size_t>(tp) * static_cast<size_t>(p2p_slot_words);
       const size_t mb_bytes = mb_words * sizeof(uint32_t);
@@ -701,6 +706,8 @@ struct Model::Impl {
       s.moe_post_in = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.moe_hidden + cfg.moe_intermediate / tp));
       s.pf_i4_jobs_dev = s.alloc_dev<Hy41Int4PrefillJob>(256u);
       s.pf_i4_jobs_host = s.alloc_host<Hy41Int4PrefillJob>(256u);
+      s.pf_i4_jobs32_dev = s.alloc_dev<Hy41Int4Prefill32Job>(256u);
+      s.pf_i4_jobs32_host = s.alloc_host<Hy41Int4Prefill32Job>(256u);
       s.mlp_out = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.hidden));
       s.router_lg = s.alloc_dev<float>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.n_routed_experts));
       s.topk_idx = s.alloc_dev<int32_t>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.topk));
@@ -724,8 +731,10 @@ struct Model::Impl {
       s.iq_jobs_dev = s.alloc_dev<Hy41IqBatchedJob>(kMaxBatchedJobs);
       s.iq_jobs_host = s.alloc_host<Hy41IqBatchedJob>(kMaxBatchedJobs);
       s.n_jobs_dev = s.alloc_dev<int32_t>(1);
-      s.moe_act_batch = s.alloc_dev<bf16>(static_cast<size_t>(kMaxBatchedJobs) * 8u * static_cast<size_t>(cfg.moe_intermediate));
-      s.moe_part_batch = s.alloc_dev<float>(static_cast<size_t>(kMaxBatchedJobs) * 8u * static_cast<size_t>(cfg.moe_hidden));
+      // Size batch scratch for 256 x M=32 single-wave prefill jobs (24 MiB act + 48 MiB part)
+      const size_t pf_slot_rows = std::max<size_t>(static_cast<size_t>(kMaxBatchedJobs) * 8u, 256u * 32u);
+      s.moe_act_batch = s.alloc_dev<bf16>(pf_slot_rows * static_cast<size_t>(cfg.moe_intermediate));
+      s.moe_part_batch = s.alloc_dev<float>(pf_slot_rows * static_cast<size_t>(cfg.moe_hidden));
 
       // Legacy single-expert fallback & XMX prefill flat index scratch
       s.e_tok_pos = s.alloc_dev<int32_t>(static_cast<size_t>(mr));
@@ -760,8 +769,8 @@ struct Model::Impl {
       s.w_host = s.alloc_host<float>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.topk));
       s.p2p_err_dev = s.alloc_dev<uint32_t>(1);
       if (bulk_bcs_on_) {
-        s.bcs_recv[0] = s.alloc_dev<bf16>(static_cast<size_t>(kMaxP2pRows) * static_cast<size_t>(cfg.hidden));
-        s.bcs_recv[1] = s.alloc_dev<bf16>(static_cast<size_t>(kMaxP2pRows) * static_cast<size_t>(cfg.hidden));
+        s.bcs_recv[0] = s.alloc_dev<bf16>(static_cast<size_t>(p2p_max_rows) * static_cast<size_t>(cfg.hidden));
+        s.bcs_recv[1] = s.alloc_dev<bf16>(static_cast<size_t>(p2p_max_rows) * static_cast<size_t>(cfg.hidden));
       }
       s.q->memset(s.p2p_err_dev, 0, sizeof(uint32_t)).wait();
 
@@ -980,7 +989,7 @@ struct Model::Impl {
     if (tp == 1) return;
     const size_t n = static_cast<size_t>(rows) * static_cast<size_t>(dim);
     // Hardware Level-Zero BCS DMA AllReduce for prefill chunks (rows > 16): full PCIe DMA burst, zero Xe-core spin!
-    if (bulk_bcs_on_ && rows > 16 && rows <= kMaxP2pRows && dim == cfg.hidden && cs[0].bcs_list != nullptr) {
+    if (bulk_bcs_on_ && rows > 16 && rows <= p2p_max_rows && dim == cfg.hidden && cs[0].bcs_list != nullptr) {
       const size_t bytes = n * sizeof(bf16);
       for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->wait();
       if (tp == 2) {
@@ -1044,10 +1053,10 @@ struct Model::Impl {
         return;
       }
     }
-    if (use_p2p_ar && rows <= kMaxP2pRows && (n % 64u) == 0u &&
+    if (use_p2p_ar && rows <= p2p_max_rows && (n % 64u) == 0u &&
         static_cast<uint32_t>(n / 2u) <= p2p_slot_words) {
       const int par = (fixed_parity >= 0) ? fixed_parity : static_cast<int>(p2p_seq++ % 3u);
-      const bool i8 = use_wire_i8 && (rows <= kMaxP2pRows) && ((n % 128u) == 0u);
+      const bool i8 = use_wire_i8 && (rows <= p2p_max_rows) && ((n % 128u) == 0u);
       for (int r = 0; r < tp; ++r) {
         auto &s = cs[static_cast<size_t>(r)];
         if (i8) {
@@ -1133,7 +1142,12 @@ struct Model::Impl {
     // Prefer batched INT4-SOA16-XMX ESIMD (0 oneDNN, 0 BF16 weight dequant, 3 launches/layer!) over serial oneDNN loop;
     // keep XEN_HY41_MOE_PF_ONEDNN=1 opt-in fallback for legacy non-SOA16 weights.
     static const bool use_moe_pf_onednn = env_flag_on("XEN_HY41_MOE_PF_ONEDNN", false);
+    static const bool use_moe_pf_m32 = env_flag_on("XEN_HY41_MOE_PF_M32", true);
+    static const bool use_moe_pf_s8 = env_flag_on("XEN_HY41_MOE_PF_S8", true);
     const bool allow_xmx = use_moe_pf_onednn && (rows >= 32) && (rows <= 512);
+    const bool do_pf_m32 = (!allow_xmx && rows > 16 && use_moe_pf_m32 && use_moe_pf_s8 &&
+                            ((cfg.moe_intermediate / 16) % 8 == 0) && ((cfg.moe_hidden / 16) % 8 == 0));
+    const int job_m_cap = do_pf_m32 ? 32 : 16;
     // Check if ALL ranks can write directly into s.moe_post_in (100% pure-VRAM single-wave INT4-SOA16 prefill)
     bool all_direct_bf16 = (!allow_xmx && rows > 8 && cpu_jobs.empty());
     if (all_direct_bf16) {
@@ -1146,7 +1160,7 @@ struct Model::Impl {
         int nj_est = 0;
         for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
           const int nt = e_cnt[lw.e_begin + loc_e];
-          if (nt > 0) nj_est += (nt + 15) / 16;
+          if (nt > 0) nj_est += (nt + job_m_cap - 1) / job_m_cap;
         }
         if (nj_est > 256) {
           all_direct_bf16 = false;
@@ -1226,6 +1240,61 @@ struct Model::Impl {
                 cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.lat_out_f32,
                 /*zero_out=*/(w0 == 0), /*max_nt_hint=*/(rows <= 8 ? rows : 8), lw.int4_is_soa16);
             if (w0 + static_cast<size_t>(nj) < iq_jobs.size()) q.wait();
+          }
+        }
+        continue;
+      }
+
+      // Fast M=32 Cooperative-SLM s4x8 Single-Read-Per-Expert Prefill (reads each expert ONCE per 32 tokens!)
+      if (do_pf_m32 && lw.int4_is_soa16 && (cpu_moe || lw.hot_experts == lw.e_local)) {
+        pf32_jobs_buf.clear();
+        for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
+          const int slot = lw.local_to_slot[static_cast<size_t>(loc_e)];
+          if (slot >= lw.hot_experts) continue;
+          const int g_e = lw.e_begin + loc_e;
+          const int nt = e_cnt[g_e];
+          if (nt <= 0) continue;
+          const int32_t *toks = e_tok_flat + e_off[g_e];
+          const float *wts = e_wt_flat + e_off[g_e];
+          for (int off = 0; off < nt; off += 32) {
+            const int cnt = std::min(32, nt - off);
+            Hy41Int4Prefill32Job jb{};
+            jb.gu_packed = lw.gu_packed_dev + static_cast<size_t>(slot) * gu_pk_e;
+            jb.gu_scale = lw.gu_scale_dev + static_cast<size_t>(slot) * gu_sc_e;
+            jb.dn_packed = lw.dn_packed_dev + static_cast<size_t>(slot) * dn_pk_e;
+            jb.dn_scale = lw.dn_scale_dev + static_cast<size_t>(slot) * dn_sc_e;
+            jb.n_tok = cnt;
+            for (int j = 0; j < cnt; ++j) {
+              jb.tok_pos[j] = toks[off + j];
+              jb.tok_w[j] = wts[off + j];
+            }
+            pf32_jobs_buf.push_back(jb);
+          }
+        }
+        const int post_stride = cfg.moe_hidden + lw.shared_inter_local;
+        if (all_direct_bf16) {
+          const int nj = static_cast<int>(pf32_jobs_buf.size());
+          if (nj > 0) {
+            std::memcpy(s.pf_i4_jobs32_host, pf32_jobs_buf.data(), static_cast<size_t>(nj) * sizeof(Hy41Int4Prefill32Job));
+            q.memcpy(s.pf_i4_jobs32_dev, s.pf_i4_jobs32_host, static_cast<size_t>(nj) * sizeof(Hy41Int4Prefill32Job));
+          }
+          k_hy41_moe_int4_soa16_prefill32_xmx(
+              q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
+              s.lat_in, s.pf_i4_jobs32_dev, cfg.swiglu_limit,
+              s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/false,
+              s.moe_post_in, post_stride);
+        } else if (pf32_jobs_buf.empty()) {
+          q.memset(s.lat_out_f32, 0, static_cast<size_t>(rows) * static_cast<size_t>(cfg.moe_hidden) * 4);
+        } else {
+          for (size_t w0 = 0; w0 < pf32_jobs_buf.size(); w0 += 256u) {
+            const int nj = static_cast<int>(std::min<size_t>(256u, pf32_jobs_buf.size() - w0));
+            std::memcpy(s.pf_i4_jobs32_host, pf32_jobs_buf.data() + w0, static_cast<size_t>(nj) * sizeof(Hy41Int4Prefill32Job));
+            q.memcpy(s.pf_i4_jobs32_dev, s.pf_i4_jobs32_host, static_cast<size_t>(nj) * sizeof(Hy41Int4Prefill32Job));
+            k_hy41_moe_int4_soa16_prefill32_xmx(
+                q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
+                s.lat_in, s.pf_i4_jobs32_dev, cfg.swiglu_limit,
+                s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/(w0 == 0));
+            if (w0 + static_cast<size_t>(nj) < pf32_jobs_buf.size()) q.wait();
           }
         }
         continue;
