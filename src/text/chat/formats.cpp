@@ -256,6 +256,7 @@ class Dsv41Chat final : public text::ChatFormat {
 class Qwen3Chat final : public text::ChatFormat {
  public:
   explicit Qwen3Chat(ChatTemplate t) : tpl_(t) {}
+  ChatTemplate template_kind() const { return tpl_; }
   bool native_spans() const override { return tpl_ == ChatTemplate::qwen4; }
   // tool_choice "none": the prompt is rendered without the tools (as Flint's). With them rendered the model still wrote a call,
   // the parser dropped it and the client got an empty reply with finish_reason stop (reported in nxtlvlyt/b-line issue #10).
@@ -380,7 +381,10 @@ class JinjaChat final : public text::ChatFormat {
   JinjaChat(std::unique_ptr<text::ChatFormat> base, std::shared_ptr<const text::jinja::Template> tpl, Value globals, bool keep_developer,
             std::string image_placeholder = {})
       : base_(std::move(base)), tpl_(std::move(tpl)), globals_(std::move(globals)), keep_developer_(keep_developer),
-        image_placeholder_(std::move(image_placeholder)) {}
+        image_placeholder_(std::move(image_placeholder)) {
+    const auto *q3 = dynamic_cast<const Qwen3Chat *>(base_.get());
+    is_hy41_ = (q3 != nullptr && q3->template_kind() == ChatTemplate::hy41);
+  }
 
   bool render(const Value &messages, const Value *tools, const text::ChatOptions &opt, std::string &out, std::string &err) const override {
     if (opt.spans) opt.spans->clear();
@@ -450,6 +454,13 @@ class JinjaChat final : public text::ChatFormat {
     };
     flag("enable_thinking", opt.enable_thinking);
     flag("preserve_thinking", opt.preserve_thinking);
+    // Tencent Hy4.1 chat_template.jinja spells the kwarg `preserved_thinking` (with a trailing d);
+    // mirror preserve_thinking unless the caller explicitly passed chat_template_kwargs.preserved_thinking.
+    if (is_hy41_ && (opt.preserve_thinking == text::Flag::yes || opt.preserve_thinking == text::Flag::no)) {
+      const Value *explicit_pt = (opt.kwargs && opt.kwargs->is_object()) ? opt.kwargs->get("preserved_thinking") : nullptr;
+      if (!explicit_pt || explicit_pt->is_null())
+        ctx.set("preserved_thinking", Value::boolean(opt.preserve_thinking == text::Flag::yes));
+    }
     Value effort_store;
     if (const Value *e = base_->effort_for(opt, effort_store); e && !e->is_null()) {
       ctx.set("reasoning_effort", mk.value(*e));
@@ -563,6 +574,7 @@ class JinjaChat final : public text::ChatFormat {
   std::shared_ptr<const text::jinja::Template> tpl_;
   Value globals_;
   bool keep_developer_;
+  bool is_hy41_ = false;
   std::string image_placeholder_;
 };
 

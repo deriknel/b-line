@@ -978,8 +978,9 @@ int main(int argc, char **argv) {
       f << "{%- if not reasoning_effort is defined -%}{%- set reasoning_effort = 'high' -%}"
         << "{%- elif reasoning_effort not in ['no_think', 'high'] -%}"
         << "{{- raise_exception('bad effort: ' + reasoning_effort) -}}{%- endif -%}"
-        << "<sys>reasoning_effort:{{ reasoning_effort }}</sys>"
-        << "{%- for m in messages -%}<{{ m.role }}>{{ m.content }}</{{ m.role }}>{%- endfor -%}"
+        << "{%- if not preserved_thinking is defined -%}{%- set preserved_thinking = false -%}{%- endif -%}"
+        << "<sys>reasoning_effort:{{ reasoning_effort }};preserved:{{ preserved_thinking }};tools:{{ 1 if tools else 0 }}</sys>"
+        << "{%- for m in messages -%}<{{ m.role }}>{%- if m.reasoning_content and preserved_thinking -%}<t>{{ m.reasoning_content }}</t>{%- endif -%}{{ m.content }}</{{ m.role }}>{%- endfor -%}"
         << "{%- if add_generation_prompt -%}"
         << "{%- if reasoning_effort == 'no_think' -%}<asst><think:opensource></think:opensource>"
         << "{%- else -%}<asst><think:opensource>{%- endif -%}{%- endif -%}";
@@ -1009,6 +1010,41 @@ int main(int argc, char **argv) {
       check(render_req(*hy41f, R"({"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"medium"})", out, th) &&
                 out.find("reasoning_effort:high") != std::string::npos && th,
             "hy41: OpenAI reasoning_effort=medium maps cleanly to high");
+      // Hy4.1 preserve_thinking -> preserved_thinking mirror (with and without tools, plus explicit preserved_thinking precedence)
+      auto render_hy41_pt = [&](const char *msgs_json, const char *tools_json, text::Flag pt_flag, const char *kw_json, std::string &o) {
+        json::Value mv, tv, kv;
+        if (!json::parse(msgs_json, mv)) return false;
+        const json::Value *tp = nullptr;
+        if (tools_json) {
+          if (!json::parse(tools_json, tv)) return false;
+          tp = &tv;
+        }
+        text::ChatOptions opt;
+        opt.preserve_thinking = pt_flag;
+        if (kw_json) {
+          if (!json::parse(kw_json, kv)) return false;
+          opt.kwargs = &kv;
+        }
+        std::string err;
+        return hy41f->render(mv, tp, opt, o, err);
+      };
+      const char *kHist = R"([{"role":"user","content":"q1"},{"role":"assistant","reasoning_content":"chain","content":"a1"},{"role":"user","content":"q2"}])";
+      const char *kTool = R"([{"type":"function","function":{"name":"ping","parameters":{"type":"object"}}}])";
+      check(render_hy41_pt(kHist, nullptr, text::Flag::yes, nullptr, out) &&
+                out.find("<t>chain</t>") != std::string::npos && out.find("tools:0") != std::string::npos,
+            "hy41: preserve_thinking=yes mirrors onto preserved_thinking=true (no tools)");
+      check(render_hy41_pt(kHist, kTool, text::Flag::yes, nullptr, out) &&
+                out.find("<t>chain</t>") != std::string::npos && out.find("tools:1") != std::string::npos,
+            "hy41: preserve_thinking=yes mirrors onto preserved_thinking=true (with tools)");
+      check(render_hy41_pt(kHist, kTool, text::Flag::no, nullptr, out) &&
+                out.find("<t>chain</t>") == std::string::npos && out.find("tools:1") != std::string::npos,
+            "hy41: preserve_thinking=no mirrors onto preserved_thinking=false (with tools)");
+      check(render_hy41_pt(kHist, nullptr, text::Flag::yes, R"({"preserved_thinking":false})", out) &&
+                out.find("<t>chain</t>") == std::string::npos,
+            "hy41: explicit chat_template_kwargs.preserved_thinking=false overrides preserve_thinking=yes");
+      check(render_hy41_pt(kHist, nullptr, text::Flag::no, R"({"preserved_thinking":true})", out) &&
+                out.find("<t>chain</t>") != std::string::npos,
+            "hy41: explicit chat_template_kwargs.preserved_thinking=true overrides preserve_thinking=no");
     }
     std::filesystem::remove_all(tmp_hy41);
     std::filesystem::remove_all(tmp_ink);
