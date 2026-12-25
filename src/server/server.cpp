@@ -485,6 +485,7 @@ struct Server::Impl final : core::EventSink {
       : cfg(std::move(c)), engine(e), tok(t), chat_fmt(f) {
     fingerprint = "fp_" + random_hex(16);
     think_end = tok.token_id("</think>");
+    if (think_end < 0) think_end = tok.token_id("</think:opensource>");  // Hy4.1
     im_start = tok.token_id("<|im_start|>");
     if (im_start < 0) im_start = tok.token_id("<|assistant|>");  // role-marker templates (flint): the generation prompt's header
     if (cfg.idle_touch_ms > 0) touch_prompt = tok.encode("The capital of France is");
