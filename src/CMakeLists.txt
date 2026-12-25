@@ -90,7 +90,7 @@ xenithium_sycl(xenithium_hy41_vision)
 target_include_directories(xenithium_hy41_vision PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(xenithium_hy41_vision PUBLIC xenithium_rt xenithium_model xenithium_kernels xenithium_kernels_xl Threads::Threads)
 
-add_library(xenithium_hy41_dfly21 STATIC arch/hy41/hy41_dfly21.cpp)
+add_library(xenithium_hy41_dfly21 STATIC arch/hy41/hy41_dfly21.cpp arch/hy41/hy41_tail_v4.cpp)
 xenithium_sycl(xenithium_hy41_dfly21)
 target_include_directories(xenithium_hy41_dfly21 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(xenithium_hy41_dfly21 PUBLIC xenithium_rt xenithium_model xenithium_util Threads::Threads)

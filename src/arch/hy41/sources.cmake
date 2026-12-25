@@ -12,6 +12,7 @@ xenithium_arch_sources(hy41
     hy41_moe_esimd.cpp
     hy41_iq_loader.cpp
     hy41_dfly21.cpp
+    hy41_tail_v4.cpp
     model.cpp
   SERVE
     serve.cpp

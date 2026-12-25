@@ -74,6 +74,8 @@ struct Dfly21Stats {
   int fp8_tensors = 0;
   int int4_tensors = 0;
   int bf16_tensors = 0;
+  bool has_v4_tail = false;
+  size_t v4_tail_gpu_bytes = 0;
 };
 
 // Host-side view of target layers [25, 29, 33, 37, 41] compressed MLA KV caches & sparse index lists.
@@ -123,6 +125,7 @@ class Hy41Dfly21Drafter {
 
   const Dfly21Config &config() const;
   const Dfly21Stats &stats() const;
+  bool has_v4_causal_tail() const;
 
   static constexpr int kDefaultRingCap = 2048;
   static constexpr int kRingSink = 16;

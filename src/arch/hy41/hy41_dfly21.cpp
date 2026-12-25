@@ -2,6 +2,7 @@
 // B-Line native C++20/SYCL Hy4.1-flash DFly2.1 5-Layer KV/Index-Shared Speculative Drafter (1.190 GiB).
 // Supports BOTH Intel Arc Battlemage GPU (SYCL) AND pure-C++ 0-VRAM CPU execution.
 #include "xenithium/arch/hy41/hy41_dfly21.hpp"
+#include "xenithium/arch/hy41/hy41_tail_v4.hpp"
 #include "xenithium/util/gumbel.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
@@ -2126,6 +2127,7 @@ struct Hy41Dfly21Drafter::Impl {
   Dfly21Config cfg;
   Dfly21Stats stats;
   sycl::queue *gpu_q = nullptr;
+  std::unique_ptr<Hy41CausalTailV4> v4_tail;
   int threads = 16;
   std::mutex mu;
 
@@ -3378,6 +3380,22 @@ Hy41Dfly21Drafter::Hy41Dfly21Drafter(sycl::queue *gpu_q, const std::string &pack
     impl_->d_prev_emb = impl_->alloc_gpu<bf16>(static_cast<size_t>(H));
   }
 
+  // Opt-in DBlaze V4 Causal Tail Corrector auto-detection (100% stock/V3 fallback when absent or disabled).
+  const char *v4_env = std::getenv("XEN_HY41_DFLY_V4_TAIL");
+  const bool v4_allowed = (!v4_env || !*v4_env || std::atoi(v4_env) != 0);
+  if (v4_allowed) {
+    const std::string v4_path = resolve_hy41_tail_v4_path(pack_dir);
+    if (!v4_path.empty()) {
+      auto tcfg = dspine2::CausalTailConfig::hy41_v4();
+      tcfg.hidden_size = impl_->cfg.hidden_size;
+      tcfg.block_proposals = impl_->cfg.lc_num_slots;
+      tcfg.rms_norm_eps = impl_->cfg.rms_norm_eps;
+      impl_->v4_tail = std::make_unique<Hy41CausalTailV4>(impl_->gpu_q, v4_path, tcfg, cpu_mode);
+      impl_->stats.has_v4_tail = true;
+      impl_->stats.v4_tail_gpu_bytes = impl_->v4_tail->stats().gpu_bytes;
+      impl_->stats.gpu_bytes += impl_->stats.v4_tail_gpu_bytes;
+    }
+  }
   impl_->stats.load_seconds =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
@@ -3386,6 +3404,7 @@ Hy41Dfly21Drafter::~Hy41Dfly21Drafter() = default;
 
 const Dfly21Config &Hy41Dfly21Drafter::config() const { return impl_->cfg; }
 const Dfly21Stats &Hy41Dfly21Drafter::stats() const { return impl_->stats; }
+bool Hy41Dfly21Drafter::has_v4_causal_tail() const { return impl_->v4_tail != nullptr; }
 
 void Hy41Dfly21Drafter::init_gpu_kv_ring(int slots, int ring_cap) {
   std::lock_guard<std::mutex> lk(impl_->mu);
