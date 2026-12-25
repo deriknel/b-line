@@ -402,6 +402,7 @@ class DflyAbsorbedAttnRingK;
 class DflyMtpCatNormK;
 class DflyMtpScatterK;
 class DflyLcCatNormK;
+class DflyLcCatNormTokK;
 class DflyConfLogitK;
 
 template <int kM, int KS, bool STREAM>
@@ -626,7 +627,8 @@ void gpu_proj_v_gate_fast(sycl::queue &q, int B, int n_heads, int qk_nope, int v
 void gpu_ring_append(sycl::queue &q, int rows, int ring_slots, int ring_cap, int lat_dim,
                      const int32_t *d_slots, const int32_t *d_pos,
                      const float *lat0, const float *lat1, const float *lat2, const float *lat3, const float *lat4,
-                     bf16 *d_ring_all) {
+                     bf16 *d_ring_all, const int32_t *d_tree_path = nullptr, int src_rows = 0) {
+  const int max_sr = (src_rows > 0) ? src_rows : rows;
   constexpr int kWg = 256;
   const int n_blocks = rows * 5;
   const int sink = Hy41Dfly21Drafter::kRingSink;
@@ -644,7 +646,9 @@ void gpu_ring_append(sycl::queue &q, int rows, int ring_slots, int ring_cap, int
         const int ridx = (pos < sink) ? pos : (sink + ((pos - sink) % win));
         const float *src = (dl == 0) ? lat0 : (dl == 1) ? lat1 : (dl == 2) ? lat2 : (dl == 3) ? lat3 : lat4;
         if (!src) return;
-        const float *srow = src + static_cast<size_t>(r) * lat_dim;
+        const int src_r = d_tree_path ? d_tree_path[r] : r;
+        if (src_r < 0 || src_r >= max_sr) return;
+        const float *srow = src + static_cast<size_t>(src_r) * lat_dim;
         bf16 *drow = d_ring_all + ((static_cast<size_t>(sl) * 5u + static_cast<size_t>(dl)) *
                                        static_cast<size_t>(ring_cap) +
                                    static_cast<size_t>(ridx)) *
@@ -852,6 +856,53 @@ void gpu_lc_cat_norm(sycl::queue &q, int H, float eps,
           const int sg_id = tid >> 4;
           const int lane = tid & 15;
           auto sg = it.get_sub_group();
+          float ss = 0.0f;
+          if (grp == 0) {
+            for (int i = tid; i < H; i += kWg) ss += hf_k[i] * hf_k[i];
+          } else {
+            for (int i = tid; i < H; i += kWg) {
+              const float v = static_cast<float>(prev_emb_bf16[i]);
+              ss += v * v;
+            }
+          }
+          ss = sycl::reduce_over_group(sg, ss, sycl::plus<float>());
+          if (lane == 0) smem[sg_id] = ss;
+          sycl::group_barrier(it.get_group());
+          float tot = (lane < kNSg) ? smem[lane] : 0.0f;
+          tot = sycl::reduce_over_group(sg, tot, sycl::plus<float>());
+          const float inv = sycl::rsqrt(tot / static_cast<float>(H) + eps);
+          float *dst = d_lc_cat + static_cast<size_t>(grp) * H;
+          if (grp == 0) {
+            for (int i = tid; i < H; i += kWg) dst[i] = hf_k[i] * inv * lc_hnorm[i];
+          } else {
+            for (int i = tid; i < H; i += kWg) dst[i] = static_cast<float>(prev_emb_bf16[i]) * inv * lc_enorm[i];
+          }
+        });
+  });
+}
+
+// On-GPU embedding lookup + dual RMSNorm concat for fused single-graph DFly2.1 LC steps (0 host syncs/H2Ds!)
+void gpu_lc_cat_norm_from_tok(sycl::queue &q, int H, float eps,
+                              const float *hf_k, const float *lc_hnorm,
+                              const bf16 *d_embed_table, const int32_t *d_prev_tok, int vocab_size,
+                              const float *lc_enorm, float *d_lc_cat) {
+  constexpr int kWg = 256;
+  constexpr int kSg = 16;
+  constexpr int kNSg = kWg / kSg;
+  q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<float, 1> smem(sycl::range<1>(kNSg), h);
+    h.parallel_for<DflyLcCatNormTokK>(
+        sycl::nd_range<1>(2 * kWg, kWg),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
+          const int grp = static_cast<int>(it.get_group(0));
+          const int tid = static_cast<int>(it.get_local_id(0));
+          const int sg_id = tid >> 4;
+          const int lane = tid & 15;
+          auto sg = it.get_sub_group();
+          int32_t tok = d_prev_tok[0];
+          if (tok < 0) tok = 0;
+          if (tok >= vocab_size) tok = vocab_size - 1;
+          const bf16 *prev_emb_bf16 = d_embed_table + static_cast<size_t>(tok) * static_cast<size_t>(H);
           float ss = 0.0f;
           if (grp == 0) {
             for (int i = tid; i < H; i += kWg) ss += hf_k[i] * hf_k[i];
@@ -1777,10 +1828,13 @@ struct Hy41Dfly21Drafter::Impl {
   float *d_mtp_f = nullptr;            // [H]
   bf16 *d_prev_emb = nullptr;          // [H]
   float *d_conf_out = nullptr;         // [1]
-  std::map<int, ExecGraph> resident_graphs;  // keyed by lm_rows (1..7)
-  std::map<int, ExecGraph> lc_step_graphs;   // keyed by k (0..6) -> 1 graph replay vs 7 launches!
+  std::map<int, ExecGraph> resident_graphs;       // keyed by lm_rows (1..7)
+  std::map<int, ExecGraph> lc_step_graphs;        // keyed by k (0..6) -> fallback when d_embed_bf16 == nullptr
+  std::map<int, ExecGraph> resident_full_graphs;  // keyed by n_steps (1..7): trunk + lm_head + ALL LC steps in ONE graph!
+  const bf16 *cached_d_embed_bf16 = nullptr;
   bool resident_graph_failed = false;
   bool lc_graph_failed = false;
+  bool resident_full_graph_failed = false;
 
   // Owned static GPU buffers & pinned host staging (0 pageable DMA bounces!)
   std::vector<void *> gpu_ptrs;
@@ -1789,6 +1843,10 @@ struct Hy41Dfly21Drafter::Impl {
   LcStepOut *d_lc_out = nullptr;
   LcStepNoise *h_lc_noise = nullptr;
   LcStepOut *h_lc_out = nullptr;
+  LcStepNoise *d_lc_noise_all = nullptr;  // [7] per-step coupled noise for fused single-graph LC loop
+  LcStepOut *d_lc_all = nullptr;          // [7] per-step outputs for fused single-graph LC loop
+  LcStepNoise *h_lc_noise_all = nullptr;  // [7] pinned
+  LcStepOut *h_lc_all = nullptr;          // [7] pinned
   bf16 *h_anchor_emb = nullptr;
   bf16 *h_prev_emb = nullptr;
   int32_t *h_meta_4 = nullptr;
@@ -2599,10 +2657,11 @@ struct Hy41Dfly21Drafter::Impl {
 
   void run_resident_gpu(int slot, int32_t anchor_tok, int block_pos0, int ctx_len,
                         const uint16_t *d_h_tgt_bf16, const uint16_t *embed_host_bf16, int vocab_size,
-                        int max_steps, float conf_cut, bool use_graph, Dfly21DraftOutput &out) {
+                        int max_steps, float conf_cut, bool use_graph, Dfly21DraftOutput &out,
+                        const uint16_t *d_embed_bf16 = nullptr) {
     const int H = cfg.hidden_size;
     const int V = cfg.vocab_size;
-    const int n_steps = std::clamp(max_steps, 1, cfg.lc_num_slots);
+    const int n_steps = std::clamp(max_steps, 1, std::min(cfg.lc_num_slots, 7));
 
     if (!mask_emb_uploaded) {
       const int mid = std::clamp(cfg.mask_token_id, 0, vocab_size - 1);
@@ -2616,6 +2675,87 @@ struct Hy41Dfly21Drafter::Impl {
     gpu_q->memcpy(d_anchor_emb, h_anchor_emb, static_cast<size_t>(H) * sizeof(uint16_t));
     gpu_q->memcpy(d_h_tgt_scratch, d_h_tgt_bf16, static_cast<size_t>(H) * sizeof(uint16_t));
     gpu_q->memcpy(d_meta, h_meta_4, 4u * sizeof(int32_t));
+
+    // Fast Single-Graph Path: fuse Trunk + LM Head + ALL n_steps LC steps into ONE persistent SYCL graph
+    // using Card-0 VRAM d_embed_bf16 -> ZERO inter-step q.wait(), ZERO inter-step H2D copies!
+    const bf16 *d_emb_tbl = reinterpret_cast<const bf16 *>(d_embed_bf16);
+    if (d_emb_tbl && d_lc_all && d_lc_noise_all && use_graph && !resident_full_graph_failed) {
+      if (cached_d_embed_bf16 != d_emb_tbl) {
+        resident_full_graphs.clear();
+        cached_d_embed_bf16 = d_emb_tbl;
+      }
+      const SlotNoise nz_full = (slot >= 0 && slot < static_cast<int>(slot_noise.size())) ? slot_noise[static_cast<size_t>(slot)] : SlotNoise{};
+      for (int k = 0; k < n_steps; ++k) {
+        h_lc_noise_all[k].key = nz_full.key;
+        h_lc_noise_all[k].pos = nz_full.pos + static_cast<uint64_t>(k);
+        h_lc_noise_all[k].inv_t = nz_full.coupled ? nz_full.inv_t : 0.0f;
+      }
+      gpu_q->memcpy(d_lc_noise_all, h_lc_noise_all, static_cast<size_t>(n_steps) * sizeof(LcStepNoise));
+
+      auto it = resident_full_graphs.find(n_steps);
+      if (it == resident_full_graphs.end()) {
+        namespace sx = sycl::ext::oneapi::experimental;
+        sx::command_graph<sx::graph_state::modifiable> g(gpu_q->get_context(), gpu_q->get_device());
+        bool recording = false;
+        try {
+          g.begin_recording(*gpu_q);
+          recording = true;
+          enqueue_resident_trunk_and_lm(n_steps);
+          for (int k = 0; k < n_steps; ++k) {
+            const float *hf_k = d_hfinal + static_cast<size_t>(k) * H;
+            if (k == 0) {
+              gpu_lc_cat_norm(*gpu_q, H, cfg.rms_norm_eps, hf_k, d_lc_hnorm, d_anchor_emb, d_lc_enorm, d_lc_cat);
+            } else {
+              gpu_lc_cat_norm_from_tok(*gpu_q, H, cfg.rms_norm_eps, hf_k, d_lc_hnorm,
+                                       d_emb_tbl, &d_lc_all[k - 1].tok[0], vocab_size, d_lc_enorm, d_lc_cat);
+            }
+            gpu_gemv_int4_g128(*gpu_q, cfg.lc_intermediate_size, 2 * H, d_lc_cat, lc_gate.d_pk, lc_gate.d_sc, d_lc_g);
+            gpu_gemv_int4_g128(*gpu_q, cfg.lc_intermediate_size, 2 * H, d_lc_cat, lc_up.d_pk, lc_up.d_sc, d_lc_u);
+            gpu_silu_mul(*gpu_q, static_cast<size_t>(cfg.lc_intermediate_size), d_lc_g, d_lc_u, d_lc_g);
+            gpu_gemv_int4_g128(*gpu_q, cfg.lc_rank, cfg.lc_intermediate_size, d_lc_g, lc_down.d_pk, lc_down.d_sc, d_lc_z);
+            gpu_lc_out_add_gumbel_argmax(*gpu_q, V, d_lc_z, lc_out.d_pk, lc_out.d_sc,
+                                         d_base_logits + static_cast<size_t>(k) * V, lc_slot_scale[static_cast<size_t>(k)],
+                                         d_lc_noise_all + k, d_am_v, d_am_i, d_lc_all[k].tok, d_lc_all[k].val);
+            gpu_conf_logit(*gpu_q, H, cfg.lc_rank, conf_b, d_conf_w, hf_k, d_lc_z, &d_lc_all[k].clog);
+          }
+          g.end_recording();
+          recording = false;
+          auto [ins, _] = resident_full_graphs.emplace(n_steps, g.finalize());
+          it = ins;
+        } catch (const std::exception &ex) {
+          if (recording) { try { g.end_recording(); } catch (...) {} }
+          resident_full_graph_failed = true;
+          resident_full_graphs.clear();
+          std::fprintf(stderr, "hy41 dfly21: warn: fused full-LC graph recording failed (%s); falling back\n", ex.what());
+        }
+      }
+      if (!resident_full_graph_failed && it != resident_full_graphs.end()) {
+        gpu_q->ext_oneapi_graph(it->second);
+        gpu_q->memcpy(h_lc_all, d_lc_all, static_cast<size_t>(n_steps) * sizeof(LcStepOut));
+        gpu_q->wait();
+        out.draft_tokens.clear();
+        out.conf_logits.clear();
+        out.conf_probs.clear();
+        out.top4_cands.clear();
+        out.draft_tokens.reserve(static_cast<size_t>(n_steps));
+        out.conf_logits.reserve(static_cast<size_t>(n_steps));
+        out.conf_probs.reserve(static_cast<size_t>(n_steps));
+        out.top4_cands.reserve(static_cast<size_t>(n_steps));
+        for (int k = 0; k < n_steps; ++k) {
+          const int32_t tok_k = h_lc_all[k].tok[0];
+          const float clog = h_lc_all[k].clog;
+          const float cprob = 1.0f / (1.0f + std::exp(-clog));
+          out.draft_tokens.push_back(tok_k);
+          out.conf_logits.push_back(clog);
+          out.conf_probs.push_back(cprob);
+          std::array<std::pair<int32_t, float>, 4> c4{};
+          for (int ci = 0; ci < 4; ++ci) c4[static_cast<size_t>(ci)] = {h_lc_all[k].tok[ci], h_lc_all[k].val[ci]};
+          out.top4_cands.push_back(c4);
+          if (k > 0 && conf_cut > 0.0f && cprob < conf_cut) break;
+        }
+        return;
+      }
+    }
 
     bool ran_graph = false;
     if (use_graph && !resident_graph_failed) {
@@ -2877,6 +3017,10 @@ Hy41Dfly21Drafter::Hy41Dfly21Drafter(sycl::queue *gpu_q, const std::string &pack
     impl_->d_conf_out = &impl_->d_lc_out->clog;
     impl_->h_lc_noise = impl_->alloc_host_pinned<LcStepNoise>(1);
     impl_->h_lc_out = impl_->alloc_host_pinned<LcStepOut>(1);
+    impl_->d_lc_noise_all = impl_->alloc_gpu<LcStepNoise>(7);
+    impl_->d_lc_all = impl_->alloc_gpu<LcStepOut>(7);
+    impl_->h_lc_noise_all = impl_->alloc_host_pinned<LcStepNoise>(7);
+    impl_->h_lc_all = impl_->alloc_host_pinned<LcStepOut>(7);
     impl_->h_anchor_emb = impl_->alloc_host_pinned<bf16>(static_cast<size_t>(H));
     impl_->h_prev_emb = impl_->alloc_host_pinned<bf16>(static_cast<size_t>(H));
     impl_->h_meta_4 = impl_->alloc_host_pinned<int32_t>(4);
@@ -2914,12 +3058,12 @@ void Hy41Dfly21Drafter::init_gpu_kv_ring(int slots, int ring_cap) {
 int Hy41Dfly21Drafter::gpu_kv_ring_cap() const { return impl_->ring_cap; }
 
 void Hy41Dfly21Drafter::append_gpu_kv_ring(int rows, const int32_t *d_slots, const int32_t *d_pos,
-                                           float *const dfly_lat_dev[5]) {
+                                           float *const dfly_lat_dev[5], const int32_t *d_tree_path, int src_rows) {
   std::lock_guard<std::mutex> lk(impl_->mu);
   if (impl_->stats.cpu_mode || !impl_->gpu_q || !impl_->d_ring_all || rows <= 0) return;
   gpu_ring_append(*impl_->gpu_q, rows, impl_->ring_slots, impl_->ring_cap, impl_->cfg.latent_dim(),
                   d_slots, d_pos, dfly_lat_dev[0], dfly_lat_dev[1], dfly_lat_dev[2], dfly_lat_dev[3],
-                  dfly_lat_dev[4], impl_->d_ring_all);
+                  dfly_lat_dev[4], impl_->d_ring_all, d_tree_path, src_rows);
 }
 
 void Hy41Dfly21Drafter::save_kv_ring_slot(int slot, std::vector<uint16_t> &out_bf16) const {
@@ -2965,7 +3109,8 @@ void Hy41Dfly21Drafter::set_noise(int slot, uint64_t key, uint64_t pos, float in
 bool Hy41Dfly21Drafter::draft_block_resident_gpu(int slot, int32_t anchor_tok, int block_pos0, int ctx_len,
                                                  const uint16_t *d_h_tgt_bf16, const uint16_t *embed_host_bf16,
                                                  int vocab_size, int max_steps, float conf_cut, bool use_graph,
-                                                 Dfly21DraftOutput &out, double &draft_ms, std::string &err) {
+                                                 Dfly21DraftOutput &out, double &draft_ms, std::string &err,
+                                                 const uint16_t *d_embed_bf16) {
   std::lock_guard<std::mutex> lk(impl_->mu);
   try {
     if (impl_->stats.cpu_mode || !impl_->gpu_q || !impl_->d_ring_all) {
@@ -2978,7 +3123,7 @@ bool Hy41Dfly21Drafter::draft_block_resident_gpu(int slot, int32_t anchor_tok, i
     }
     const auto t0 = std::chrono::steady_clock::now();
     impl_->run_resident_gpu(slot, anchor_tok, block_pos0, ctx_len, d_h_tgt_bf16, embed_host_bf16, vocab_size,
-                            max_steps, conf_cut, use_graph, out);
+                            max_steps, conf_cut, use_graph, out, d_embed_bf16);
     draft_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return true;
   } catch (const std::exception &ex) {

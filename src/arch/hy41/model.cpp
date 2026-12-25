@@ -230,7 +230,8 @@ struct CardScratch {
   uint8_t **dsa_i4_ptrs_dev = nullptr;
   uint16_t **dsa_i4s_ptrs_dev = nullptr;
   float *h_norm_f32_dev = nullptr;   // [max_rows, H] (used only in CPU DFly2.1 fallback)
-  bf16 *slot_h_norm_bf16 = nullptr;  // [slots, H] Card-0 resident final norm hidden state for GPU DFly2.1
+  bf16 *slot_h_norm_bf16 = nullptr;
+  uint16_t *embed_usm_host = nullptr;  // [slots, H] Card-0 resident final norm hidden state for GPU DFly2.1
   float *dfly_lat_dev[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};  // each [max_rows, 576]
 
   // Pinned host staging for host-fallback AllReduce & routing
@@ -259,6 +260,8 @@ struct CardScratch {
   bf16 *idx_q = nullptr;                 // [max_rows, 2048]
   bf16 *idx_k_tok = nullptr;             // [max_rows, 128]
   std::vector<bf16 *> idx_k_tok_tree;    // [12] each [16, 128] saved idx_k_tok for ZE-16 accept()
+  Hy41IdxTreeLayerDesc *idx_tree_descs_dev = nullptr;  // [n_idx_tree_descs] batched single-launch accept() indexer update
+  int n_idx_tree_descs = 0;
   bf16 *idx_k_norm = nullptr;            // [max_rows, 128]
   float *idx_hw = nullptr;               // [max_rows, 16]
   int idx_q_tile = 8;
@@ -317,15 +320,16 @@ struct StageProfile {
   double moe_ar_ms = 0;
   double lm_head_ms = 0;
   double dfly_ms = 0;
+  double accept_ms = 0;
   void maybe_report() {
     if (!enabled || steps <= 0 || (steps % 16) != 0) return;
     const double inv = 1.0 / static_cast<double>(steps);
-    const double tot = (engram_ms + attn_ms + attn_ar_ms + moe_route_ms + moe_exec_ms + moe_ar_ms + lm_head_ms + dfly_ms) * inv;
+    const double tot = (engram_ms + attn_ms + attn_ar_ms + moe_route_ms + moe_exec_ms + moe_ar_ms + lm_head_ms + dfly_ms + accept_ms) * inv;
     std::fprintf(stderr,
                  "hy41-prof (%d steps avg): total=%.2f ms | engram=%.2f attn=%.2f attn_ar=%.2f "
-                 "route=%.2f moe=%.2f moe_ar=%.2f lm_head=%.2f dfly=%.2f\n",
+                 "route=%.2f moe=%.2f moe_ar=%.2f lm_head=%.2f dfly=%.2f accept=%.2f\n",
                  steps, tot, engram_ms * inv, attn_ms * inv, attn_ar_ms * inv,
-                 moe_route_ms * inv, moe_exec_ms * inv, moe_ar_ms * inv, lm_head_ms * inv, dfly_ms * inv);
+                 moe_route_ms * inv, moe_exec_ms * inv, moe_ar_ms * inv, lm_head_ms * inv, dfly_ms * inv, accept_ms * inv);
   }
 };
 
@@ -553,7 +557,7 @@ struct Model::Impl {
       dfly_path = resolve_dfly_dir(opt.model_dir, opt.drafter_dir);
     }
     const bool dfly_gpu = !dfly_path.empty() && !opt.drafter_cpu && !env_flag_on("XEN_HY41_DFLY_CPU", false);
-    const double total_reserve_gib = opt.reserve_vram_gib + (dfly_gpu ? 1.35 : 0.0);
+    const double total_reserve_gib = opt.reserve_vram_gib + (dfly_gpu ? (opt.drafter_int4 ? 0.95 : 1.35) : 0.0);
 
     // Open checkpoint index first so we know whether this is Wave 1 INT4-Main or Wave 2 pure-VRAM IQ!
     const auto ck = model::Checkpoint::open(opt.model_dir);
@@ -596,10 +600,11 @@ struct Model::Impl {
     if (any_cold && use_cpu_moe) {
       cpu_moe = std::make_unique<Hy41CpuMoePool>(0);
     }
-    // Pure-VRAM TP>=2 uses TP-aware resolve_dfly_depth (default 5 -> higher tok/step); hybrid any_cold caps at 3.
-    if (!opt.drafter_depth_explicit && any_cold && opt.drafter_depth > 3) {
-      opt.drafter_depth = 3;
-      if (opt.drafter_cut < 0.04) opt.drafter_cut = 0.04;
+    // With batched C07-deduped lock-free AVX2 cpu_moe, hybrid 1x/2x tiers benefit hugely from depth=5 + ZE-8!
+    // Only cap depth at 3 when cpu_moe is disabled (PCIe bounce fallback).
+    if (!opt.drafter_depth_explicit && any_cold) {
+      if (!cpu_moe && opt.drafter_depth > 3) opt.drafter_depth = 3;
+      if (opt.drafter_cut < 0.08) opt.drafter_cut = 0.08;
     }
 
     // Allocate P2P peer-resident 3-parity mailboxes for TP=2/3/4 (parity 2=L0, 0=attn, 1=mlp -> graph-safe!)
@@ -791,6 +796,12 @@ struct Model::Impl {
           for (int dl = 0; dl < 5; ++dl) {
             s.dfly_lat_dev[dl] = s.alloc_dev<float>(static_cast<size_t>(mr) * 576u);
           }
+          if (dfly_gpu && env_flag_on("XEN_HY41_DFLY_FULL_GRAPH", true) && !cw[0].embed_host_bf16.empty() &&
+              qs[0]->get_device().has(sycl::aspect::usm_host_allocations)) {
+            s.embed_usm_host = s.alloc_host<uint16_t>(cw[0].embed_host_bf16.size());
+            std::memcpy(s.embed_usm_host, cw[0].embed_host_bf16.data(), cw[0].embed_host_bf16.size() * sizeof(uint16_t));
+            qs[0]->wait();
+          }
         }
       }
 
@@ -857,6 +868,31 @@ struct Model::Impl {
         s.idx_k_tok = s.alloc_dev<bf16>(static_cast<size_t>(mr) * 128u);
         s.idx_k_tok_tree.resize(static_cast<size_t>(n_dsa), nullptr);
         for (int i = 0; i < n_dsa; ++i) s.idx_k_tok_tree[static_cast<size_t>(i)] = s.alloc_dev<bf16>(16u * 128u);
+        {
+          std::vector<Hy41IdxTreeLayerDesc> h_descs;
+          h_descs.reserve(static_cast<size_t>(n_dsa));
+          for (int lid = 0; lid < cfg.layers; ++lid) {
+            if (cfg.is_swa_layer(lid)) continue;
+            const auto &lw = cw[static_cast<size_t>(r)].layers[static_cast<size_t>(lid)];
+            if (!lw.has_indexer) continue;
+            const int cslot = cfg.dsa_slot(lid);
+            Hy41IdxTreeLayerDesc d{};
+            d.saved_k_tok = s.idx_k_tok_tree[static_cast<size_t>(cslot)];
+            d.k_norm_w = lw.idx_k_norm;
+            d.comp_val_w = lw.idx_comp_val_w;
+            d.comp_gate_w = lw.idx_comp_gate_w;
+            d.comp_pos_bias = lw.idx_comp_pos_bias;
+            d.comp_norm_w = lw.idx_comp_norm_w;
+            d.tail_keys_ring16 = s.idx_tail_keys[static_cast<size_t>(cslot)];
+            d.group_keys_cache = s.idx_group_keys[static_cast<size_t>(cslot)];
+            h_descs.push_back(d);
+          }
+          if (!h_descs.empty()) {
+            s.n_idx_tree_descs = static_cast<int>(h_descs.size());
+            s.idx_tree_descs_dev = s.alloc_dev<Hy41IdxTreeLayerDesc>(h_descs.size());
+            s.q->memcpy(s.idx_tree_descs_dev, h_descs.data(), h_descs.size() * sizeof(Hy41IdxTreeLayerDesc)).wait();
+          }
+        }
         s.idx_k_norm = s.alloc_dev<bf16>(static_cast<size_t>(mr) * 128u);
         s.idx_hw = s.alloc_dev<float>(static_cast<size_t>(mr) * 16u);
         s.idx_q_tile = (max_groups <= 32768) ? 128 : 16;
@@ -1087,7 +1123,8 @@ struct Model::Impl {
   // Respects Hy41HotRanker's lw.local_to_slot mapping seamlessly (slot < hot_experts -> VRAM, else host RAM!).
   bool run_moe_experts(int lid, int rows,
                        const int32_t *e_off, const int32_t *e_cnt,
-                       const int32_t *e_tok_flat, const float *e_wt_flat) {
+                       const int32_t *e_tok_flat, const float *e_wt_flat,
+                       bool lat_in_pre_copied = false) {
     const size_t gu_pk_e = static_cast<size_t>(2 * cfg.moe_intermediate) * static_cast<size_t>(cfg.moe_hidden / 8);
     const size_t gu_sc_e = static_cast<size_t>(2 * cfg.moe_intermediate) * static_cast<size_t>(cfg.moe_hidden / 128);
     const size_t dn_pk_e = static_cast<size_t>(cfg.moe_hidden) * static_cast<size_t>(cfg.moe_intermediate / 8);
@@ -1129,12 +1166,9 @@ struct Model::Impl {
           cpu_jobs.push_back(job);
         }
       }
-      if (!cpu_jobs.empty()) {
+      if (!cpu_jobs.empty() && !lat_in_pre_copied) {
         qs[0]->memcpy(cs[0].cpu_lat_in_host, cs[0].lat_in,
                       static_cast<size_t>(rows) * static_cast<size_t>(cfg.moe_hidden) * 2).wait();
-        cpu_moe->submit_async(rows, cfg.moe_hidden, cfg.moe_intermediate, cfg.swiglu_limit,
-                              cs[0].cpu_lat_in_host, cpu_jobs.data(), static_cast<int>(cpu_jobs.size()),
-                              cs[0].cpu_lat_out_host, /*zero_out=*/true);
       }
     }
 
@@ -1459,9 +1493,13 @@ struct Model::Impl {
       }
     }
 
-    // 3) Join overlapped EPYC CPU cold-expert pool and accumulate [rows, 1536] F32 onto rank 0!
+    // 3) Execute EPYC AVX2 cold-expert pool DIRECTLY on calling thread + lock-free spin pool
+    //    while GPU hot experts run concurrently on qs[0..tp-1] (0 async_runner thread hops, 100% overlap!),
+    //    then upload & accumulate [rows, 1536] F32 onto rank 0!
     if (cpu_moe && !cpu_jobs.empty()) {
-      cpu_moe->wait_async();
+      cpu_moe->execute(rows, cfg.moe_hidden, cfg.moe_intermediate, cfg.swiglu_limit,
+                       cs[0].cpu_lat_in_host, cpu_jobs.data(), static_cast<int>(cpu_jobs.size()),
+                       cs[0].cpu_lat_out_host, /*zero_out=*/true);
       const size_t n_lat = static_cast<size_t>(rows) * static_cast<size_t>(cfg.moe_hidden);
       qs[0]->memcpy(cs[0].cpu_lat_out_dev, cs[0].cpu_lat_out_host, n_lat * 4);
       k_add_f32_into_f32(*qs[0], static_cast<int>(n_lat), cs[0].cpu_lat_out_dev, cs[0].lat_out_f32);
@@ -1948,9 +1986,10 @@ struct Model::Impl {
     }
   }
 
-  // Ensure per-layer persistent graphs exist for hybrid tiers (1x/2x B70 with CPU cold experts)
-  HybridRowGraphs *ensure_hybrid_graphs(int rows) {
-    auto it = hybrid_graphs.find(rows);
+  // Ensure per-layer persistent graphs exist for hybrid tiers (1x/2x B70 with CPU cold experts, incl. ZE-8 tree!)
+  HybridRowGraphs *ensure_hybrid_graphs(int rows, bool skip_idx_select = false, bool is_tree = false) {
+    const int gkey = rows + (is_tree ? 1000 : 0) + (skip_idx_select ? 2000 : 0);
+    auto it = hybrid_graphs.find(gkey);
     if (it != hybrid_graphs.end()) return &it->second;
     namespace sx = sycl::ext::oneapi::experimental;
     HybridRowGraphs hg;
@@ -1991,7 +2030,7 @@ struct Model::Impl {
 
     try {
       hg.l0 = rec_all([&]() {
-        enqueue_attn_compute(0, rows);
+        enqueue_attn_compute(0, rows, skip_idx_select, is_tree);
         const NextIhcSpec mlp_next{0, /*is_mlp=*/true};
         const bool mlp_done = enqueue_attn_ar_res(0, rows, &mlp_next);
         enqueue_l0_dense(rows, mlp_done, nullptr);
@@ -2000,7 +2039,7 @@ struct Model::Impl {
         const int eslot = cfg.engram_slot(lid);
         hg.pre[static_cast<size_t>(lid)] = rec_all([&]() {
           if (eslot >= 0) enqueue_engram_gpu(lid, eslot, rows);
-          enqueue_attn_compute(lid, rows);
+          enqueue_attn_compute(lid, rows, skip_idx_select, is_tree);
           const NextIhcSpec mlp_next{lid, /*is_mlp=*/true};
           const bool mlp_done = enqueue_attn_ar_res(lid, rows, &mlp_next);
           enqueue_moe_pre(lid, rows, /*route_all_ranks=*/false, /*copy_route_d2h=*/false, mlp_done);
@@ -2015,10 +2054,10 @@ struct Model::Impl {
                                           : rec_r0([&]() { enqueue_final_head(rows, true); });
       if (!graphs_logged) {
         graphs_logged = true;
-        std::fprintf(stderr, "hy41: recorded persistent L0 per-layer hybrid SYCL graphs (TP=%d, rows=%d, wire=%s)\n",
-                     tp, rows, use_wire_i8 ? "WIRE_I8" : "BF16");
+        std::fprintf(stderr, "hy41: recorded persistent L0 per-layer hybrid SYCL graphs (TP=%d, rows=%d, tree=%d, wire=%s)\n",
+                     tp, rows, is_tree ? 1 : 0, use_wire_i8 ? "WIRE_I8" : "BF16");
       }
-      auto [ins_it, _] = hybrid_graphs.emplace(rows, std::move(hg));
+      auto [ins_it, _] = hybrid_graphs.emplace(gkey, std::move(hg));
       return &ins_it->second;
     } catch (const std::exception &ex) {
       use_graphs = false;
@@ -2256,11 +2295,12 @@ struct Model::Impl {
       }
     }
 
-    // Fast Path B: Hybrid (TP=1/2 with CPU cold experts) PER-LAYER PERSISTENT SYCL GRAPHS
-    if (!ran_full_graph && use_graphs && !do_prof && dump_taps_path.empty() && !is_tree && rows <= 8) {
-      if (HybridRowGraphs *hg = ensure_hybrid_graphs(rows)) {
+    // Fast Path B: Hybrid (TP=1/2 with CPU cold experts) PER-LAYER PERSISTENT SYCL GRAPHS (incl. ZE-8 tree!)
+    if (!ran_full_graph && use_graphs && !do_prof && dump_taps_path.empty() && rows <= 16) {
+      if (HybridRowGraphs *hg = ensure_hybrid_graphs(rows, skip_idx_sel, is_tree)) {
         for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(hg->l0[static_cast<size_t>(r)]);
         flush_l1_and_prefetch_rest();
+        const bool copy_lat_d2h = (cpu_moe != nullptr && s0.cpu_lat_in_host != nullptr);
         for (int lid = 1; lid < cfg.layers; ++lid) {
           if (lid == 11) flush_rest();
           for (int r = 0; r < tp; ++r) {
@@ -2268,6 +2308,9 @@ struct Model::Impl {
           }
           q0.memcpy(s0.idx_host, s0.topk_idx, static_cast<size_t>(rows * cfg.topk) * 4);
           q0.memcpy(s0.w_host, s0.topk_w, static_cast<size_t>(rows * cfg.topk) * 4);
+          if (copy_lat_d2h) {
+            q0.memcpy(s0.cpu_lat_in_host, s0.lat_in, static_cast<size_t>(rows) * static_cast<size_t>(cfg.moe_hidden) * 2u);
+          }
           q0.wait();
           const int n_exp = cfg.n_routed_experts;
           const int total_pairs = rows * cfg.topk;
@@ -2300,7 +2343,7 @@ struct Model::Impl {
               }
             }
           }
-          run_moe_experts(lid, rows, pf_e_off.data(), pf_e_cnt.data(), pf_e_toks.data(), pf_e_wts.data());
+          run_moe_experts(lid, rows, pf_e_off.data(), pf_e_cnt.data(), pf_e_toks.data(), pf_e_wts.data(), copy_lat_d2h);
           for (int r = 0; r < tp; ++r) {
             qs[static_cast<size_t>(r)]->ext_oneapi_graph(hg->post[static_cast<size_t>(lid)][static_cast<size_t>(r)]);
           }
@@ -2577,7 +2620,7 @@ struct Model::Impl {
     slot_tree_parents[static_cast<size_t>(slot)].clear();
     const int ctx_len = slot_pos[static_cast<size_t>(slot)];
     const int avail = opt.max_ctx - ctx_len - 1;
-    const bool want_ze_tree = opt.ze_tree && !any_cold && !dfly21->stats().cpu_mode && (depth == ze_max_nodes - 1);
+    const bool want_ze_tree = opt.ze_tree && !dfly21->stats().cpu_mode && (depth == ze_max_nodes - 1);
     const int dfly_steps = want_ze_tree ? std::min({std::clamp(opt.drafter_depth, 1, 7), avail})
                                         : std::min({depth, 7, avail});
     if (dfly_steps <= 0 || ctx_len <= 0) return {};
@@ -2593,7 +2636,7 @@ struct Model::Impl {
       ok = dfly21->draft_block_resident_gpu(
           slot, anchor_tok, ctx_len, ctx_len, d_h_tgt,
           cw[0].embed_host_bf16.data(), cfg.vocab, dfly_steps, static_cast<float>(opt.drafter_cut),
-          use_graphs, dout, dms, err);
+          use_graphs, dout, dms, err, cs[0].embed_usm_host);
     } else {
       Dfly21ContextView ctx;
       ctx.ctx_len = ctx_len;
@@ -2733,7 +2776,7 @@ int Model::draft_depth(int sequences) const {
   if (!m_->dfly21 || sequences <= 0) return 0;
   const int d = std::clamp(m_->opt.drafter_depth, 1, 7);
   if (sequences == 1) {
-    if (m_->opt.ze_tree && !m_->any_cold && !m_->dfly21->stats().cpu_mode) return m_->ze_max_nodes - 1;
+    if (m_->opt.ze_tree && !m_->dfly21->stats().cpu_mode) return m_->ze_max_nodes - 1;
     return d;
   }
   if (sequences == 2) return std::min(d, 3);
@@ -2792,6 +2835,9 @@ void Model::verify(const std::vector<SpecSeg> &segs) {
 }
 
 std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &a) {
+  const double acc_t0 = m_->prof.enabled
+      ? std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count()
+      : 0.0;
   std::vector<std::vector<int32_t>> out(a.size());
   const int H = m_->cfg.hidden;
   for (size_t s = 0; s < a.size() && s < m_->last_verify_segs.size(); ++s) {
@@ -2848,43 +2894,39 @@ std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &a
               cs_r.dsa_i4_ptrs_dev, cs_r.dsa_i4s_ptrs_dev);
         }
         if (need_idx_upd) {
-          q.memcpy(cs_r.d_slots, lin_slots.data(), static_cast<size_t>(n) * sizeof(int32_t));
-          q.memcpy(cs_r.d_pos, lin_pos.data(), static_cast<size_t>(n) * sizeof(int32_t));
-          for (int lid = 0; lid < m_->cfg.layers; ++lid) {
-            if (m_->cfg.is_swa_layer(lid)) continue;
-            const auto &lw = m_->cw[static_cast<size_t>(rank)].layers[static_cast<size_t>(lid)];
-            if (!lw.has_indexer) continue;
-            const int cslot = m_->cfg.dsa_slot(lid);
-            const bf16 *saved = cs_r.idx_k_tok_tree[static_cast<size_t>(cslot)];
-            k_hy41_gather_rows_bf16(q, n, 128, cs_r.d_tree_path, saved, cs_r.idx_k_tok);
-            k_idx_update_groups(
-                q, n, m_->max_groups, cs_r.idx_k_tok, lw.idx_k_norm,
-                lw.idx_comp_val_w, lw.idx_comp_gate_w, lw.idx_comp_pos_bias, lw.idx_comp_norm_w,
-                m_->cfg.rms_eps, m_->cfg.dsa_rope_theta, cs_r.d_slots, cs_r.d_pos,
-                cs_r.idx_k_norm, cs_r.idx_tail_keys[static_cast<size_t>(cslot)],
-                cs_r.idx_group_keys[static_cast<size_t>(cslot)]);
+          if (cs_r.idx_tree_descs_dev != nullptr && cs_r.n_idx_tree_descs > 0) {
+            // Single-launch 12-layer tree-accept indexer update (replaces 24 ungraphed launches/card!)
+            k_hy41_idx_update_groups_tree_all(
+                q, cs_r.n_idx_tree_descs, n, sl, seg.base_pos, m_->max_groups,
+                m_->cfg.rms_eps, m_->cfg.dsa_rope_theta,
+                any_shift ? cs_r.d_tree_path : nullptr, cs_r.idx_tree_descs_dev);
+          } else {
+            q.memcpy(cs_r.d_slots, lin_slots.data(), static_cast<size_t>(n) * sizeof(int32_t));
+            q.memcpy(cs_r.d_pos, lin_pos.data(), static_cast<size_t>(n) * sizeof(int32_t));
+            for (int lid = 0; lid < m_->cfg.layers; ++lid) {
+              if (m_->cfg.is_swa_layer(lid)) continue;
+              const auto &lw = m_->cw[static_cast<size_t>(rank)].layers[static_cast<size_t>(lid)];
+              if (!lw.has_indexer) continue;
+              const int cslot = m_->cfg.dsa_slot(lid);
+              const bf16 *saved = cs_r.idx_k_tok_tree[static_cast<size_t>(cslot)];
+              k_hy41_gather_rows_bf16(q, n, 128, cs_r.d_tree_path, saved, cs_r.idx_k_tok);
+              k_idx_update_groups(
+                  q, n, m_->max_groups, cs_r.idx_k_tok, lw.idx_k_norm,
+                  lw.idx_comp_val_w, lw.idx_comp_gate_w, lw.idx_comp_pos_bias, lw.idx_comp_norm_w,
+                  m_->cfg.rms_eps, m_->cfg.dsa_rope_theta, cs_r.d_slots, cs_r.d_pos,
+                  cs_r.idx_k_norm, cs_r.idx_tail_keys[static_cast<size_t>(cslot)],
+                  cs_r.idx_group_keys[static_cast<size_t>(cslot)]);
+            }
           }
         }
       }
       if (m_->dfly21 && !m_->dfly21->stats().cpu_mode) {
         auto &q0 = *m_->qs[0];
         auto &s0 = m_->cs[0];
-        if (!m_->use_sparse_indexer || s0.idx_group_keys.empty()) {
-          q0.memcpy(s0.d_slots, lin_slots.data(), static_cast<size_t>(n) * sizeof(int32_t));
-          q0.memcpy(s0.d_pos, lin_pos.data(), static_cast<size_t>(n) * sizeof(int32_t));
-        }
-        if (any_shift) {
-          for (int dl = 0; dl < 5; ++dl) {
-            for (int i = 0; i < n; ++i) {
-              if (path[static_cast<size_t>(i)] != i) {
-                q0.memcpy(s0.dfly_lat_dev[dl] + static_cast<size_t>(i) * 576u,
-                          s0.dfly_lat_dev[dl] + static_cast<size_t>(path[static_cast<size_t>(i)]) * 576u,
-                          576u * sizeof(float));
-              }
-            }
-          }
-        }
-        m_->dfly21->append_gpu_kv_ring(n, s0.d_slots, s0.d_pos, s0.dfly_lat_dev);
+        q0.memcpy(s0.d_slots, lin_slots.data(), static_cast<size_t>(n) * sizeof(int32_t));
+        q0.memcpy(s0.d_pos, lin_pos.data(), static_cast<size_t>(n) * sizeof(int32_t));
+        m_->dfly21->append_gpu_kv_ring(n, s0.d_slots, s0.d_pos, s0.dfly_lat_dev,
+                                       any_shift ? s0.d_tree_path : nullptr, seg.rows);
       }
     }
 
@@ -2904,6 +2946,11 @@ std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &a
         }
       }
       if (a[s].depth > 0 && a[s].next != nullptr) {
+        if (m_->prof.enabled) {
+          for (int r = 0; r < m_->tp; ++r) m_->qs[static_cast<size_t>(r)]->wait();
+          const double acc_t1 = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+          m_->prof.accept_ms += (acc_t1 - acc_t0);
+        }
         const int32_t bonus_tok = a[s].next[n - 1];
         out[s] = m_->draft_for_slot(sl, bonus_tok, a[s].depth);
       }

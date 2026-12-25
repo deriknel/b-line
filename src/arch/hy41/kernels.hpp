@@ -174,6 +174,21 @@ void k_hy41_compact_tree_kv_all(sycl::queue &q, int slot, int base_pos, int n_ac
 void k_hy41_gather_rows_bf16(sycl::queue &q, int n_accept, int cols,
                              const int32_t *path_dev, const bf16 *src, bf16 *dst);
 
+// Single-launch batched tree-accept sparse-indexer group update across all 12 DSA layers (replaces 24 launches/card!)
+struct Hy41IdxTreeLayerDesc {
+  const bf16 *saved_k_tok;      // [16, 128]
+  const bf16 *k_norm_w;         // [128]
+  const float *comp_val_w;      // [128, 128]
+  const float *comp_gate_w;     // [128, 128]
+  const float *comp_pos_bias;   // [4, 128]
+  const float *comp_norm_w;     // [128]
+  bf16 *tail_keys_ring16;       // [slots, 16, 128]
+  bf16 *group_keys_cache;       // [slots, max_groups, 128]
+};
+void k_hy41_idx_update_groups_tree_all(sycl::queue &q, int n_layers, int n_accept, int slot, int base_pos,
+                                       int max_groups, float rms_eps, float rope_theta,
+                                       const int32_t *path_dev, const Hy41IdxTreeLayerDesc *descs_dev);
+
 // Split 4-way fused [gate ; q_a ; kv_a ; idx_k_tok] for rows > 1
 void k_split4_rows_bf16(sycl::queue &q, int rows, int d0, int d1, int d2, int d3,
                         const bf16 *src, bf16 *out0, bf16 *out1, bf16 *out2, bf16 *out3);

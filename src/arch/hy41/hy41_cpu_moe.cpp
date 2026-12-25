@@ -159,37 +159,46 @@ inline uint32_t cpu_read_u32_le(const uint8_t *p) {
 }
 
 #if defined(__AVX2__)
-// Precomputed 256x8 FP32 sign-flip mask table (0x80000000 for bit=1, 0 for bit=0)
-inline const __m256i &iq_sign_mask_avx2(uint8_t sg) {
-  static const struct SignMasks {
-    alignas(32) uint32_t m[256][8];
-    SignMasks() {
-      for (int s = 0; s < 256; ++s) {
-        for (int b = 0; b < 8; ++b) m[s][b] = ((s >> b) & 1) ? 0x80000000u : 0u;
-      }
+// L1D-resident precomputed FP32 IQ grid & sign-flip tables (eliminates per-octet u8->u32->f32 & double lookups!)
+struct IqAvx2Tables {
+  alignas(32) uint32_t sign_mask[256][8];
+  alignas(32) uint32_t sign7_mask[128][8];  // direct 7-bit IQ2_XXS sign index -> 8x FP32 sign masks (4 KB)
+  alignas(32) float iq2xxs_f32[256][8];     // 8 KB L1D-resident
+  alignas(32) float iq3s_f32[512][4];       // 8 KB L1D-resident
+  IqAvx2Tables() {
+    for (int s = 0; s < 256; ++s) {
+      for (int b = 0; b < 8; ++b) sign_mask[s][b] = ((s >> b) & 1) ? 0x80000000u : 0u;
     }
-  } masks;
-  return *reinterpret_cast<const __m256i *>(masks.m[sg]);
+    for (int s7 = 0; s7 < 128; ++s7) {
+      const uint8_t sg = xenithium::nemochonk::iq::kSignsIq2xs[s7];
+      for (int b = 0; b < 8; ++b) sign7_mask[s7][b] = ((sg >> b) & 1) ? 0x80000000u : 0u;
+    }
+    for (int i = 0; i < 256; ++i) {
+      const uint64_t g = xenithium::nemochonk::iq::kIq2xxsGrid[i];
+      for (int j = 0; j < 8; ++j) iq2xxs_f32[i][j] = static_cast<float>((g >> (8 * j)) & 0xFFu);
+    }
+    for (int i = 0; i < 512; ++i) {
+      const uint32_t g = xenithium::nemochonk::iq::kIq3sGrid[i];
+      for (int j = 0; j < 4; ++j) iq3s_f32[i][j] = static_cast<float>((g >> (8 * j)) & 0xFFu);
+    }
+  }
+};
+
+inline const IqAvx2Tables &iq_avx2_tables() {
+  static const IqAvx2Tables tbl;
+  return tbl;
 }
 
 template <int K>
 inline void dot_iq_row_avx2(const uint8_t *src_row, int cols, uint8_t fmt,
                             const float *const *x_f32, float out[K]) {
+  const auto &tbl = iq_avx2_tables();
   const int nb = cols / 256;
   __m256 total[K];
   for (int t = 0; t < K; ++t) total[t] = _mm256_setzero_ps();
 
-  auto fmadd8 = [&](uint64_t g64, uint8_t sg, __m256 scale_v, int off) {
-    const __m128i raw8 = _mm_cvtsi64_si128(static_cast<int64_t>(g64));
-    const __m256i u32 = _mm256_cvtepu8_epi32(raw8);
-    const __m256 mag = _mm256_cvtepi32_ps(u32);
-    const __m256 w = _mm256_mul_ps(_mm256_xor_ps(mag, _mm256_castsi256_ps(iq_sign_mask_avx2(sg))), scale_v);
-    for (int t = 0; t < K; ++t) {
-      total[t] = _mm256_fmadd_ps(w, _mm256_loadu_ps(x_f32[t] + off), total[t]);
-    }
-  };
-
   if (fmt == uint8_t{1}) {
+    // IQ2_XXS: direct L1D FP32 grid + direct 7-bit sign mask + scale hoisted ONCE per 32 elements (4x fewer vmulps!)
     for (int b = 0; b < nb; ++b) {
       const uint8_t *blk = src_row + static_cast<size_t>(b) * 66u;
       const float d = xenithium::nemochonk::iq::fp16_to_f32(cpu_read_u16_le(blk));
@@ -197,14 +206,24 @@ inline void dot_iq_row_avx2(const uint8_t *src_row, int cols, uint8_t fmt,
         const uint8_t *q = blk + 2 + 8 * ib;
         const uint32_t a1 = cpu_read_u32_le(q + 4);
         const __m256 db = _mm256_set1_ps(d * (0.5f + static_cast<float>(a1 >> 28)) * 0.25f);
+        __m256 sub[K];
+        for (int t = 0; t < K; ++t) sub[t] = _mm256_setzero_ps();
+        const int base = b * 256 + ib * 32;
         for (int l = 0; l < 4; ++l) {
-          const uint64_t g = xenithium::nemochonk::iq::kIq2xxsGrid[q[l]];
-          const uint8_t sg = xenithium::nemochonk::iq::kSignsIq2xs[(a1 >> (7 * l)) & 127u];
-          fmadd8(g, sg, db, b * 256 + ib * 32 + l * 8);
+          const __m256 mag = _mm256_load_ps(tbl.iq2xxs_f32[q[l]]);
+          const __m256 sm = _mm256_castsi256_ps(
+              _mm256_load_si256(reinterpret_cast<const __m256i *>(tbl.sign7_mask[(a1 >> (7 * l)) & 127u])));
+          const __m256 w = _mm256_xor_ps(mag, sm);
+          const int off = base + l * 8;
+          for (int t = 0; t < K; ++t) {
+            sub[t] = _mm256_fmadd_ps(w, _mm256_loadu_ps(x_f32[t] + off), sub[t]);
+          }
         }
+        for (int t = 0; t < K; ++t) total[t] = _mm256_fmadd_ps(sub[t], db, total[t]);
       }
     }
   } else if (fmt == uint8_t{3}) {
+    // IQ2_S: scale hoisted ONCE per 16 elements (2x fewer vmulps!)
     for (int b = 0; b < nb; ++b) {
       const uint8_t *blk = src_row + static_cast<size_t>(b) * 82u;
       const float d = xenithium::nemochonk::iq::fp16_to_f32(cpu_read_u16_le(blk));
@@ -219,15 +238,32 @@ inline void dot_iq_row_avx2(const uint8_t *src_row, int cols, uint8_t fmt,
         const uint8_t qhb = qh[ib];
         const uint8_t *qs_ib = qs + ib * 4;
         const uint8_t *sg_ib = signs + ib * 4;
+        const int base = b * 256 + ib * 32;
+        __m256 sub0[K], sub1[K];
+        for (int t = 0; t < K; ++t) { sub0[t] = _mm256_setzero_ps(); sub1[t] = _mm256_setzero_ps(); }
         for (int l = 0; l < 4; ++l) {
           const int gidx = static_cast<int>(qs_ib[l]) | ((static_cast<int>(qhb) << (8 - 2 * l)) & 0x300);
-          const uint64_t g = xenithium::nemochonk::iq::kIq2sGrid[gidx];
-          fmadd8(g, sg_ib[l], (l < 2) ? db0 : db1, b * 256 + ib * 32 + l * 8);
+          const uint64_t g64 = xenithium::nemochonk::iq::kIq2sGrid[gidx];
+          const __m128i raw8 = _mm_cvtsi64_si128(static_cast<int64_t>(g64));
+          const __m256 mag = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(raw8));
+          const __m256 sm = _mm256_castsi256_ps(
+              _mm256_load_si256(reinterpret_cast<const __m256i *>(tbl.sign_mask[sg_ib[l]])));
+          const __m256 w = _mm256_xor_ps(mag, sm);
+          const int off = base + l * 8;
+          if (l < 2) {
+            for (int t = 0; t < K; ++t) sub0[t] = _mm256_fmadd_ps(w, _mm256_loadu_ps(x_f32[t] + off), sub0[t]);
+          } else {
+            for (int t = 0; t < K; ++t) sub1[t] = _mm256_fmadd_ps(w, _mm256_loadu_ps(x_f32[t] + off), sub1[t]);
+          }
+        }
+        for (int t = 0; t < K; ++t) {
+          total[t] = _mm256_fmadd_ps(sub0[t], db0, total[t]);
+          total[t] = _mm256_fmadd_ps(sub1[t], db1, total[t]);
         }
       }
     }
   } else {
-    // IQ3_S
+    // IQ3_S: L1D FP32 4-wide grid + scale hoisted ONCE per 32 elements (4x fewer vmulps!)
     for (int b = 0; b < nb; ++b) {
       const uint8_t *blk = src_row + static_cast<size_t>(b) * 110u;
       const float d = xenithium::nemochonk::iq::fp16_to_f32(cpu_read_u16_le(blk));
@@ -242,13 +278,24 @@ inline void dot_iq_row_avx2(const uint8_t *src_row, int cols, uint8_t fmt,
         const uint8_t qhb = qh[ib];
         const uint8_t *qs_ib = qs + ib * 8;
         const uint8_t *sg_ib = signs + ib * 4;
+        const int base = b * 256 + ib * 32;
+        __m256 sub[K];
+        for (int t = 0; t < K; ++t) sub[t] = _mm256_setzero_ps();
         for (int l = 0; l < 4; ++l) {
           const int i1 = static_cast<int>(qs_ib[2 * l + 0]) | ((static_cast<int>(qhb) << (8 - 2 * l)) & 256);
           const int i2 = static_cast<int>(qs_ib[2 * l + 1]) | ((static_cast<int>(qhb) << (7 - 2 * l)) & 256);
-          const uint64_t g64 = static_cast<uint64_t>(xenithium::nemochonk::iq::kIq3sGrid[i1]) |
-                               (static_cast<uint64_t>(xenithium::nemochonk::iq::kIq3sGrid[i2]) << 32);
-          fmadd8(g64, sg_ib[l], db, b * 256 + ib * 32 + l * 8);
+          const __m128 lo4 = _mm_load_ps(tbl.iq3s_f32[i1]);
+          const __m128 hi4 = _mm_load_ps(tbl.iq3s_f32[i2]);
+          const __m256 mag = _mm256_insertf128_ps(_mm256_castps128_ps256(lo4), hi4, 1);
+          const __m256 sm = _mm256_castsi256_ps(
+              _mm256_load_si256(reinterpret_cast<const __m256i *>(tbl.sign_mask[sg_ib[l]])));
+          const __m256 w = _mm256_xor_ps(mag, sm);
+          const int off = base + l * 8;
+          for (int t = 0; t < K; ++t) {
+            sub[t] = _mm256_fmadd_ps(w, _mm256_loadu_ps(x_f32[t] + off), sub[t]);
+          }
         }
+        for (int t = 0; t < K; ++t) total[t] = _mm256_fmadd_ps(sub[t], db, total[t]);
       }
     }
   }
@@ -479,8 +526,10 @@ struct Hy41CpuMoePool::Impl {
   std::condition_variable pool_cv;
   std::atomic<bool> stop{false};
   std::atomic<uint64_t> wave_gen{0};
+  std::atomic<int> sleeping_workers{0};
   std::atomic<int> remaining_workers{0};
   int wave_n_tasks = 0;
+  int wave_active_threads = 1;
   const std::function<void(int, int)> *wave_range_fn = nullptr;
 
   // Async top-level runner thread (so submit_async() returns immediately to GPU caller)
@@ -539,10 +588,11 @@ struct Hy41CpuMoePool::Impl {
   void worker_loop(int tid) {
     uint64_t seen = 0;
     while (true) {
-      // Short spin (~20 us) for back-to-back MoE layers, then park cleanly on CV (0% idle CPU!)
+      // Adaptive spin (~2 ms) bridges inter-layer GPU gaps (~250-600 us) with ZERO futex wakeups,
+      // then parks cleanly on CV (0% idle CPU!). Dekker seq_cst prevents any missed wakeup.
       uint64_t cur = wave_gen.load(std::memory_order_acquire);
       if (cur == seen) {
-        for (int spin = 0; spin < 4000; ++spin) {
+        for (int spin = 0; spin < 250000; ++spin) {
           cur = wave_gen.load(std::memory_order_acquire);
           if (cur != seen) break;
 #if defined(__x86_64__) || defined(_M_X64)
@@ -551,17 +601,27 @@ struct Hy41CpuMoePool::Impl {
         }
       }
       if (cur == seen) {
-        std::unique_lock<std::mutex> lk(pool_mu);
-        pool_cv.wait(lk, [&]() { return stop.load(std::memory_order_acquire) || wave_gen.load(std::memory_order_acquire) != seen; });
-        cur = wave_gen.load(std::memory_order_acquire);
+        sleeping_workers.fetch_add(1, std::memory_order_seq_cst);
+        cur = wave_gen.load(std::memory_order_seq_cst);
+        if (cur == seen && !stop.load(std::memory_order_acquire)) {
+          std::unique_lock<std::mutex> lk(pool_mu);
+          pool_cv.wait(lk, [&]() {
+            return stop.load(std::memory_order_acquire) || wave_gen.load(std::memory_order_acquire) != seen;
+          });
+          cur = wave_gen.load(std::memory_order_acquire);
+        }
+        sleeping_workers.fetch_sub(1, std::memory_order_release);
       }
       if (stop.load(std::memory_order_acquire)) return;
       seen = cur;
-      const int n_tasks = wave_n_tasks;
-      const int begin = (n_tasks * tid) / n_threads;
-      const int end = (n_tasks * (tid + 1)) / n_threads;
-      if (begin < end) (*wave_range_fn)(begin, end);
-      remaining_workers.fetch_sub(1, std::memory_order_release);
+      const int active = wave_active_threads;
+      if (tid < active) {
+        const int n_tasks = wave_n_tasks;
+        const int begin = (n_tasks * tid) / active;
+        const int end = (n_tasks * (tid + 1)) / active;
+        if (begin < end) (*wave_range_fn)(begin, end);
+        remaining_workers.fetch_sub(1, std::memory_order_release);
+      }
     }
   }
 
@@ -574,16 +634,20 @@ struct Hy41CpuMoePool::Impl {
     std::function<void(int, int)> range_fn = [&](int b, int e) {
       for (int i = b; i < e; ++i) task_fn(i);
     };
+    const int active = std::min(n_threads, std::max(1, n_tasks));
     wave_n_tasks = n_tasks;
+    wave_active_threads = active;
     wave_range_fn = &range_fn;
-    remaining_workers.store(n_threads - 1, std::memory_order_release);
-    {
-      std::lock_guard<std::mutex> lk(pool_mu);
-      wave_gen.fetch_add(1, std::memory_order_release);
+    remaining_workers.store(active - 1, std::memory_order_release);
+    wave_gen.fetch_add(1, std::memory_order_seq_cst);
+    if (sleeping_workers.load(std::memory_order_seq_cst) > 0) {
+      {
+        std::lock_guard<std::mutex> lk(pool_mu);
+      }
+      pool_cv.notify_all();
     }
-    pool_cv.notify_all();
     const int begin0 = 0;
-    const int end0 = n_tasks / n_threads;
+    const int end0 = n_tasks / active;
     if (begin0 < end0) range_fn(begin0, end0);
     while (remaining_workers.load(std::memory_order_acquire) > 0) {
 #if defined(__x86_64__) || defined(_M_X64)
