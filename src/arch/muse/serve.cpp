@@ -126,7 +126,7 @@ class Backend final : public serve::Backend {
       throw serve::OptionError("XEN_MUSE_PF_LONG_PARTS: use 0 or 1");
     const bool enable_lp = lp_value.empty() ? (igpu || o.prefill_part_ms > 0) : lp_value == "1";
     eo.prefill_long_parts = cards.size() == 1 && enable_lp && o.prefill_part_ms != 0 && o.engram_graft.empty() && o.qsa_model.empty();
-    prefill_part_ms_ = eo.prefill_long_parts ? 60.0 : 0.0;
+    prefill_part_ms_ = eo.prefill_long_parts ? (o.prefill_part_ms > 0 ? o.prefill_part_ms : 60.0) : 0.0;
     if (eo.prefill_long_parts)
       std::fprintf(stderr, "muse: long prefill chunks in layer parts (%.1f ms target)\n",
                    o.prefill_part_ms >= 0 ? o.prefill_part_ms : prefill_part_ms_);

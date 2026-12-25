@@ -36,8 +36,8 @@ def expected_upstream_schema(cfg: Dict[str, Any]) -> Dict[str, Tuple[str, Tuple[
     H = int(cfg["hidden_size"])
     I = int(cfg["intermediate_size"])
     L = int(cfg["num_hidden_layers"])
-    ds2 = cfg.get("dspine2_config", cfg)
-    df = cfg.get("dflash_config", cfg)
+    ds2 = cfg.get("dspine2_config") if isinstance(cfg.get("dspine2_config"), dict) else cfg
+    df = cfg.get("dflash_config") if isinstance(cfg.get("dflash_config"), dict) else cfg
 
     q_heads = int(ds2.get("qsa_num_heads", cfg.get("num_attention_heads", 16)))
     kv_heads = int(ds2.get("qsa_num_kv_heads", cfg.get("num_key_value_heads", 2)))

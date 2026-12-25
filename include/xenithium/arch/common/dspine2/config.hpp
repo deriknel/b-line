@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -165,7 +166,7 @@ struct DSpine2Config {
 
   // Mechanism 2: SDCB (QSP-Bridge)
   bool enable_sdcb = true;
-  int sdcb_n_hops = 4;
+  int sdcb_n_hops = 2;
   int sdcb_k_core = 8192;
   int sdcb_n_clusters = 1024;
   int sdcb_cluster_cap = 256;
@@ -220,7 +221,15 @@ inline DSpine2Config parse_dspine2_config(const json::Value &root) {
   };
   auto gi = [&](const char *k, int def) {
     const json::Value *v = find_val(k);
-    return (v && v->is_number()) ? static_cast<int>(v->num) : def;
+    if (!v || !v->is_number() || !std::isfinite(v->num)) return def;
+    if (v->num < static_cast<double>(INT_MIN) || v->num > static_cast<double>(INT_MAX)) return def;
+    return static_cast<int>(v->num);
+  };
+  auto gi_root = [&](const char *k, int def) {
+    const json::Value *v = root.get(k);
+    if (!v || !v->is_number() || !std::isfinite(v->num)) return def;
+    if (v->num < static_cast<double>(INT_MIN) || v->num > static_cast<double>(INT_MAX)) return def;
+    return static_cast<int>(v->num);
   };
   auto gf = [&](const char *k, float def) {
     const json::Value *v = find_val(k);
@@ -239,9 +248,9 @@ inline DSpine2Config parse_dspine2_config(const json::Value &root) {
   c.intermediate_size = gi("intermediate_size", c.intermediate_size);
   c.vocab_size = gi("vocab_size", c.vocab_size);
   c.block_size = gi("block_size", c.block_size);
-  c.num_q_heads = gi("qsa_num_heads", gi("num_attention_heads", c.num_q_heads));
-  c.num_kv_heads = gi("qsa_num_kv_heads", gi("num_key_value_heads", c.num_kv_heads));
-  c.head_dim = gi("qsa_head_dim", gi("head_dim", c.head_dim));
+  c.num_q_heads = gi("qsa_num_heads", gi_root("num_attention_heads", c.num_q_heads));
+  c.num_kv_heads = gi("qsa_num_kv_heads", gi_root("num_key_value_heads", c.num_kv_heads));
+  c.head_dim = gi("qsa_head_dim", gi_root("head_dim", c.head_dim));
   c.qsa_rotary_dim = gi("qsa_rotary_dim", c.qsa_rotary_dim);
   c.qsa_k_sel = gi("k_sel", c.qsa_k_sel);
   c.qsa_local_window = gi("w_loc", c.qsa_local_window);
@@ -268,13 +277,18 @@ inline DSpine2Config parse_dspine2_config(const json::Value &root) {
   }
   if (const json::Value *hl = find_val("qsp_hop_layers"); hl && hl->is_array() && !hl->arr.empty()) {
     c.qsp_hop_layers.clear();
-    for (const auto &el : hl->arr) c.qsp_hop_layers.push_back(el.is_number() ? static_cast<int>(el.num) : -1);
-    c.sdcb_n_hops = static_cast<int>(c.qsp_hop_layers.size());
+    for (const auto &el : hl->arr) {
+      if (el.is_number() && std::isfinite(el.num) && el.num >= 0.0 && el.num <= static_cast<double>(INT_MAX))
+        c.qsp_hop_layers.push_back(static_cast<int>(el.num));
+    }
   }
+  c.sdcb_n_hops = static_cast<int>(c.qsp_hop_layers.size());
   if (const json::Value *ql = find_val("qsa_target_layers"); ql && ql->is_array() && !ql->arr.empty()) {
     c.qsa_target_layers.clear();
     for (size_t i = 0; i < ql->arr.size(); ++i) {
-      c.qsa_target_layers.push_back(ql->arr[i].is_number() ? static_cast<int>(ql->arr[i].num) : -1);
+      const json::Value &el = ql->arr[i];
+      if (el.is_number() && std::isfinite(el.num) && el.num >= 0.0 && el.num <= static_cast<double>(INT_MAX))
+        c.qsa_target_layers.push_back(static_cast<int>(el.num));
     }
   }
   if (const json::Value *gl = find_val("gdn_layer_map"); gl && gl->is_array() && !gl->arr.empty()) {
