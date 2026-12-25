@@ -116,6 +116,37 @@ sycl::event k_ling33_moe_iq_esimd(
     const Ling33IqTablesDev &tables,
     bf16 *act_scratch, float *out_f32_accum, float swiglu_limit);
 
+// Multi-token Chunked KDA Prefill for one slot (`n_tok` consecutive tokens in ONE kernel launch per layer!).
+sycl::event k_ling33_kda_prefill_esimd(
+    sycl::queue &q, int slot, int n_tok,
+    int n_heads, int head_dim, int conv_k, bool dt_per_head,
+    const bf16 *q_raw, const bf16 *k_raw, const bf16 *v_raw,
+    const bf16 *f_raw, const float *b_raw, const bf16 *g_raw,
+    const float *q_conv_w, const float *k_conv_w, const float *v_conv_w,
+    const float *a_log, const float *dt_bias, const float *o_norm_w,
+    float *q_conv_state, float *k_conv_state, float *v_conv_state,
+    float *rec_state, bf16 *out_bf16,
+    float lower_bound, float eps);
+
+// Multi-token Batched CSA MLA Prefill for one slot (`n_tok` consecutive tokens starting at `pos0`):
+//   Phase 1 (`Ling33CsaKvWritePrefillK`) writes all `n_tok` rotated latent KV rows in parallel;
+//   Phase 2 (`Ling33CsaMlaPrefillK`, depends_on Phase 1) runs causal attention over [0 .. pos0 + t] for every (t, hd).
+sycl::event k_ling33_csa_mla_prefill_esimd(
+    sycl::queue &q, int slot, int pos0, int n_tok,
+    int max_ctx, int n_heads, int kv_lora_rank, int qk_rope_dim,
+    const bf16 *q_absorbed,   // [n_tok, n_heads, kv_lora_rank]
+    const bf16 *q_pe_in,      // [n_tok, n_heads, qk_rope_dim]
+    const bf16 *kv_latent_in, // [n_tok, kv_lora_rank]
+    const bf16 *k_pe_in,      // [n_tok, qk_rope_dim]
+    const bf16 *g_gate_in,    // [n_tok, n_heads]
+    const float *rope_cos,    // [n_tok, qk_rope_dim / 2] (IEEE FP64-exact)
+    const float *rope_sin,    // [n_tok, qk_rope_dim / 2] (IEEE FP64-exact)
+    int8_t *kv_cache_i8,
+    uint16_t *kv_scale_f16,
+    bool kv_int4,
+    float attn_scale,
+    bf16 *ctx_latent_out);    // [n_tok, n_heads, kv_lora_rank]
+
 // WIRE_I8 per-32-element symmetric INT8 compression for P2P mailbox all-reduce (-46.9% PCIe bytes vs BF16).
 sycl::event k_ling33_wire_i8_pack_esimd(
     sycl::queue &q, int rows, int hidden,

@@ -1,9 +1,11 @@
 // B-Line · Native multi-card Battlemage SYCL/ESIMD GPU Engine for inclusionAI/Ling-3.3-flash.
 #pragma once
 
+#include <sycl/sycl.hpp>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "xenithium/arch/common/gpu_sample.hpp"
@@ -16,14 +18,22 @@
 
 namespace xenithium::arch::ling33 {
 
+// Optional virtual-token vision embedding lookup hook (for --vision 1 / --vision-cpu 1).
+class Ling33VisionHook {
+ public:
+  virtual ~Ling33VisionHook() = default;
+  virtual bool lookup_embedding(int32_t token_id, uint16_t *out_bf16_hidden) const = 0;
+};
+
 struct Ling33GpuOptions {
   int slots = 8;
   int64_t max_ctx = 32768;
   int max_rows = 16;
-  int prefill_chunk = 512;
+  int prefill_chunk = 64;      // batched prefill chunk size (1..64 rows per chunk)
   bool kv_int4 = false;        // false = int8 latent KV (576 B/tok), true = int4 latent KV (288 B/tok)
   bool cpu_embed = true;       // pinned host embedding table (0 GiB VRAM)
   bool wire_i8 = true;         // WIRE_I8 per-32 INT8 P2P mailbox all-reduce (-46.9% PCIe bytes)
+  bool graphs = true;          // persistent SYCL decode command-graph capture (--graphs 1 / XEN_LING33_GRAPHS)
   bool kv_token_split = false;
   double vram_gib = 31.85;
   double reserve_gib = 1.50;
@@ -37,12 +47,14 @@ class Ling33GpuEngine final : public core::StepModel {
   Ling33GpuEngine(const Ling33GpuEngine &) = delete;
   Ling33GpuEngine &operator=(const Ling33GpuEngine &) = delete;
 
+  void set_vision_hook(const Ling33VisionHook *hook) { vision_hook_ = hook; }
+
   // core::StepModel overrides
   int slots() const override { return opt_.slots; }
   int64_t capacity() const override { return opt_.max_ctx; }
   int64_t vocab() const override { return cfg_.vocab; }
   int max_rows() const override { return opt_.max_rows; }
-  int prefill_chunk() const override { return opt_.prefill_chunk; }
+  int prefill_chunk() const override { return max_pf_rows_; }
 
   void begin(int slot) override;
   void prefill(int slot, const int32_t *tokens, int n, int32_t next) override;
@@ -57,6 +69,8 @@ class Ling33GpuEngine final : public core::StepModel {
   bool device_sample() const override { return true; }
   bool sample_gpu(int rows, const GpuSampleReq *reqs, int32_t *out) override;
   bool prefill_sample_gpu(const GpuSampleReq &req, int32_t &out) override;
+
+  bool step_recorded() const override { return last_step_recorded_; }
 
   // Explicit tree-verify declaration (Cookbook audit gate)
   bool verifies_trees(std::span<const int> slots, std::span<const int> rows) const override {
@@ -74,6 +88,19 @@ class Ling33GpuEngine final : public core::StepModel {
   const Ling33GpuOptions &options() const { return opt_; }
 
  private:
+  using ExecGraph = sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
+
+  struct DecodeGraphSet {
+    // For tp==1: full_graph covers all 72 layers + final head in ONE graph replay!
+    std::unique_ptr<ExecGraph> full_graph;
+    // For tp>1: dense L0..L3 prefix graph + per-MoE-layer local compute / wire_pack / wire_reduce + final head graph.
+    std::unique_ptr<ExecGraph> dense_prefix;
+    std::vector<std::unique_ptr<ExecGraph>> moe_local;   // [layers]
+    std::vector<std::unique_ptr<ExecGraph>> wire_pack;   // [layers]
+    std::vector<std::unique_ptr<ExecGraph>> wire_reduce; // [layers]
+    std::unique_ptr<ExecGraph> head_graph;
+  };
+
   struct Q8MatDev {
     int rows = 0;
     int cols = 0;
@@ -137,13 +164,13 @@ class Ling33GpuEngine final : public core::StepModel {
     int rank = 0;
     Ling33IqTablesDev iq_tables{};
     std::vector<LayerDev> layers;
+    std::unordered_map<int, DecodeGraphSet> decode_graphs;
 
     float *final_norm = nullptr;
     Q8MatDev lm_head_shard;  // [vocab_shard, hidden] — ALWAYS runs with stream_l2=false!
     int vocab_begin = 0;
     int vocab_shard = 0;
 
-    // Device embedding table (only if !opt_.cpu_embed)
     bf16 *embed_dev = nullptr;
 
     // Per-layer KDA states (63 layers) and CSA MLA compressed KV pools (9 layers)
@@ -154,44 +181,44 @@ class Ling33GpuEngine final : public core::StepModel {
     std::vector<int8_t *> csa_kv_i8;
     std::vector<uint16_t *> csa_kv_sc;
 
-    // Step activations & scratch
-    bf16 *h_cur = nullptr;          // [max_rows, hidden]
-    bf16 *h_norm = nullptr;         // [max_rows, hidden]
-    bf16 *kda_out = nullptr;        // [max_rows, proj_dim]
-    bf16 *q_buf = nullptr;          // [max_rows, proj_dim]
-    bf16 *k_buf = nullptr;          // [max_rows, proj_dim]
-    bf16 *v_buf = nullptr;          // [max_rows, proj_dim]
-    bf16 *f_buf = nullptr;          // [max_rows, proj_dim]
-    bf16 *g_buf = nullptr;          // [max_rows, proj_dim]
-    bf16 *b_bf16 = nullptr;         // [max_rows, nh]
-    float *b_f32 = nullptr;         // [max_rows, nh]
-    bf16 *csa_q_lat = nullptr;      // [max_rows, q_lora_rank]
-    bf16 *csa_q_b = nullptr;        // [max_rows, nh * (qk_nope + qk_rope)]
-    bf16 *csa_q_abs = nullptr;      // [max_rows, nh * kv_lora_rank]
-    bf16 *csa_q_pe = nullptr;       // [max_rows, nh * qk_rope]
-    bf16 *csa_kv_all = nullptr;     // [max_rows, kv_lora_rank + qk_rope]
-    bf16 *csa_kv_lat = nullptr;     // [max_rows, kv_lora_rank]
-    bf16 *csa_k_pe = nullptr;       // [max_rows, qk_rope] (contiguous stride for multi-row!)
-    bf16 *csa_ctx_lat = nullptr;    // [max_rows, nh * kv_lora_rank]
-    bf16 *csa_ctx_v = nullptr;      // [max_rows, nh * v_head_dim]
-    bf16 *csa_g = nullptr;          // [max_rows, nh]
-    bf16 *mlp_gu = nullptr;         // [max_rows, 2 * max(dense_inter, shared_inter)]
-    bf16 *mlp_act = nullptr;        // [max_rows, max(dense_inter, shared_inter)]
-    bf16 *router_logits = nullptr;  // [max_rows, n_routed_experts]
-    int32_t *topk_ids = nullptr;    // [max_rows, topk]
-    float *topk_w = nullptr;        // [max_rows, topk]
-    bf16 *moe_act = nullptr;        // [max_rows * topk, moe_inter]
-    float *moe_part = nullptr;      // [max_rows, hidden]
-    bf16 *logits_bf16 = nullptr;    // [max_rows, vocab_shard]
-    float *logits_f32 = nullptr;    // [max_rows, vocab_shard]
-    int32_t *slots_dev = nullptr;   // [max_rows]
-    int32_t *pos_dev = nullptr;     // [max_rows]
-    float *rope_cos_dev = nullptr;  // [max_rows, qk_rope_head_dim / 2]
-    float *rope_sin_dev = nullptr;  // [max_rows, qk_rope_head_dim / 2]
+    // Batched step/prefill activations & scratch (sized for max_buf_rows = max(max_rows, max_pf_rows_))
+    bf16 *h_cur = nullptr;
+    bf16 *h_norm = nullptr;
+    bf16 *kda_out = nullptr;
+    bf16 *q_buf = nullptr;
+    bf16 *k_buf = nullptr;
+    bf16 *v_buf = nullptr;
+    bf16 *f_buf = nullptr;
+    bf16 *g_buf = nullptr;
+    bf16 *b_bf16 = nullptr;
+    float *b_f32 = nullptr;
+    bf16 *csa_q_lat = nullptr;
+    bf16 *csa_q_b = nullptr;
+    bf16 *csa_q_abs = nullptr;
+    bf16 *csa_q_pe = nullptr;
+    bf16 *csa_kv_all = nullptr;
+    bf16 *csa_kv_lat = nullptr;
+    bf16 *csa_k_pe = nullptr;
+    bf16 *csa_ctx_lat = nullptr;
+    bf16 *csa_ctx_v = nullptr;
+    bf16 *csa_g = nullptr;
+    bf16 *mlp_gu = nullptr;
+    bf16 *mlp_act = nullptr;
+    bf16 *router_logits = nullptr;
+    int32_t *topk_ids = nullptr;
+    float *topk_w = nullptr;
+    bf16 *moe_act = nullptr;
+    float *moe_part = nullptr;
+    bf16 *logits_bf16 = nullptr;
+    float *logits_f32 = nullptr;
+    int32_t *slots_dev = nullptr;
+    int32_t *pos_dev = nullptr;
+    float *rope_cos_dev = nullptr;
+    float *rope_sin_dev = nullptr;
 
-    // WIRE_I8 P2P mailboxes (allocated via Fabric::alloc_mailbox for direct P2P or Fabric::alloc_host when host_staged)
-    int8_t *wire_q8 = nullptr;      // [max_rows, hidden]
-    uint16_t *wire_sc = nullptr;    // [max_rows, hidden / 32]
+    // WIRE_I8 P2P mailboxes (sized for max_buf_rows so chunked prefill uses ONE all-reduce per MoE layer!)
+    int8_t *wire_q8 = nullptr;
+    uint16_t *wire_sc = nullptr;
     const int8_t **peer_q8_dev = nullptr;
     const uint16_t **peer_sc_dev = nullptr;
   };
@@ -209,9 +236,14 @@ class Ling33GpuEngine final : public core::StepModel {
                       size_t expected_n, float *&dst);
   void upload_bf16_vec(size_t r, const model::Checkpoint &ck, const std::string &name,
                        size_t expected_n, bf16 *&dst);
+  void stage_embeddings_to_ranks(const int32_t *tokens, int rows);
+  void enqueue_decode_layer_local(int r, int l, int rows);
+  void enqueue_head_rows(int r, int rows, int row_offset);
   void allreduce_moe_wire_i8(int rows);
-  void run_forward_rows(const std::vector<int> &slots, const int32_t *tokens, int rows);
-  void compute_logits_and_picks(int rows);
+  void run_decode_eager(int rows);
+  bool run_decode_graphed(int rows);
+  void run_prefill_chunk(int slot, const int32_t *tokens, int chunk);
+  void finalize_picks(int rows);
 
   Fabric &fab_;
   Config cfg_;
@@ -220,19 +252,22 @@ class Ling33GpuEngine final : public core::StepModel {
   Ling33PlacementPlan plan_;
 
   int tp_ = 1;
+  int max_pf_rows_ = 64;
+  int max_buf_rows_ = 64;
+  bool graphs_enabled_ = true;
+  bool last_step_recorded_ = false;
+  const Ling33VisionHook *vision_hook_ = nullptr;
   std::vector<RankState> ranks_;
 
   // Pinned host embedding table (CPU_EMBED=1 -> 0 GiB VRAM!)
   uint16_t *embed_host_bf16_ = nullptr;
-  uint16_t *embed_stage_host_ = nullptr;  // [max_rows, hidden] pinned staging
+  uint16_t *embed_stage_host_ = nullptr;  // [max_buf_rows_, hidden] pinned staging
 
-  // Slot sequence positions & last-step outputs
   std::vector<int32_t> slot_pos_;
   int last_rows_ = 0;
   std::vector<int32_t> last_picks_;
   int32_t last_prefill_pick_ = 0;
 
-  // Shared on-device GPU sampler (256-bin / 1-DMA + coupled Gumbel-max)
   TpGpuSampler sampler_;
 };
 
