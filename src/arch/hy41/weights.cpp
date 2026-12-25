@@ -149,6 +149,8 @@ std::vector<uint16_t> slice_cols_bf16(const std::vector<uint16_t> &mat, int N, i
 CardWeights::~CardWeights() { free_all(); }
 
 void CardWeights::free_all() {
+  for (void *p : raw_host_allocs) std::free(p);
+  raw_host_allocs.clear();
   if (!q) return;
   if (has_any_iq_experts) {
     free_hy41_iq_tables(*q, iq_tables);

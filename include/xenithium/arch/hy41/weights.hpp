@@ -4,7 +4,11 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <cstdlib>
+#include <string_view>
 #include <vector>
+
+#include "xenithium/util/wsl.hpp"
 
 #include <sycl/sycl.hpp>
 
@@ -148,6 +152,8 @@ struct CardWeights {
 
   std::vector<void *> dev_allocs;
   std::vector<void *> host_allocs;
+  std::vector<void *> raw_host_allocs;
+  bool cold_ram_pinned = true;
   size_t vram_weights_bytes = 0;
   size_t host_cold_expert_bytes = 0;
   bool used_hot_ranker = false;
@@ -188,13 +194,36 @@ struct CardWeights {
     return p;
   }
 
+  static bool want_pinned_cold_ram() {
+    if (const char *v = std::getenv("XEN_HY41_PIN_COLD_RAM"); v && v[0] != '\0') {
+      return std::string_view(v) != "0";
+    }
+    const char *lp = std::getenv("XEN_LOW_PIN");
+    const bool low_pin = (lp && lp[0] != '\0') ? (std::string_view(lp) != "0") : util::wsl_mode();
+    return !low_pin;
+  }
+
   template <typename T>
   T *alloc_host(size_t n) {
-    T *p = sycl::malloc_host<T>(n, *q);
-    if (!p) throw std::runtime_error("hy41: sycl::malloc_host OOM");
-    host_allocs.push_back(p);
+    const size_t bytes = std::max<size_t>(n * sizeof(T), 64u);
+    const size_t aligned_bytes = (bytes + 63u) & ~size_t{63u};
+    if (cold_ram_pinned && want_pinned_cold_ram()) {
+      T *p = sycl::malloc_host<T>(std::max<size_t>(n, 1u), *q);
+      if (p) {
+        host_allocs.push_back(p);
+        host_cold_expert_bytes += n * sizeof(T);
+        return p;
+      }
+      // Graceful fallback to 64B-aligned pageable RAM if OS/driver pin limit is reached
+      cold_ram_pinned = false;
+    } else {
+      cold_ram_pinned = false;
+    }
+    void *raw = std::aligned_alloc(64u, aligned_bytes);
+    if (!raw) throw std::runtime_error("hy41: aligned_alloc host cold_ram OOM");
+    raw_host_allocs.push_back(raw);
     host_cold_expert_bytes += n * sizeof(T);
-    return p;
+    return static_cast<T *>(raw);
   }
 
   void upload_pinned(void *dst_dev, const void *src_host, size_t nbytes);
