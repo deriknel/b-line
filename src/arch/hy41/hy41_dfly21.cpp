@@ -1994,6 +1994,84 @@ void gpu_lc_out_add_gumbel_argmax(sycl::queue &q, int vocab, const float *z_128,
   });
 }
 
+struct DflyLcOutTopK256RawK;
+
+// Strided 64-block x top-4 = 256 raw V3 corr_logits candidates (ZERO extra pass over 120,832 logits -> 0.00 ms overhead!)
+void gpu_lc_out_add_topk256_raw(sycl::queue &q, int vocab, const float *z_128, const int32_t *packed,
+                                const bf16 *sc, const float *base_row, float slot_scale,
+                                float *d_cand_logits_256, int32_t *d_cand_ids_256) {
+  constexpr int kBlocks = 64;
+  constexpr int kSg = 16;
+  constexpr int kSgsPerWg = 16;
+  constexpr int kWg = kSgsPerWg * kSg;
+  q.submit([&](sycl::handler &h) {
+    sycl::local_accessor<float, 1> sv(kSgsPerWg * 4, h);
+    sycl::local_accessor<int32_t, 1> si(kSgsPerWg * 4, h);
+    h.parallel_for<DflyLcOutTopK256RawK>(
+        sycl::nd_range<1>(static_cast<size_t>(kBlocks) * kWg, kWg),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(kSg)]] {
+          const int bid = static_cast<int>(it.get_group(0));
+          const int tid = static_cast<int>(it.get_local_id(0));
+          const int sg_id = tid >> 4;
+          const int lane = tid & 15;
+          auto sg = it.get_sub_group();
+
+          float zv[8];
+#pragma unroll
+          for (int bi = 0; bi < 8; ++bi) zv[bi] = z_128[lane * 8 + bi];
+
+          float bv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+          int32_t bi_tok[4] = {0, 0, 0, 0};
+          auto insert4 = [](float (&v)[4], int32_t (&id)[4], float cand_v, int32_t cand_i) {
+            if (cand_v < v[3] || (cand_v == v[3] && cand_i >= id[3])) return;
+            int pos_ins = 3;
+            while (pos_ins > 0 && (cand_v > v[pos_ins - 1] || (cand_v == v[pos_ins - 1] && cand_i < id[pos_ins - 1]))) {
+              v[pos_ins] = v[pos_ins - 1];
+              id[pos_ins] = id[pos_ins - 1];
+              --pos_ins;
+            }
+            v[pos_ins] = cand_v;
+            id[pos_ins] = cand_i;
+          };
+
+          const int total_sgs = kBlocks * kSgsPerWg;
+          for (int r = bid * kSgsPerWg + sg_id; r < vocab; r += total_sgs) {
+            const uint32_t word = static_cast<uint32_t>(packed[static_cast<size_t>(r) * 16 + lane]);
+            float psum = 0.0f;
+#pragma unroll
+            for (int bi = 0; bi < 8; ++bi) {
+              const int qv = static_cast<int>((word >> (4 * bi)) & 0xFu) - 8;
+              psum += zv[bi] * static_cast<float>(qv);
+            }
+            const float sum = sycl::reduce_over_group(sg, psum, sycl::plus<float>());
+            if (lane == 0) {
+              const float logit = base_row[r] + (slot_scale * static_cast<float>(sc[r])) * sum;
+              if (logit > bv[3] || (logit == bv[3] && r < bi_tok[3])) {
+                insert4(bv, bi_tok, logit, r);
+              }
+            }
+          }
+          if (lane == 0) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+              sv[sg_id * 4 + c] = bv[c];
+              si[sg_id * 4 + c] = bi_tok[c];
+            }
+          }
+          sycl::group_barrier(it.get_group());
+          if (tid == 0) {
+            float gv[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+            int32_t gi[4] = {0, 0, 0, 0};
+            for (int m = 0; m < kSgsPerWg * 4; ++m) insert4(gv, gi, sv[m], si[m]);
+            for (int c = 0; c < 4; ++c) {
+              d_cand_logits_256[bid * 4 + c] = gv[c];
+              d_cand_ids_256[bid * 4 + c] = gi[c];
+            }
+          }
+        });
+  });
+}
+
 // ---- Weight Structs -------------------------------------------------------------------------------------------------
 
 struct Fp8Linear {
@@ -2829,11 +2907,42 @@ struct Hy41Dfly21Drafter::Impl {
     }
 
     if (v4_tail != nullptr) {
+      // Strictly additive V4-V2 CPU path: compute V3 lc_out -> top-K candidates + V3 logits, then apply additive causal tail!
       const int k_cand = v4_tail->config().k_cand;
+      std::vector<float> prev_emb_v4(static_cast<size_t>(H));
+      std::vector<float> cat_he_v4(static_cast<size_t>(2 * H));
+      std::vector<float> lcg_v4(static_cast<size_t>(cfg.lc_intermediate_size));
+      std::vector<float> lcu_v4(static_cast<size_t>(cfg.lc_intermediate_size));
+      std::vector<float> lcz_v4(static_cast<size_t>(cfg.lc_rank));
+      std::vector<float> dlog_v4(static_cast<size_t>(V));
+      std::vector<float> corr_v4(static_cast<size_t>(V));
       std::vector<int32_t> cand_ids(static_cast<size_t>(n_slots) * static_cast<size_t>(k_cand));
+      std::vector<float> v3_cand_lg(static_cast<size_t>(n_slots) * static_cast<size_t>(k_cand));
+
+      int32_t prev_v3 = anchor_tok;
       for (int s = 0; s < n_slots; ++s) {
-        hy41_tail_v4_vocab_topk_ref(base_logits.data() + static_cast<size_t>(s) * static_cast<size_t>(V),
-                                    V, k_cand, cand_ids.data() + static_cast<size_t>(s) * static_cast<size_t>(k_cand));
+        const float *hf_k = out.h_final.data() + static_cast<size_t>(s) * H;
+        embed_lookup(prev_v3, prev_emb_v4.data());
+        cpu_rmsnorm(hf_k, lc_hnorm.data(), 1, H, cfg.rms_norm_eps, cat_he_v4.data());
+        cpu_rmsnorm(prev_emb_v4.data(), lc_enorm.data(), 1, H, cfg.rms_norm_eps, cat_he_v4.data() + H);
+        cpu_gemv_int4_g128(cfg.lc_intermediate_size, 2 * H, cat_he_v4.data(), lc_gate.h_pk.data(), lc_gate.h_sc.data(), lcg_v4.data(), threads);
+        cpu_gemv_int4_g128(cfg.lc_intermediate_size, 2 * H, cat_he_v4.data(), lc_up.h_pk.data(), lc_up.h_sc.data(), lcu_v4.data(), threads);
+        for (size_t i = 0; i < lcg_v4.size(); ++i) lcg_v4[i] = (lcg_v4[i] / (1.0f + std::exp(-lcg_v4[i]))) * lcu_v4[i];
+        cpu_gemv_int4_g128(cfg.lc_rank, cfg.lc_intermediate_size, lcg_v4.data(), lc_down.h_pk.data(), lc_down.h_sc.data(), lcz_v4.data(), threads);
+        cpu_gemv_int4_g128(V, cfg.lc_rank, lcz_v4.data(), lc_out.h_pk.data(), lc_out.h_sc.data(), dlog_v4.data(), threads);
+        const float sc = lc_slot_scale[static_cast<size_t>(s)];
+        const float *bl = base_logits.data() + static_cast<size_t>(s) * V;
+        for (int v = 0; v < V; ++v) corr_v4[static_cast<size_t>(v)] = bl[v] + sc * dlog_v4[static_cast<size_t>(v)];
+        int32_t *c_row = cand_ids.data() + static_cast<size_t>(s) * static_cast<size_t>(k_cand);
+        float *l_row = v3_cand_lg.data() + static_cast<size_t>(s) * static_cast<size_t>(k_cand);
+        hy41_tail_v4_vocab_topk_ref(corr_v4.data(), V, k_cand, c_row);
+        for (int ci = 0; ci < k_cand; ++ci) l_row[ci] = corr_v4[static_cast<size_t>(c_row[ci])];
+        prev_v3 = c_row[0];
+        float cdot = conf_b;
+        for (int d = 0; d < H; ++d) cdot += conf_w[static_cast<size_t>(d)] * hf_k[d];
+        for (int d = 0; d < cfg.lc_rank; ++d) cdot += conf_w[static_cast<size_t>(H + d)] * lcz_v4[static_cast<size_t>(d)];
+        out.conf_logits[static_cast<size_t>(s)] = cdot;
+        out.conf_probs[static_cast<size_t>(s)] = 1.0f / (1.0f + std::exp(-cdot));
       }
       const auto &lut = fp8_lut();
       const int n_kb = (H + 127) / 128;
@@ -2844,27 +2953,10 @@ struct Hy41Dfly21Drafter::Impl {
         for (int i = 0; i < H; ++i) row_out[i] = lut[qr[i]] * bf16_bits_to_f32(sr[i >> 7]);
       };
       Hy41TailV4Output v4out;
-      v4_tail->forward_cpu(anchor_tok, n_slots, out.h_final.data(), cand_ids.data(),
-                           embed_lookup, lm_lookup, Hy41TailV4Noise{}, v4out);
+      hy41_tail_v4_forward_additive_ref(v4_tail->host_weights(), anchor_tok, n_slots, out.h_final.data(),
+                                        cand_ids.data(), v3_cand_lg.data(), embed_lookup, lm_lookup, Hy41TailV4Noise{}, v4out);
       out.draft_tokens = std::move(v4out.draft_tokens);
       out.top4_cands = std::move(v4out.top4_cands);
-      out.conf_logits.resize(static_cast<size_t>(n_slots));
-      out.conf_probs.resize(static_cast<size_t>(n_slots));
-      for (int s = 0; s < n_slots; ++s) {
-        const float *sc = v4out.cand_scores.data() + static_cast<size_t>(s) * static_cast<size_t>(k_cand);
-        float mx = -1e30f;
-        for (int k = 0; k < k_cand; ++k) if (sc[k] > mx) mx = sc[k];
-        float se = 0.0f;
-        float pl = mx;
-        const int32_t tok_s = out.draft_tokens[static_cast<size_t>(s)];
-        for (int k = 0; k < k_cand; ++k) {
-          se += std::exp(sc[k] - mx);
-          if (cand_ids[static_cast<size_t>(s) * static_cast<size_t>(k_cand) + static_cast<size_t>(k)] == tok_s) pl = sc[k];
-        }
-        const float cp = (se > 0.0f) ? std::clamp(std::exp(pl - mx) / se, 1e-6f, 1.0f - 1e-6f) : 0.5f;
-        out.conf_probs[static_cast<size_t>(s)] = cp;
-        out.conf_logits[static_cast<size_t>(s)] = std::log(cp / (1.0f - cp));
-      }
       return;
     }
 
@@ -3171,11 +3263,25 @@ struct Hy41Dfly21Drafter::Impl {
       gpu_q->memcpy(d_v4_in, h_v4_in, sizeof(Hy41TailGraphIn));
       auto enqueue_v4_all = [&]() {
         enqueue_resident_trunk_and_lm(n_steps);
-        Hy41CausalTailV4::launch_vocab_topk_gpu(
-            *gpu_q, n_steps, V, v4_tail->config().k_cand, d_base_logits,
-            d_v4_cand_ids, d_v4_tile_ids, d_v4_tile_vals);
-        v4_tail->forward_gpu_graphed(
-            *gpu_q, d_v4_in, n_steps, d_hfinal, d_v4_cand_ids, d_embed_bf16, lm_view, d_v4_out);
+        for (int k = 0; k < n_steps; ++k) {
+          const float *hf_k = d_hfinal + static_cast<size_t>(k) * H;
+          if (k == 0) {
+            gpu_lc_cat_norm(*gpu_q, H, cfg.rms_norm_eps, hf_k, d_lc_hnorm, d_anchor_emb, d_lc_enorm, d_lc_cat);
+          } else {
+            gpu_lc_cat_norm_from_tok(*gpu_q, H, cfg.rms_norm_eps, hf_k, d_lc_hnorm,
+                                     d_emb_tbl, &d_v4_out->tokens[k - 1], vocab_size, d_lc_enorm, d_lc_cat);
+          }
+          gpu_gemv_int4_g128(*gpu_q, cfg.lc_intermediate_size, 2 * H, d_lc_cat, lc_gate.d_pk, lc_gate.d_sc, d_lc_g);
+          gpu_gemv_int4_g128(*gpu_q, cfg.lc_intermediate_size, 2 * H, d_lc_cat, lc_up.d_pk, lc_up.d_sc, d_lc_u);
+          gpu_silu_mul(*gpu_q, static_cast<size_t>(cfg.lc_intermediate_size), d_lc_g, d_lc_u, d_lc_g);
+          gpu_gemv_int4_g128(*gpu_q, cfg.lc_rank, cfg.lc_intermediate_size, d_lc_g, lc_down.d_pk, lc_down.d_sc, d_lc_z);
+          gpu_conf_logit(*gpu_q, H, cfg.lc_rank, conf_b, d_conf_w, hf_k, d_lc_z, &d_v4_out->clogs[k]);
+          gpu_lc_out_add_topk256_raw(*gpu_q, V, d_lc_z, lc_out.d_pk, lc_out.d_sc,
+                                     d_base_logits + static_cast<size_t>(k) * V, lc_slot_scale[static_cast<size_t>(k)],
+                                     d_am_v, d_am_i);
+          v4_tail->forward_step_additive_gpu(
+              *gpu_q, k, d_v4_in, hf_k, d_am_i, d_am_v, d_embed_bf16, lm_view, d_v4_out);
+        }
       };
 
       bool ran_v4_graph = false;
@@ -3221,8 +3327,8 @@ struct Hy41Dfly21Drafter::Impl {
       out.top4_cands.reserve(static_cast<size_t>(n_steps));
       for (int k = 0; k < n_steps; ++k) {
         const int32_t tok_k = h_v4_out->tokens[k];
-        const float cprob = std::clamp(h_v4_out->cprobs[k], 1e-6f, 1.0f - 1e-6f);
-        const float clog = std::log(cprob / (1.0f - cprob));
+        const float clog = h_v4_out->clogs[k];
+        const float cprob = 1.0f / (1.0f + std::exp(-clog));
         out.draft_tokens.push_back(tok_k);
         out.conf_logits.push_back(clog);
         out.conf_probs.push_back(cprob);

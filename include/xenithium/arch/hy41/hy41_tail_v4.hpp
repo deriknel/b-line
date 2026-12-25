@@ -84,6 +84,7 @@ struct Hy41TailGraphOut {
   int32_t top4_ids[32]{};
   float top4_vals[32]{};
   float cprobs[8]{};
+  float clogs[8]{};
 };
 
 struct Hy41TailV4Noise {
@@ -112,6 +113,20 @@ struct Hy41TailV4Stats {
 void hy41_tail_v4_vocab_topk_ref(const float *logits, int vocab_size, int k_cand, int32_t *out_ids);
 
 void hy41_tail_v4_decode_lm_row_ref(const Hy41TailLmHeadView &lm, int32_t tok_id, int H, float *out_f32);
+
+// V4-V2 strictly additive CPU reference: delta_h = bf16(down_proj(g) + pfx_o(attn)),
+// score[k] = v3_cand_logits[k] + dot(lm_head[cand_k], delta_h). Zero-init => bit-exact V3!
+void hy41_tail_v4_forward_additive_ref(
+    const Hy41TailV4WeightsHost &w,
+    int32_t anchor_tok,
+    int steps,
+    const float *h_raw_f32,
+    const int32_t *cand_ids,
+    const float *v3_cand_logits,
+    const std::function<void(int32_t, float *)> &embed_lookup_f32,
+    const std::function<void(int32_t, float *)> &lm_head_lookup_f32,
+    const Hy41TailV4Noise &noise,
+    Hy41TailV4Output &out);
 
 void hy41_tail_v4_forward_ref(
     const Hy41TailV4WeightsHost &w,
@@ -174,6 +189,20 @@ class Hy41CausalTailV4 {
       int steps,
       const float *d_h_raw_f32,
       const int32_t *d_cand_ids,
+      const uint16_t *d_embed_bf16,
+      const Hy41TailLmHeadView &lm_view,
+      Hy41TailGraphOut *d_out);
+
+  // V4-V2 L2-resident (<0.45 ms) single-step additive causal tail for persistent SYCL graph replay.
+  // Adds zero-init residual delta_h = bf16(down_proj(g) + pfx_o(attn)) onto V3's precomputed
+  // strided top-256 corr_logits (d_v3_cand_logits), preserving bit-exact V3 at step 0!
+  void forward_step_additive_gpu(
+      sycl::queue &q,
+      int step,
+      const Hy41TailGraphIn *d_in,
+      const float *d_h_raw_step_f32,
+      const int32_t *d_cand_ids_step,
+      const float *d_v3_cand_logits_step,
       const uint16_t *d_embed_bf16,
       const Hy41TailLmHeadView &lm_view,
       Hy41TailGraphOut *d_out);

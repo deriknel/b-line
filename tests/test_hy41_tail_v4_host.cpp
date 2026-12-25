@@ -1,3 +1,4 @@
+#include <cstdlib>
 // SPDX-License-Identifier: Apache-2.0
 // Host unit tests for Hy4.1 DBlaze V4 L2-Resident Causal Tail Corrector (17.5 MiB INT4-g128).
 #include "xenithium/arch/hy41/hy41_tail_v4.hpp"
@@ -431,6 +432,111 @@ int main() {
   if (test_zero_init_invariance_and_causality() != 0) return 1;
   if (test_safetensors_loader_and_fallback() != 0) return 1;
   if (test_lm_head_view_decode_parity() != 0) return 1;
+  {
+    // Verify V4-V2 strictly additive zero-init == exact V3 logits + strict causality when non-zero!
+    Hy41TailV4WeightsHost w;
+    w.cfg = xenithium::arch::dspine2::CausalTailConfig::hy41_v4();
+    w.cfg.hidden_size = 128;
+    w.cfg.tail_intermediate_size = 128;
+    w.cfg.tail_pfx_dim = 128;
+    w.cfg.tail_num_heads = 4;
+    w.cfg.tail_head_dim = 32;
+    w.cfg.block_proposals = 4;
+    w.cfg.k_cand = 16;
+    w.h_norm.assign(128, 1.0f);
+    w.embed_norm.assign(128, 1.0f);
+    w.lm_norm.assign(128, 1.0f);
+    w.pfx_norm.assign(128, 1.0f);
+    auto mk = [](int r, int c, float val) {
+      TailLinearHost m; m.out_rows = r; m.in_cols = c; m.f32.assign(static_cast<size_t>(r) * c, val); return m;
+    };
+    w.gate_proj = mk(128, 384, 0.02f);
+    w.up_proj = mk(128, 384, 0.02f);
+    w.down_proj = mk(128, 128, 0.0f);  // zero-init
+    w.pfx_q = mk(128, 128, 0.02f);
+    w.pfx_k = mk(128, 128, 0.02f);
+    w.pfx_v = mk(128, 128, 0.02f);
+    w.pfx_o = mk(128, 128, 0.0f);      // zero-init
+
+    std::vector<float> h_raw(4u * 128u, 0.25f);
+    std::vector<int32_t> cids(4u * 16u);
+    std::vector<float> v3_lg(4u * 16u);
+    for (int s = 0; s < 4; ++s) {
+      for (int k = 0; k < 16; ++k) {
+        cids[static_cast<size_t>(s) * 16u + k] = k;
+        v3_lg[static_cast<size_t>(s) * 16u + k] = (k == ((s + 3) % 16)) ? 9.5f : (0.1f * static_cast<float>(k));
+      }
+    }
+    auto lk = [](int32_t tid, float *o) { for (int i = 0; i < 128; ++i) o[i] = 0.05f * static_cast<float>((tid + i) % 7 - 3); };
+    Hy41TailV4Output out0;
+    hy41_tail_v4_forward_additive_ref(w, 1, 4, h_raw.data(), cids.data(), v3_lg.data(), lk, lk, {}, out0);
+    for (size_t i = 0; i < v3_lg.size(); ++i) CHECK(std::fabs(out0.cand_scores[i] - v3_lg[i]) == 0.0f);
+    for (int s = 0; s < 4; ++s) CHECK(out0.draft_tokens[static_cast<size_t>(s)] == (s + 3) % 16);
+
+    // Non-zero pfx_o: mutating step 3 h_raw must have 0.0 effect on steps 0..2 (strict causality!)
+    w.down_proj = mk(128, 128, 0.01f);
+    w.pfx_o = mk(128, 128, 0.01f);
+    Hy41TailV4Output out1, out2;
+    hy41_tail_v4_forward_additive_ref(w, 1, 4, h_raw.data(), cids.data(), v3_lg.data(), lk, lk, {}, out1);
+    auto h_mut = h_raw;
+    for (int i = 0; i < 128; ++i) h_mut[3u * 128u + i] = -1.75f;
+    hy41_tail_v4_forward_additive_ref(w, 1, 4, h_mut.data(), cids.data(), v3_lg.data(), lk, lk, {}, out2);
+    for (size_t i = 0; i < 3u * 16u; ++i) CHECK(out1.cand_scores[i] == out2.cand_scores[i]);
+    double diff3 = 0.0;
+    for (size_t i = 3u * 16u; i < 4u * 16u; ++i) diff3 = std::max(diff3, static_cast<double>(std::fabs(out1.cand_scores[i] - out2.cand_scores[i])));
+    CHECK(diff3 > 1e-4);
+    std::printf("[PASS] test_v4_v2_additive_zero_init_and_causality (zero_diff=0.0, future_shift=%.4f)\n", diff3);
+  }
+  if (const char *fdir_c = std::getenv("XEN_V4V2_FIXTURE_DIR"); fdir_c && fdir_c[0]) {
+    const std::filesystem::path fdir(fdir_c);
+    Hy41CausalTailV4 tail(nullptr, (fdir / "dfly21_v4_tail.safetensors").string(),
+                          xenithium::arch::dspine2::CausalTailConfig::hy41_v4(), /*cpu_mode=*/true);
+    Hy41TailV4WeightsHost fw = tail.host_weights();
+    const int H = fw.cfg.hidden_size;
+    const int S = fw.cfg.block_proposals;
+    const int K = 64;
+    const int V = 128;
+    fw.cfg.k_cand = K;
+    auto rd_f32 = [&](const char *fn, size_t n) -> std::vector<float> {
+      std::vector<float> v(n);
+      std::ifstream f(fdir / fn, std::ios::binary);
+      if (!f.good()) return {};
+      f.read(reinterpret_cast<char *>(v.data()), static_cast<std::streamsize>(n * sizeof(float)));
+      if (f.gcount() != static_cast<std::streamsize>(n * sizeof(float))) return {};
+      return v;
+    };
+    auto rd_i32 = [&](const char *fn, size_t n) -> std::vector<int32_t> {
+      std::vector<int32_t> v(n);
+      std::ifstream f(fdir / fn, std::ios::binary);
+      if (!f.good()) return {};
+      f.read(reinterpret_cast<char *>(v.data()), static_cast<std::streamsize>(n * sizeof(int32_t)));
+      if (f.gcount() != static_cast<std::streamsize>(n * sizeof(int32_t))) return {};
+      return v;
+    };
+    auto h_raw = rd_f32("h_raw.f32", static_cast<size_t>(S) * H); CHECK(!h_raw.empty());
+    auto emb = rd_f32("embed.f32", static_cast<size_t>(V) * H); CHECK(!emb.empty());
+    auto lm = rd_f32("lm_head.f32", static_cast<size_t>(V) * H); CHECK(!lm.empty());
+    auto cids = rd_i32("cand_ids.i32", static_cast<size_t>(S) * K); CHECK(!cids.empty());
+    auto v3_lg = rd_f32("v3_cand_logits.f32", static_cast<size_t>(S) * K); CHECK(!v3_lg.empty());
+    auto py_sc = rd_f32("py_cand_scores.f32", static_cast<size_t>(S) * K); CHECK(!py_sc.empty());
+    auto py_tok = rd_i32("py_draft_tokens.i32", static_cast<size_t>(S)); CHECK(!py_tok.empty());
+    auto lk_e = [&](int32_t tid, float *o) { std::memcpy(o, emb.data() + static_cast<size_t>(tid) * H, static_cast<size_t>(H) * 4u); };
+    auto lk_l = [&](int32_t tid, float *o) { std::memcpy(o, lm.data() + static_cast<size_t>(tid) * H, static_cast<size_t>(H) * 4u); };
+    Hy41TailV4Output cpp_out;
+    hy41_tail_v4_forward_additive_ref(fw, 17, S, h_raw.data(), cids.data(), v3_lg.data(), lk_e, lk_l, {}, cpp_out);
+    double ab = 0.0, aa = 0.0, bb = 0.0, max_abs = 0.0;
+    for (size_t i = 0; i < py_sc.size(); ++i) {
+      const double a = cpp_out.cand_scores[i], b = py_sc[i];
+      ab += a * b; aa += a * a; bb += b * b;
+      max_abs = std::max(max_abs, std::fabs(a - b));
+    }
+    const double cos = ab / std::sqrt(aa * bb);
+    int tok_match = 0;
+    for (int s = 0; s < S; ++s) if (cpp_out.draft_tokens[static_cast<size_t>(s)] == py_tok[static_cast<size_t>(s)]) ++tok_match;
+    CHECK(cos >= 0.99999);
+    CHECK(tok_match == S);
+    std::printf("[PASS] test_v4_v2_python_cpp_h3072_parity (cos=%.8f, max_abs=%.3e, tok_match=%d/%d)\n", cos, max_abs, tok_match, S);
+  }
   std::printf("hy41_tail_v4_host: ALL CHECKS PASS\n");
   return 0;
 }
