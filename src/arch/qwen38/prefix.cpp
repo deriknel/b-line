@@ -40,6 +40,8 @@ std::vector<std::pair<void *, size_t>> Model::snap_pieces(int c, int slot) const
   if (mtp_) v.push_back({mtp_->cards[static_cast<size_t>(c)].qc.ring + s * ring, ring * 2});
   if (dflash_)  // the DFlash drafter's context rings (per slot, not paged: a fork restores them)
     for (const auto &pc : dflash_->ring_pieces(c, slot)) v.push_back(pc);
+  if (dspine2_)  // DSpine2 zero-KV ~58 KiB/slot persistent state (h_prev, aux_prev, gdn_bnd, qsa_sel)
+    for (const auto &pc : dspine2_->snap_pieces(c, slot)) v.push_back(pc);
   return v;
 }
 

@@ -361,3 +361,6 @@ xenithium_test(ze-tree-exactness-host SOURCE test_ze_tree_exactness_host.cpp LIB
 target_include_directories(xenithium-test-ze-tree-exactness-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
 
 xenithium_test(vit-cpu-fallback-host SOURCE test_vit_cpu_fallback_host.cpp LIBS Threads::Threads)
+
+xenithium_test(dspine2-host SOURCE test_dspine2_host.cpp LIBS xenithium_model xenithium_util)
+target_include_directories(xenithium-test-dspine2-host PRIVATE ${PROJECT_SOURCE_DIR}/include)

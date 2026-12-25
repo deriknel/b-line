@@ -991,8 +991,10 @@ Model::Model(const l0::Loader &loader, Fabric &fab, const std::string &dir, cons
   if (!opt.mtp_dir.empty() && !opt.dflash_dir.empty() && !opt.calib && opt.mtp_from < 1)
     throw std::invalid_argument("qwen38 model: the MTP layer beside the DFlash drafter needs mtp_from >= 1 (the steps of that many sequences it drafts)");
   if (!opt.mtp_dir.empty()) load_mtp(opt.mtp_dir);
-  // ---- the DFlash 2 drafter (arch/common/dflash.hpp), before the placement as the MTP drafter ----
-  if (!opt.dflash_dir.empty() && !opt.calib) {
+  // ---- the DFlash 2 / DSpine2 drafter, before the placement as the MTP drafter ----
+  if (!opt.dflash_dir.empty() && !opt.calib && arch::dspine2::detect_dspine2_dir(opt.dflash_dir).is_dspine2) {
+    dspine2_ = std::make_unique<Qwen38DSpine2>(fab, opt.dflash_dir, opt.slots, L);
+  } else if (!opt.dflash_dir.empty() && !opt.calib) {
     if (!opt.moe_tp) throw std::invalid_argument("qwen38 model: the DFlash drafter needs expert TP (its prompt context comes from the many-row prefill)");
     if (opt.dflash_feat_shift < 0 || opt.dflash_feat_shift > 1) throw std::invalid_argument("qwen38 model: dflash_feat_shift 0 or 1");
     if (opt.dflash_feat_tap < 0 || opt.dflash_feat_tap > 1) throw std::invalid_argument("qwen38 model: dflash_feat_tap 0 or 1");
@@ -1428,6 +1430,7 @@ Model::~Model() {
     mtp_.reset();
   }
   dflash_.reset();  // (its graphs and buffers; it reads the head's tables, kept below)
+  dspine2_.reset();
   for (auto &card : cards_)
     for (void *ptr : card->mem) fab_.release(ptr);
   if (ple_pinned_) fab_.release(ple_pinned_);
@@ -1441,6 +1444,14 @@ Model::~Model() {
     for (void *h : r.host)
       if (h) fab_.release(h);
   }
+}
+
+void Model::mark_dspine2_gdn_precommitted(int slot, int target_layer) {
+  if (!dspine2_) throw std::logic_error("qwen38 model: mark_dspine2_gdn_precommitted without DSpine2");
+  if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen38 model: no such slot");
+  if (target_layer < 0 || target_layer >= Seq::kMaxGdnLayers || !dspine2_->is_eager_gdn_layer(target_layer))
+    throw std::invalid_argument("qwen38 model: target_layer is not an eager DSpine2 GDN layer");
+  seqs_[static_cast<size_t>(slot)].gdn_precommitted[target_layer] = true;
 }
 
 void Model::use_slot(int slot) {
@@ -1474,6 +1485,7 @@ void Model::begin_sequence() {
   sq = Seq{};
   sq.ple_ctx.reset(ple_tab_->layout());
   if (dflash_) dflash_->settle(slot_, 0);  // a fresh sequence drops the slot's deferred drafter rows
+  if (dspine2_) dspine2_->reset_slot(slot_);
   kvp_.release(slot_);  // a fresh sequence holds no pages of a shared pool (the fixed layout keeps its own)
 }
 
@@ -1935,6 +1947,10 @@ void Model::commit_batch(const std::vector<int> &n) {
     sq.pos += n[i];
     sq.last_rows = batch_rows_ == 1 && batch_code_ == 1 ? 0 : n[i];  // a 1-row step committed its GDN rows
     sq.gdn_par ^= 1;  // the step wrote its window / pending log at gdn_par: the next step reads them
+    if (dspine2_ && sq.last_rows > 0) {
+      dspine2_->on_target_commit(batch_slots_[i], sq.last_rows, sq.gdn_par,
+                                 [&](int l) { sq.gdn_precommitted[l] = true; });
+    }
     sq.pending = false;
     sq.pf_committed = false;  // 
   }
@@ -2180,6 +2196,28 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   // The records go to pinned memory; the step's first command (inside the graph) copies them
   // to the cards.
   std::memcpy(seg_pin_, seg_words_, sizeof(seg_words_));
+  dspine2_step_precommitted_ = false;
+  if (dspine2_ && !dspine2_->eager_gdn_layers().empty()) {
+    bool seg_pre[k::kMaxSegs] = {};
+    for (int i = 0; i < ns; ++i) {
+      Seq &sq = seqs_[static_cast<size_t>(segs[static_cast<size_t>(i)].slot)];
+      bool all_pre = true;
+      for (int el : dspine2_->eager_gdn_layers()) {
+        if (el < 0 || el >= Seq::kMaxGdnLayers || !sq.gdn_precommitted[el]) {
+          all_pre = false;
+          break;
+        }
+      }
+      if (all_pre) {
+        seg_pre[i] = true;
+        dspine2_step_precommitted_ = true;
+        for (int el : dspine2_->eager_gdn_layers()) sq.gdn_precommitted[el] = false;
+      }
+    }
+    if (dspine2_step_precommitted_) {
+      dspine2_->prepare_precommitted_seg_records(seg_words_, ns, seg_pre);
+    }
+  }
   t_.replayed = opt_.graphs && !profiling_;
   t_.record = 0;
   // the step's shape key carries the GDN accept bound (wide: the 8-row core; only with 8-row logs) and p1, every accept
@@ -2552,7 +2590,10 @@ void Model::submit_step(int rows, int seg_key, int bound) {
   for (auto &m : dec_marks_) m.clear();
   for (auto &m : dec_nodes_) m.clear();
   for (auto &v : moe_ev_) v.assign(profiling_ ? static_cast<size_t>(L) : 0, {});
-  for (int c = 0; c < nc_; ++c) fab_.compute(c).memcpy(cards_[static_cast<size_t>(c)]->seg, seg_pin_, sizeof(seg_words_));  // recorded in the graph
+  for (int c = 0; c < nc_; ++c) {
+    fab_.compute(c).memcpy(cards_[static_cast<size_t>(c)]->seg, seg_pin_, sizeof(seg_words_));  // recorded in the graph
+    if (dspine2_ && dspine2_step_precommitted_) dspine2_->upload_precommitted_seg_records(c);
+  }
   auto mark = [&](int c, StepProfile::Part part, const sycl::event &first, const sycl::event &last) {
     if (profiling_ && c == 0) marks_.push_back({part, first, last});
   };
@@ -2620,6 +2661,10 @@ void Model::submit_step(int rows, int seg_key, int bound) {
         k::GdnState g = K.gst[static_cast<size_t>(l)];
         g.seg_rows = seg_rows;
         g.accept_max = accept_max;
+        if (dspine2_ && dspine2_step_precommitted_ && dspine2_->is_eager_gdn_layer(l)) {
+          g.seg = dspine2_->seg_pre_dev(c);
+          g.accept_max = 0;
+        }
         g.commit = gdn_commit;
         g.tree = gdn_tree, g.tree_S = K.tree_S;
         const auto e = k::gdn_decode(q, gs_.shape_of(c), rows, K.xa, gs_.w[c][l], g, step_parity_, K.gsc, pair_wire, pair_parity_, att_out);

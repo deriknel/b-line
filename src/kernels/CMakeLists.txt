@@ -30,7 +30,9 @@ xenithium_kernel_family(embed
 xenithium_kernel_family(head
   SOURCES head.cpp logprob.cpp)
 xenithium_kernel_family(drafter
-  SOURCES mtp.cpp dflash.cpp dspine.cpp)
+  SOURCES mtp.cpp dflash.cpp dspine.cpp
+          dspine2/entry_conv_esimd.cpp dspine2/clsm_qsa_esimd.cpp dspine2/clsm_gdn_esimd.cpp
+          dspine2/sdcb_esimd.cpp dspine2/tail_esimd.cpp)
 xenithium_kernel_family(comm
   SOURCES wire.cpp)
 xenithium_kernel_family(encoder

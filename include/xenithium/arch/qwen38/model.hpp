@@ -41,6 +41,7 @@
 #include "xenithium/arch/qwen38/gdn.hpp"
 #include "xenithium/arch/qwen38/hc.hpp"
 #include "xenithium/arch/common/dflash.hpp"
+#include "xenithium/arch/qwen38/dspine2.hpp"
 #include "xenithium/arch/qwen38/head.hpp"
 #include "xenithium/arch/qwen38/moe.hpp"
 #include "xenithium/model/route_counts.hpp"
@@ -708,6 +709,11 @@ class Model {
   arch::DFlash *dflash() { return dflash_.get(); }
   const arch::DFlash *dflash() const { return dflash_.get(); }
   bool has_dflash() const { return dflash_ != nullptr; }
+  // Opt-in DSpine2 zero-KV drafter (auto-detected from dflash_dir config.json); null = inactive.
+  Qwen38DSpine2 *dspine2() { return dspine2_.get(); }
+  const Qwen38DSpine2 *dspine2() const { return dspine2_.get(); }
+  bool has_dspine2() const { return dspine2_ != nullptr; }
+  void mark_dspine2_gdn_precommitted(int slot, int target_layer);
   // DFlash drafts after the last verify_batch + commit_batch: segment i (the verify's order) takes its verified rows as
   // the drafter's context and drafts from anchor[i] (the token after its keep[i] kept rows: the target's pick at its
   // last kept row), at most depth tokens per segment (the checkpoint's block - 1). depth 0 = context only (deferred, no
@@ -1270,6 +1276,8 @@ class Model {
     int64_t mrope_d = 0;              // M-RoPE delta (<= 0, after images): its text rows' table row is pos + rope_delta + mrope_d
     int last_rows = 0;                // rows committed by its previous step (the GDN accept count)
     int gdn_par = 0;                  // its GDN parity (window / pending log); flips per step and chunk
+    static constexpr int kMaxGdnLayers = Qwen38DSpine2::kMaxTrackedTargetLayers;
+    bool gdn_precommitted[kMaxGdnLayers] = {};  // DSpine2 eager 2-layer GDN commit guard (all false when inactive)
     kernels::PleContext ple_ctx;      // its n-gram context (advances at commit)
     bool pending = false;             // a verify waits for its commit
     int64_t run_pos = 0;              // position of the last verify's first row
@@ -1323,6 +1331,8 @@ class Model {
   // the DFlash 2 drafter; df_feat_at_[l] = the feature captured after layer l's attention mixer (-1 none); its prefill
   // context pass borrows pf.xa / pf.xm / pf.pw and has its own fp32 rows
   std::unique_ptr<arch::DFlash> dflash_;
+  std::unique_ptr<Qwen38DSpine2> dspine2_;
+  bool dspine2_step_precommitted_ = false;
   std::vector<std::vector<int>> draft_par_;  // per slot, its last drafts' tree (draft_parents)
   void note_tree(int slot, size_t drafts, int seg);  // from the DFlash pass's tree of segment seg (a chain: empty)
   std::vector<int> df_feat_at_;
