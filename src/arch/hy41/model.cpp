@@ -791,12 +791,12 @@ struct Model::Impl {
     fab = std::make_unique<Fabric>(*loader, opt.cards, /*profiling=*/false);
     qs.resize(static_cast<size_t>(tp));
     devs.resize(static_cast<size_t>(tp));
-    size_t min_avail_vram = size_t{32} * 1024 * 1024 * 1024;
+    size_t min_global_mem = std::numeric_limits<size_t>::max();
     for (int r = 0; r < tp; ++r) {
       qs[static_cast<size_t>(r)] = &fab->compute(static_cast<size_t>(r));
       const auto &dev = fab->device(static_cast<size_t>(r));
       const size_t gm = dev.get_info<sycl::info::device::global_mem_size>();
-      min_avail_vram = std::min(min_avail_vram, gm);
+      min_global_mem = std::min(min_global_mem, gm);
       devs[static_cast<size_t>(r)] = server::Device{
           dev.get_info<sycl::info::device::name>(),
           static_cast<uint64_t>(gm),
@@ -805,10 +805,10 @@ struct Model::Impl {
           {},
       };
     }
-    // PR #90 real-free-VRAM guard: cap min_avail_vram by runtime Sysman free memory when available
+    // PR #90 real-free-VRAM guard: capture runtime Sysman free memory (no hardcoded 32 GiB ceiling!)
+    size_t sysman_free_bytes = 0;
     if (const double free_gib = serve::vram_free_gib(*loader, *fab); free_gib > 1.0) {
-      const size_t free_bytes = static_cast<size_t>(free_gib * 1073741824.0);
-      if (free_bytes < min_avail_vram) min_avail_vram = free_bytes;
+      sysman_free_bytes = static_cast<size_t>(free_gib * 1073741824.0);
     }
 
     // Optional DFly2.1 5-layer KV/Index-shared drafter (reserve ~1.25 GiB on card 0 if GPU mode)
@@ -849,6 +849,36 @@ struct Model::Impl {
         any_integrated = true;
       }
     }
+    const uint64_t host_avail_ram = rt::read_mem_available_bytes();
+    const uint64_t dyn_min_free_gib =
+        parse_hy41_gib_env(std::getenv("XEN_HY41_DYN_HOST_MIN_FREE_GIB"), 16ULL, 0ULL, 1024ULL);
+    const uint64_t igpu_os_headroom_gib =
+        parse_hy41_gib_env(std::getenv("XEN_HY41_IGPU_OS_HEADROOM_GIB"), 8ULL, 1ULL, 1024ULL);
+    const char *pin_env = std::getenv("XEN_HY41_PIN_COLD_RAM");
+    const bool pin_explicit = (pin_env != nullptr && pin_env[0] != '\0');
+    Hy41MemoryBudgetInput mb_in{};
+    mb_in.device_global_mem_bytes = (min_global_mem == std::numeric_limits<size_t>::max()) ? 0u : min_global_mem;
+    mb_in.sysman_free_vram_bytes = sysman_free_bytes;
+    mb_in.host_mem_avail_bytes = host_avail_ram;
+    mb_in.igpu_os_headroom_bytes = igpu_os_headroom_gib << 30;
+    mb_in.any_integrated = any_integrated;
+    mb_in.requested_dyn_cache = dyn_cache_opt;
+    // Base env/WSL pin policy; integrated-GPU override applied uniformly by plan_hy41_memory_budget
+    // (and mirrored in CardWeights::want_pinned_cold_ram(q) for standalone callers).
+    mb_in.requested_pin_cold_ram = CardWeights::want_pinned_cold_ram(nullptr);
+    mb_in.pin_cold_ram_explicit = pin_explicit;
+    mb_in.routed_bytes_all_experts = static_cast<uint64_t>(pack_fmts.routed_bytes_all_experts);
+    mb_in.dyn_min_free_bytes = dyn_min_free_gib << 30;
+    const Hy41MemoryBudgetPlan mb_plan = plan_hy41_memory_budget(mb_in);
+    const size_t min_avail_vram = mb_plan.effective_vram_bytes;
+    if (any_integrated && dyn_cache_opt && !mb_plan.dyn_cache_enabled) {
+      std::fprintf(stderr,
+                   "hy41: iGPU unified memory detected (budget=%.1f GiB, MemAvailable=%.1f GiB); "
+                   "disabling W-TinyLFU host duplication & cold_ram DMA pinning\n",
+                   static_cast<double>(min_avail_vram) / 1073741824.0,
+                   static_cast<double>(host_avail_ram) / 1073741824.0);
+    }
+    dyn_cache_opt = mb_plan.dyn_cache_enabled;
     const int mr_plan = std::max({opt.batch, opt.slots, kMaxP2pRows});
     const bool plan_has_dfly = !dfly_path.empty();
     const bool plan_has_idx = env_flag_on("XEN_HY41_SPARSE_INDEXER", true);
@@ -885,24 +915,19 @@ struct Model::Impl {
     {
       const int e_local0 = cfg.expert_range(0, tp).count;
       if (dyn_cache_opt && hot_e > 0 && hot_e < e_local0) {
-        const uint64_t avail_ram = rt::read_mem_available_bytes();
-        const uint64_t need_extra = static_cast<uint64_t>(pack_fmts.routed_bytes_all_experts);
-        uint64_t min_free_gib = 16ULL;
-        if (const char *v = std::getenv("XEN_HY41_DYN_HOST_MIN_FREE_GIB"); v && *v) {
-          min_free_gib = static_cast<uint64_t>(std::max(0, std::atoi(v)));
-        }
-        if (avail_ram == 0 || avail_ram >= need_extra + (min_free_gib << 30)) {
+        if (mb_plan.keep_all_host_for_dyn) {
           keep_all_host_for_dyn = true;
         } else {
           std::fprintf(stderr,
                        "hy41: warn: XEN_HY41_DYN_CACHE=1 disabled (MemAvailable=%.1f GiB < needed %.1f + %llu GiB headroom)\n",
-                       static_cast<double>(avail_ram) / 1073741824.0,
-                       static_cast<double>(need_extra) / 1073741824.0,
-                       static_cast<unsigned long long>(min_free_gib));
+                       static_cast<double>(host_avail_ram) / 1073741824.0,
+                       static_cast<double>(pack_fmts.routed_bytes_all_experts) / 1073741824.0,
+                       static_cast<unsigned long long>(dyn_min_free_gib));
         }
       }
     }
     cw.resize(static_cast<size_t>(tp));
+    for (int r = 0; r < tp; ++r) cw[static_cast<size_t>(r)].cold_ram_pinned = mb_plan.pin_cold_ram;
     {
       std::vector<std::thread> ths;
       std::exception_ptr err;

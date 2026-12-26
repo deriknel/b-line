@@ -153,6 +153,170 @@ int main() {
   CHECK(!verify_hy41_scratch_arena_plan(bad_moe, &bad_err), "verifier must reject injected MoE overlap");
   CHECK(bad_err.find("MoE") != std::string::npos, "verifier names exact failing phase MoE");
 
+  // 7. Verify Panther Lake 64 GB iGPU (ptl-h / Arc B390), 32 GB iGPU, and 32 GB discrete B70 memory budget planning!
+  constexpr uint64_t kGiB = uint64_t{1} << 30;
+  constexpr uint64_t kIq2xxsRoutedBytes = uint64_t{39} * kGiB;  // ~38.7 GiB routed experts in 2xB60-48GB-IQ2XXS-Mix
+  {
+    // 7a. 64 GB Panther Lake Arc B390 iGPU: global_mem=58 GiB, MemAvailable=56 GiB -> 48 GiB GPU budget (NO 32 GiB cap!),
+    // W-TinyLFU disabled (prevents 70.7 GiB OOM on unified RAM!), cold_ram DMA pinning skipped!
+    Hy41MemoryBudgetInput in{};
+    in.device_global_mem_bytes = 58u * kGiB;
+    in.sysman_free_vram_bytes = 56u * kGiB;
+    in.host_mem_avail_bytes = 56u * kGiB;
+    in.any_integrated = true;
+    in.requested_dyn_cache = true;
+    in.requested_pin_cold_ram = true;
+    in.pin_cold_ram_explicit = false;
+    in.routed_bytes_all_experts = kIq2xxsRoutedBytes;
+    const auto plan = plan_hy41_memory_budget(in);
+    CHECK(plan.effective_vram_bytes == 48u * kGiB, "64 GB PTL iGPU gets 48 GiB budget (no 32 GiB hard cap!)");
+    CHECK(!plan.dyn_cache_enabled, "64 GB PTL iGPU disables W-TinyLFU host duplication");
+    CHECK(!plan.keep_all_host_for_dyn, "64 GB PTL iGPU never keeps duplicate host experts");
+    CHECK(!plan.pin_cold_ram, "64 GB PTL iGPU skips cold_ram DMA pinning by default");
+  }
+  {
+    // 7b. 64 GB Panther Lake under browser/IDE RAM pressure (MemAvailable=40 GiB) -> 32 GiB GPU budget, 0 dup!
+    Hy41MemoryBudgetInput in{};
+    in.device_global_mem_bytes = 58u * kGiB;
+    in.host_mem_avail_bytes = 40u * kGiB;
+    in.any_integrated = true;
+    in.requested_dyn_cache = true;
+    in.routed_bytes_all_experts = kIq2xxsRoutedBytes;
+    const auto plan = plan_hy41_memory_budget(in);
+    CHECK(plan.effective_vram_bytes == 32u * kGiB, "64 GB PTL iGPU under 40 GiB free RAM caps at 32 GiB");
+    CHECK(!plan.dyn_cache_enabled && !plan.keep_all_host_for_dyn, "64 GB PTL iGPU under pressure keeps W-TinyLFU off");
+  }
+  {
+    // 7c. 32 GB iGPU (Lunar Lake / 32 GB PTL): global_mem=28 GiB, MemAvailable=26 GiB -> 18 GiB budget, safe!
+    Hy41MemoryBudgetInput in{};
+    in.device_global_mem_bytes = 28u * kGiB;
+    in.host_mem_avail_bytes = 26u * kGiB;
+    in.any_integrated = true;
+    in.requested_dyn_cache = true;
+    in.routed_bytes_all_experts = kIq2xxsRoutedBytes;
+    const auto plan = plan_hy41_memory_budget(in);
+    CHECK(plan.effective_vram_bytes == 18u * kGiB, "32 GB iGPU caps at MemAvailable - 8 GiB = 18 GiB");
+    CHECK(!plan.dyn_cache_enabled && !plan.keep_all_host_for_dyn && !plan.pin_cold_ram,
+          "32 GB iGPU disables W-TinyLFU & DMA pinning");
+  }
+  {
+    // 7d. Very tight iGPU RAM (MemAvailable=6 GiB <= 8 GiB headroom): no unsigned underflow!
+    Hy41MemoryBudgetInput in{};
+    in.device_global_mem_bytes = 16u * kGiB;
+    in.host_mem_avail_bytes = 6u * kGiB;
+    in.any_integrated = true;
+    in.requested_dyn_cache = true;
+    const auto plan = plan_hy41_memory_budget(in);
+    CHECK(plan.effective_vram_bytes == 3u * kGiB, "tight iGPU RAM uses safe half-RAM cap with no underflow");
+  }
+  {
+    // 7e. Explicit XEN_HY41_PIN_COLD_RAM=1 override on iGPU is honored
+    Hy41MemoryBudgetInput in{};
+    in.device_global_mem_bytes = 58u * kGiB;
+    in.host_mem_avail_bytes = 56u * kGiB;
+    in.any_integrated = true;
+    in.requested_pin_cold_ram = true;
+    in.pin_cold_ram_explicit = true;
+    const auto plan = plan_hy41_memory_budget(in);
+    CHECK(plan.pin_cold_ram, "explicit XEN_HY41_PIN_COLD_RAM=1 override honored on iGPU");
+  }
+  {
+    // 7f. 32 GB Discrete Intel Arc Pro B70 regression check (zero behavioral change!)
+    Hy41MemoryBudgetInput in{};
+    in.device_global_mem_bytes = 30u * kGiB;
+    in.sysman_free_vram_bytes = 29u * kGiB;
+    in.host_mem_avail_bytes = 256u * kGiB;
+    in.any_integrated = false;
+    in.requested_dyn_cache = true;
+    in.requested_pin_cold_ram = true;
+    in.pin_cold_ram_explicit = false;
+    in.routed_bytes_all_experts = kIq2xxsRoutedBytes;
+    const auto plan = plan_hy41_memory_budget(in);
+    CHECK(plan.effective_vram_bytes == 29u * kGiB, "discrete 32 GB B70 preserves exact Sysman free VRAM");
+    CHECK(plan.dyn_cache_enabled && plan.keep_all_host_for_dyn, "discrete 32 GB B70 keeps W-TinyLFU active");
+    CHECK(plan.pin_cold_ram, "discrete 32 GB B70 keeps cold_ram DMA pinning active");
+  }
+  {
+    // 7g. Future 48 GB discrete GPU is no longer artificially capped at 32 GiB!
+    Hy41MemoryBudgetInput in{};
+    in.device_global_mem_bytes = 48u * kGiB;
+    in.sysman_free_vram_bytes = 47u * kGiB;
+    in.host_mem_avail_bytes = 256u * kGiB;
+    in.any_integrated = false;
+    in.requested_dyn_cache = false;
+    const auto plan = plan_hy41_memory_budget(in);
+    CHECK(plan.effective_vram_bytes == 47u * kGiB, "48 GB discrete GPU gets full 47 GiB (no 32 GiB cap)");
+  }
+
+
+  // 7h. Safe GiB env parser: valid, garbage, negative, zero, huge clamp (no UB / overflow)
+  CHECK(parse_hy41_gib_env(nullptr, 8u) == 8u, "null env uses default");
+  CHECK(parse_hy41_gib_env("", 8u) == 8u, "empty env uses default");
+  CHECK(parse_hy41_gib_env("abc", 8u) == 8u, "garbage env uses default (not 1 GiB)");
+  CHECK(parse_hy41_gib_env("-5", 8u) == 8u, "negative env uses default");
+  CHECK(parse_hy41_gib_env("0", 8u, 1u) == 8u, "zero headroom falls back to default");
+  CHECK(parse_hy41_gib_env("0", 16u, 0u) == 0u, "zero allowed for dyn_min_free_gib");
+  CHECK(parse_hy41_gib_env("12", 8u) == 12u, "valid custom headroom=12 GiB");
+  CHECK(parse_hy41_gib_env("99999999999", 8u) == 1024u, "huge env clamped to 1024 GiB");
+
+  // 7i. Custom iGPU headroom (12 GiB) + custom discrete dyn_min_free_gib (16 GiB)
+  {
+    Hy41MemoryBudgetInput in{};
+    in.any_integrated = true;
+    in.device_global_mem_bytes = 58ULL << 30;
+    in.host_mem_avail_bytes = 56ULL << 30;
+    in.igpu_os_headroom_bytes = parse_hy41_gib_env("12", 8u) << 30;
+    const auto p = plan_hy41_memory_budget(in);
+    CHECK(p.effective_vram_bytes == (44ULL << 30), "PTL custom 12 GiB headroom -> 44 GiB");
+  }
+  {
+    Hy41MemoryBudgetInput in{};
+    in.any_integrated = false;
+    in.device_global_mem_bytes = 32ULL << 30;
+    in.sysman_free_vram_bytes = 29ULL << 30;
+    in.host_mem_avail_bytes = 50ULL << 30;  // < 38.7 + 16 = 54.7 GiB
+    in.requested_dyn_cache = true;
+    in.routed_bytes_all_experts = uint64_t(38.7 * double(1ULL << 30));
+    in.dyn_min_free_bytes = parse_hy41_gib_env("16", 16u, 0u) << 30;
+    const auto p = plan_hy41_memory_budget(in);
+    CHECK(p.dyn_cache_enabled && !p.keep_all_host_for_dyn,
+          "Discrete custom 16 GiB min_free prevents keep_all_host_for_dyn when RAM=50 GiB");
+  }
+
+  // 7j. Tight iGPU with Sysman reporting <1 GiB free is still safely bounded by MemAvailable - headroom
+  {
+    Hy41MemoryBudgetInput in{};
+    in.any_integrated = true;
+    in.device_global_mem_bytes = 28ULL << 30;
+    in.sysman_free_vram_bytes = 512ULL << 20;  // 0.5 GiB (ignored below 1 GiB floor)
+    in.host_mem_avail_bytes = 20ULL << 30;
+    in.igpu_os_headroom_bytes = 8ULL << 30;
+    const auto p = plan_hy41_memory_budget(in);
+    CHECK(p.effective_vram_bytes == (12ULL << 30), "iGPU low Sysman still bounded by MemAvailable - headroom");
+    CHECK(!p.dyn_cache_enabled && !p.pin_cold_ram, "iGPU low Sysman disables dyn_cache & pin");
+  }
+
+  // 7k. Explicit XEN_HY41_PIN_COLD_RAM=0 on discrete & iGPU both propagate false
+  {
+    Hy41MemoryBudgetInput in{};
+    in.any_integrated = false;
+    in.device_global_mem_bytes = 32ULL << 30;
+    in.pin_cold_ram_explicit = true;
+    in.requested_pin_cold_ram = false;
+    const auto p = plan_hy41_memory_budget(in);
+    CHECK(!p.pin_cold_ram, "Discrete explicit XEN_HY41_PIN_COLD_RAM=0 disables pin");
+  }
+  {
+    Hy41MemoryBudgetInput in{};
+    in.any_integrated = true;
+    in.device_global_mem_bytes = 58ULL << 30;
+    in.host_mem_avail_bytes = 56ULL << 30;
+    in.pin_cold_ram_explicit = true;
+    in.requested_pin_cold_ram = false;
+    const auto p = plan_hy41_memory_budget(in);
+    CHECK(!p.pin_cold_ram, "iGPU explicit XEN_HY41_PIN_COLD_RAM=0 disables pin");
+  }
+
   std::printf("hy41_scratch_arena_host: %d passed, %d failed (%d configs verified)\n",
               g_pass, g_fail, configs_verified);
   return g_fail == 0 ? 0 : 1;

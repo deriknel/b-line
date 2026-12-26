@@ -510,4 +510,78 @@ inline bool verify_hy41_scratch_arena_plan(const Hy41ScratchArenaPlan &p, std::s
   return true;
 }
 
+
+// Unified-memory iGPU (e.g. 64 GB Panther Lake Arc B390) vs discrete GPU memory & cache budget planner.
+// Eliminates the 32 GiB hard cap on >32 GiB devices, caps iGPU GPU allocation by MemAvailable - OS headroom,
+// disables W-TinyLFU host duplication on unified-memory iGPUs (prevents 70.7 GiB OOM on 64 GB laptops),
+// and skips unnecessary DMA pinning for cold experts on iGPUs unless explicitly requested.
+
+inline uint64_t parse_hy41_gib_env(const char *val, uint64_t default_gib,
+                                   uint64_t min_gib = 1u, uint64_t max_gib = 1024u) noexcept {
+  if (!val || !val[0]) return default_gib;
+  const char *s = val;
+  while (*s == ' ' || *s == '\t') ++s;
+  if (*s < '0' || *s > '9') return default_gib;
+  char *end = nullptr;
+  unsigned long long parsed = std::strtoull(s, &end, 10);
+  if (end == s) return default_gib;
+  while (*end == ' ' || *end == '\t') ++end;
+  if (*end != '\0') return default_gib;
+  if (parsed < min_gib) return default_gib;
+  uint64_t v = static_cast<uint64_t>(parsed);
+  if (v > max_gib) v = max_gib;
+  return v;
+}
+
+struct Hy41MemoryBudgetInput {
+  size_t device_global_mem_bytes = 0;   // min global_mem_size across TP ranks (NO 32 GiB hard cap)
+  size_t sysman_free_vram_bytes = 0;    // runtime Sysman free VRAM (0 if unavailable)
+  uint64_t host_mem_avail_bytes = 0;    // /proc/meminfo MemAvailable (0 if unavailable)
+  uint64_t igpu_os_headroom_bytes = uint64_t{8} << 30;  // 8 GiB OS + page-cache + engram cushion on iGPU
+  bool any_integrated = false;          // true if any rank has ext_oneapi_is_integrated_gpu
+  bool requested_dyn_cache = false;     // W-TinyLFU dynamic cache request
+  bool requested_pin_cold_ram = true;   // cold_ram DMA pinning request (discrete Linux default true)
+  bool pin_cold_ram_explicit = false;   // true if XEN_HY41_PIN_COLD_RAM was explicitly set by user
+  uint64_t routed_bytes_all_experts = 0;
+  uint64_t dyn_min_free_bytes = uint64_t{16} << 30;
+};
+
+struct Hy41MemoryBudgetPlan {
+  size_t effective_vram_bytes = 0;
+  bool dyn_cache_enabled = false;
+  bool keep_all_host_for_dyn = false;
+  bool pin_cold_ram = false;
+};
+
+inline Hy41MemoryBudgetPlan plan_hy41_memory_budget(const Hy41MemoryBudgetInput &in) {
+  Hy41MemoryBudgetPlan out{};
+  size_t eff = in.device_global_mem_bytes;
+  if (in.sysman_free_vram_bytes > (size_t{1} << 30) && (eff == 0 || in.sysman_free_vram_bytes < eff)) {
+    eff = in.sysman_free_vram_bytes;
+  }
+  if (in.any_integrated && in.host_mem_avail_bytes > 0) {
+    const uint64_t igpu_cap = (in.host_mem_avail_bytes > in.igpu_os_headroom_bytes)
+                                  ? (in.host_mem_avail_bytes - in.igpu_os_headroom_bytes)
+                                  : (in.host_mem_avail_bytes / 2u);
+    const size_t igpu_cap_sz = static_cast<size_t>(igpu_cap);
+    eff = (eff == 0) ? igpu_cap_sz : std::min(eff, igpu_cap_sz);
+  }
+  out.effective_vram_bytes = eff;
+
+  if (in.any_integrated) {
+    // Unified LPDDR5X/DDR: duplicating all experts in host RAM for W-TinyLFU causes 2x memory usage (OOM on 64 GB!).
+    out.dyn_cache_enabled = false;
+    out.keep_all_host_for_dyn = false;
+    out.pin_cold_ram = in.pin_cold_ram_explicit ? in.requested_pin_cold_ram : false;
+  } else {
+    out.dyn_cache_enabled = in.requested_dyn_cache;
+    out.keep_all_host_for_dyn =
+        out.dyn_cache_enabled &&
+        (in.host_mem_avail_bytes == 0 ||
+         in.host_mem_avail_bytes >= in.routed_bytes_all_experts + in.dyn_min_free_bytes);
+    out.pin_cold_ram = in.requested_pin_cold_ram;
+  }
+  return out;
+}
+
 }  // namespace xenithium::arch::hy41
