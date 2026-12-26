@@ -405,6 +405,7 @@ class Backend final : public serve::Backend {
     mo.drafter_cut = resolve_dfly_cut(tp, o.drafter_cut, o.drafter_cut_explicit);
     mo.drafter_adaptive_cut = o.drafter_adaptive_cut;
     mo.drafter_sparse_reuse = (o.drafter_sparse_reuse != 0);
+    mo.dyn_cache = o.dyn_cache;
     mo.release_weight_page_cache = (o.release_weight_page_cache != 0);
     mo.drafter_int4 = (o.drafter_int4 != 0);
     mo.graphs = o.graphs;

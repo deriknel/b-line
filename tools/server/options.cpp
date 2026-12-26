@@ -410,6 +410,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--drafter-cut", "P", f64(o.drafter_cut)},
       {"--drafter-adaptive-cut", "P", f64(o.drafter_adaptive_cut)},
       {"--drafter-sparse-reuse", "0|1", i32(o.drafter_sparse_reuse)},
+      {"--dyn-cache", "0|1", i32(o.dyn_cache)},
       {"--drafter-tree", "N", i32(o.drafter_tree)},
       {"--drafter-tree-seqs", "N", i32(o.drafter_tree_seqs)},
       {"--drafter-tree-noise", "auto|on|off", str(o.drafter_tree_noise)},
@@ -618,6 +619,8 @@ int validate(const serve::Options &o) {
     return bad("--release-weight-page-cache takes 0 or 1");
   if (o.drafter_sparse_reuse != 0 && o.drafter_sparse_reuse != 1)
     return bad("--drafter-sparse-reuse takes 0 or 1");
+  if (o.dyn_cache != -1 && o.dyn_cache != 0 && o.dyn_cache != 1)
+    return bad("--dyn-cache takes 0 or 1");
   if (o.dory_loops != 0 && (o.dory_loops < 1 || o.dory_loops > 4)) return bad("--dory-loops takes 1..4");
   if (!o.dory_kv_mode.empty() && o.dory_kv_mode != "last_loop" && o.dory_kv_mode != "per_loop") return bad("--dory-kv-mode takes last_loop or per_loop");
   if (o.dory_loop_draft != -1 && o.dory_loop_draft != 0 && o.dory_loop_draft != 1) return bad("--dory-loop-draft takes 0 or 1");
@@ -873,6 +876,13 @@ int parse(int argc, char **argv, serve::Options &o) {
         errno = 0;
         const long x = std::strtol(v, &end, 10);
         o.drafter_sparse_reuse = (errno == 0 && end != v && *end == '\0' && (x == 0 || x == 1)) ? static_cast<int>(x) : -1;
+      }
+    if (!given("--dyn-cache"))
+      if (const char *v = std::getenv("XEN_HY41_DYN_CACHE"); v && v[0] != '\0') {
+        char *end = nullptr;
+        errno = 0;
+        const long x = std::strtol(v, &end, 10);
+        o.dyn_cache = (errno == 0 && end != v && *end == '\0' && (x == 0 || x == 1)) ? static_cast<int>(x) : -2;
       }
     if (!given("--sample-threads"))
       if (const char *v = std::getenv("XEN_SAMPLE_THREADS"); v && v[0] != '\0') {

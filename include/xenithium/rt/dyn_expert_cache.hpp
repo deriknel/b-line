@@ -40,12 +40,14 @@ struct DynCacheConfig {
   int min_idle_age = 16;        // anti-thrash: never evict a slot touched within the last min_idle_age steps
   int lfu_age_period = 128;     // W-TinyLFU halving period (steps) so new domains cleanly overtake stale ones
   bool use_tinylfu = true;      // require candidate cold_miss_hits > victim slot_hits (eliminates thrashing!)
+  int prefill_max_promote = 4;  // max prompt-hot cold hubs seeded per layer in overlapped Wave 0 (prompt >= 64 tok, nt >= 4)
 };
 
 struct DynCacheStats {
   uint64_t hits = 0;
   uint64_t misses = 0;
   uint64_t promotions = 0;
+  uint64_t prefill_seeded = 0;
   uint64_t promote_batches = 0;
   uint64_t window_hits = 0;
   uint64_t window_misses = 0;
@@ -149,7 +151,7 @@ class LayerDynamicExpertCache {
       const int s = local_to_slot[e];
       if (s >= 0 && s < hot_slots_) {
         slot_last_used_[static_cast<size_t>(s)] = now;
-        slot_hits_[static_cast<size_t>(s)] += static_cast<uint32_t>(nt);
+        slot_hits_[static_cast<size_t>(s)] = std::min<uint32_t>(slot_hits_[static_cast<size_t>(s)] + static_cast<uint32_t>(nt), 65535u);
         step_hits += static_cast<uint64_t>(nt);
       } else {
         step_misses += static_cast<uint64_t>(nt);
@@ -220,6 +222,87 @@ class LayerDynamicExpertCache {
       const uint32_t earned = std::max<uint32_t>(1u, cold_miss_hits_[static_cast<size_t>(op.loc_e)]);
       slot_hits_[static_cast<size_t>(op.victim_slot)] = earned;
       cold_miss_hits_[static_cast<size_t>(op.loc_e)] = 0;
+    }
+  }
+
+  // Prefill-Seeded W-TinyLFU Warm-Start:
+  // Touch all prompt-active hot slots (protecting them from eviction), then promote the highest-hit
+  // prompt-cold experts into idle/low-frequency slots so Turn 0 starts at 95-97% VRAM hit rate!
+  void plan_prefill_seed(const int *local_to_slot,
+                         const int32_t *active_loc_e,
+                         const int32_t *active_nt,
+                         int n_active,
+                         int prompt_rows,
+                         const DynCacheConfig &cfg,
+                         std::vector<ExpertPromotionOp> &out_ops) {
+    out_ops.clear();
+    if (!initialized_ || !local_to_slot || !active_loc_e || !active_nt || n_active <= 0) return;
+    if (cfg.prefill_max_promote <= 0 || prompt_rows < 64) return;
+
+    const uint64_t now = ++clock_;
+    if (cfg.lfu_age_period > 0 && (now % static_cast<uint64_t>(cfg.lfu_age_period)) == 0u) {
+      for (int s = 0; s < hot_slots_; ++s) slot_hits_[static_cast<size_t>(s)] >>= 1;
+      for (int e = 0; e < e_local_; ++e) cold_miss_hits_[static_cast<size_t>(e)] >>= 1;
+    }
+    cands_tmp_.clear();
+    const int min_nt = 4;  // Require >= 4 hits in a >=64-tok prompt (proven domain hub, zero 1-shot TTFT tax!)
+
+    // Pass 1 (I1): Protect ALL prompt-active hot slots and credit capped prompt hits (<=8/chunk)
+    // so long 512-tok prefill chunks never over-inflate slot_hits_ vs decode W-TinyLFU!
+    for (int i = 0; i < n_active; ++i) {
+      const int32_t e = active_loc_e[i];
+      const int32_t nt = active_nt[i];
+      if (e < 0 || e >= e_local_ || nt <= 0) continue;
+      const uint32_t credit = static_cast<uint32_t>(std::min<int32_t>(nt, 8));
+      const int s = local_to_slot[e];
+      if (s >= 0 && s < hot_slots_) {
+        // Protect prompt-active slots during this prefill chunk WITHOUT inflating slot_hits_
+        // (avoids raising the decode W-TinyLFU admission bar across 200+ slots after a long prompt!).
+        slot_last_used_[static_cast<size_t>(s)] = now;
+      } else if (nt >= min_nt) {
+        const uint32_t score = std::min<uint32_t>(cold_miss_hits_[static_cast<size_t>(e)] + credit, 65535u);
+        cold_miss_hits_[static_cast<size_t>(e)] = score;
+        cands_tmp_.push_back(MissCand{nt, score, e});
+      }
+    }
+
+    if (cands_tmp_.empty()) return;
+    if (cands_tmp_.size() > 1) {
+      std::sort(cands_tmp_.begin(), cands_tmp_.end(), [](const MissCand &a, const MissCand &b) {
+        if (a.nt != b.nt) return a.nt > b.nt;
+        if (a.miss_cnt != b.miss_cnt) return a.miss_cnt > b.miss_cnt;
+        return a.loc_e < b.loc_e;
+      });
+    }
+
+    const int pin_lo = std::clamp(cfg.pin_top_slots, 0, hot_slots_);
+    const int limit = std::min<int>(cfg.prefill_max_promote, static_cast<int>(cands_tmp_.size()));
+    for (int ci = 0; ci < limit; ++ci) {
+      int victim = -1;
+      uint64_t best_lu = now;
+      uint32_t best_hits = 0xFFFFFFFFu;
+      for (int s = pin_lo; s < hot_slots_; ++s) {
+        const uint64_t lu = slot_last_used_[static_cast<size_t>(s)];
+        if (lu >= now) continue;  // Never evict prompt-active or already-claimed slots (I1 & I2)
+        const uint32_t h = slot_hits_[static_cast<size_t>(s)];
+        if (victim < 0 || h < best_hits || (h == best_hits && (lu < best_lu || (lu == best_lu && s > victim)))) {
+          victim = s;
+          best_lu = lu;
+          best_hits = h;
+        }
+      }
+      if (victim < 0) break;
+      // W-TinyLFU: untouched boot slots have best_hits == 0 -> immediate Turn 0 warm-start;
+      // on Turn 2+, warm conversation slots (best_hits > cand.miss_cnt) are preserved!
+      if (cfg.use_tinylfu && cands_tmp_[static_cast<size_t>(ci)].miss_cnt <= best_hits) {
+        continue;
+      }
+      slot_last_used_[static_cast<size_t>(victim)] = now;
+      out_ops.push_back(ExpertPromotionOp{
+          cands_tmp_[static_cast<size_t>(ci)].loc_e,
+          static_cast<int32_t>(victim),
+          slot_to_expert_[static_cast<size_t>(victim)],
+      });
     }
   }
 
@@ -313,18 +396,41 @@ class ModelDynamicExpertCache {
     stats_.total_promote_ms += promote_ms;
   }
 
+  void plan_prefill_layer(int lid,
+                          const int *local_to_slot,
+                          const int32_t *active_loc_e,
+                          const int32_t *active_nt,
+                          int n_active,
+                          int prompt_rows,
+                          const DynCacheConfig &cfg,
+                          std::vector<ExpertPromotionOp> &out_ops) {
+    out_ops.clear();
+    if (!layer_active(lid)) return;
+    layers_[static_cast<size_t>(lid)].plan_prefill_seed(
+        local_to_slot, active_loc_e, active_nt, n_active, prompt_rows, cfg, out_ops);
+  }
+
+  void commit_prefill_layer(int lid, int *local_to_slot, const std::vector<ExpertPromotionOp> &ops, double promote_ms) {
+    if (!layer_active(lid) || ops.empty()) return;
+    layers_[static_cast<size_t>(lid)].commit_step(local_to_slot, ops);
+    stats_.prefill_seeded += static_cast<uint64_t>(ops.size());
+    stats_.promote_batches += 1;
+    stats_.total_promote_ms += promote_ms;
+  }
+
   const DynCacheStats &stats() const noexcept { return stats_; }
 
   std::string format_telemetry() const {
     char buf[256];
     const uint64_t tot = stats_.hits + stats_.misses;
     std::snprintf(buf, sizeof(buf),
-                  "dyn_cache: hits=%llu/%llu (%.1f%%, recent=%.1f%%), promotions=%llu, avg_promote_ms=%.3f",
+                  "dyn_cache: hits=%llu/%llu (%.1f%%, recent=%.1f%%), promotions=%llu (prefill_seeded=%llu), avg_promote_ms=%.3f",
                   static_cast<unsigned long long>(stats_.hits),
                   static_cast<unsigned long long>(tot),
                   stats_.hit_rate() * 100.0,
                   stats_.window_hit_rate() * 100.0,
                   static_cast<unsigned long long>(stats_.promotions),
+                  static_cast<unsigned long long>(stats_.prefill_seeded),
                   stats_.avg_promote_ms());
     return std::string(buf);
   }

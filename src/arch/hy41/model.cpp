@@ -499,6 +499,7 @@ struct Model::Impl {
   size_t pf_stream_slab_mb = 32;
   bool dyn_cache_opt = false;
   bool dyn_cache_active = false;
+  bool dyn_prefill_seed_on = false;
   rt::DynCacheConfig dyn_cfg{};
   uint64_t dyn_log_steps = 0;
   struct PfProf {
@@ -623,15 +624,25 @@ struct Model::Impl {
     }
     prof.enabled = env_flag_on("XEN_HY41_PROF", false);
     use_cpu_moe = env_flag_on("XEN_HY41_CPU_MOE", true);
-    dyn_cache_opt = env_flag_on("XEN_HY41_DYN_CACHE", false);
+    if (opt.dyn_cache >= 0) {
+      dyn_cache_opt = (opt.dyn_cache != 0);
+    } else if (const char *v = std::getenv("XEN_HY41_DYN_CACHE"); v && *v) {
+      // Fallback for direct ModelOptions callers (tests/benches) bypassing options.cpp
+      dyn_cache_opt = env_flag_on("XEN_HY41_DYN_CACHE", false);
+    } else {
+      dyn_cache_opt = (tp == 1);  // Auto-ON for 1x B70 hybrid (cold_e > 0 & sufficient MemAvailable), OFF otherwise
+    }
     dyn_cfg.promote_thresh = 2;
     dyn_cfg.max_promote_per_step = 2;
     dyn_cfg.min_idle_age = 16;
+    dyn_cfg.prefill_max_promote = 4;
     if (const char *v = std::getenv("XEN_HY41_DYN_THRESH"); v && *v) dyn_cfg.promote_thresh = std::clamp(std::atoi(v), 1, 64);
     if (const char *v = std::getenv("XEN_HY41_DYN_MAX_PROMOTE"); v && *v) dyn_cfg.max_promote_per_step = std::clamp(std::atoi(v), 1, 8);
     if (const char *v = std::getenv("XEN_HY41_DYN_PIN_TOP"); v && *v) dyn_cfg.pin_top_slots = std::clamp(std::atoi(v), 0, 256);
     if (const char *v = std::getenv("XEN_HY41_DYN_MIN_IDLE"); v && *v) dyn_cfg.min_idle_age = std::clamp(std::atoi(v), 1, 1024);
+    if (const char *v = std::getenv("XEN_HY41_DYN_PREFILL_MAX"); v && *v) dyn_cfg.prefill_max_promote = std::clamp(std::atoi(v), 0, 64);
     dyn_cfg.use_tinylfu = env_flag_on("XEN_HY41_DYN_TINYLFU", true);
+    dyn_prefill_seed_on = env_flag_on("XEN_HY41_DYN_PREFILL_SEED", false);
     pf_pcie_stream_opt = env_flag_on("XEN_HY41_PF_PCIE_STREAM", false);
     if (const char *em = std::getenv("XEN_HY41_PF_STREAM_MIN_ROWS"); em && *em) {
       pf_stream_min_rows = std::max(1, std::atoi(em));
@@ -744,8 +755,8 @@ struct Model::Impl {
         double extra_res_gib = pf_budget.enabled ? (static_cast<double>(pf_budget.total_vram_bytes) / 1073741824.0) : 0.0;
         if (dyn_cache_opt && hot_e > 0 && hot_e < e_local0) {
           const double dyn_slab_gib =
-              (2.0 * static_cast<double>(std::max(1, dyn_cfg.max_promote_per_step)) * 4.0) / 1024.0;
-          extra_res_gib += std::max(0.04, dyn_slab_gib + 0.01);  // 2 x (max_promote * 4 MiB) BCS staging slabs
+              (2.0 * static_cast<double>(std::max(4, dyn_cfg.max_promote_per_step)) * 4.0) / 1024.0;
+          extra_res_gib += std::max(0.04, dyn_slab_gib + 0.01);  // 2 x (max(4, max_promote) * 4 MiB) BCS staging slabs
         }
         if (extra_res_gib > 0.0) {
           hot_e = auto_hot_experts_per_layer(cfg, tp, opt.slots, opt.max_ctx, opt.kv_mode, min_avail_vram,
@@ -1005,9 +1016,9 @@ struct Model::Impl {
         s.bcs_recv[1] = s.alloc_dev<bf16>(static_cast<size_t>(p2p_max_rows) * static_cast<size_t>(cfg.hidden));
       }
       if (keep_all_host_for_dyn && any_cold) {
-        const size_t dyn_slab = static_cast<size_t>(std::max(1, dyn_cfg.max_promote_per_step)) * (4u << 20);
+        const size_t dyn_slab = static_cast<size_t>(std::max(4, dyn_cfg.max_promote_per_step)) * (4u << 20);
         s.dyn_stage_bytes = dyn_slab;
-        if (!any_integrated) {
+        if (!any_integrated && cw[static_cast<size_t>(r)].cold_ram_pinned) {
           s.dyn_streamer.init(*fab, static_cast<size_t>(r), dyn_slab, /*need_third_work_slab=*/false);
         }
         if (!s.dyn_streamer.active()) {
@@ -1263,8 +1274,9 @@ struct Model::Impl {
     if (keep_all_host_for_dyn && any_cold) {
       dyn_cache_active = true;
       std::fprintf(stderr,
-                   "hy41: dyn_cache ON (thresh=%d, max_promote=%d/layer, min_idle=%d, pin_top=%d, dma=%s, host_all_experts=yes)\n",
-                   dyn_cfg.promote_thresh, dyn_cfg.max_promote_per_step, dyn_cfg.min_idle_age, dyn_cfg.pin_top_slots,
+                   "hy41: dyn_cache ON (W-TinyLFU=%d, thresh=%d, max_promote=%d/layer, min_idle=%d, prefill_seed=%d, dma=%s)\n",
+                   dyn_cfg.use_tinylfu ? 1 : 0, dyn_cfg.promote_thresh, dyn_cfg.max_promote_per_step,
+                   dyn_cfg.min_idle_age, dyn_prefill_seed_on ? dyn_cfg.prefill_max_promote : 0,
                    cs[0].dyn_streamer.active() ? "L0-BCS-async" : "SYCL-queue");
     }
     std::fprintf(stderr,
@@ -1443,7 +1455,8 @@ struct Model::Impl {
                        const int32_t *e_off, const int32_t *e_cnt,
                        const int32_t *e_tok_flat, const float *e_wt_flat,
                        bool lat_in_pre_copied = false,
-                       const std::vector<int32_t> *active_exps = nullptr) {
+                       const std::vector<int32_t> *active_exps = nullptr,
+                       bool is_prefill = false) {
     const size_t gu_pk_e = static_cast<size_t>(2 * cfg.moe_intermediate) * static_cast<size_t>(cfg.moe_hidden / 8);
     const size_t gu_sc_e = static_cast<size_t>(2 * cfg.moe_intermediate) * static_cast<size_t>(cfg.moe_hidden / 128);
     const size_t dn_pk_e = static_cast<size_t>(cfg.moe_hidden) * static_cast<size_t>(cfg.moe_intermediate / 8);
@@ -2302,12 +2315,97 @@ struct Model::Impl {
     }
 
     // 2c) Dynamic VRAM Expert Cache (PORTING-COOKBOOK §B.7 #9):
-    //     Plan LRU promotions on decode/verify (rows <= 16) and kick async BCS H2D DMA into stage_slab[buf]
-    //     BEFORE EPYC CPU MoE executes -> 3-way hardware overlap (GPU CCS hot MoE + GPU BCS DMA + EPYC AVX2 CPU MoE)!
-    const bool do_dyn_step = dyn_cache_active && !use_pf_pcie_stream && (rows <= 16);
-    std::chrono::steady_clock::time_point dyn_t0{};
+    //     - Decode/Verify (!is_prefill && rows <= 16): W-TinyLFU promotion + 3-way hardware overlap (CCS + BCS + CPU).
+    //     - Prefill (is_prefill && dyn_prefill_seed_on): opt-in Prefill-Seeded W-TinyLFU warm-start.
+    const bool do_dyn_decode = dyn_cache_active && !use_pf_pcie_stream && !is_prefill && (rows <= 16);
+    const bool do_dyn_prefill = dyn_cache_active && !use_pf_pcie_stream && is_prefill && dyn_prefill_seed_on;
+    const bool do_dyn_step = do_dyn_decode || do_dyn_prefill;
+    size_t dyn_wave0_count[4] = {0, 0, 0, 0};
+
+    auto pack_dyn_wave = [&](CardScratch &s, const LayerWeights &lw, size_t op_begin, uint8_t *stage_base) -> size_t {
+      const bool gu_iq = hy41_fmt_is_iq(lw.gu_fmt);
+      const bool dn_iq = hy41_fmt_is_iq(lw.dn_fmt);
+      const size_t gu_a_b = gu_iq ? lw.gu_iq_expert_bytes : (gu_pk_e * sizeof(uint32_t));
+      const size_t gu_b_b = gu_iq ? 0u : (gu_sc_e * sizeof(bf16));
+      const size_t dn_a_b = dn_iq ? lw.dn_iq_expert_bytes : (dn_pk_e * sizeof(uint32_t));
+      const size_t dn_b_b = dn_iq ? 0u : (dn_sc_e * sizeof(bf16));
+      auto align64 = [](size_t x) -> size_t { return (x + 63u) & ~size_t{63}; };
+      s.dyn_offs_tmp.clear();
+      s.dyn_spans_tmp.clear();
+      size_t off = 0;
+      size_t cnt = 0;
+      for (size_t i = op_begin; i < s.dyn_ops_tmp.size(); ++i) {
+        const auto &op = s.dyn_ops_tmp[i];
+        const size_t need = align64(gu_a_b) + align64(gu_b_b) + align64(dn_a_b) + align64(dn_b_b);
+        if (off + need > s.dyn_stage_bytes) break;
+        CardScratch::DynSlotOffs o{};
+        o.gu_a = off; off += align64(gu_a_b);
+        o.gu_b = off; off += align64(gu_b_b);
+        o.dn_a = off; off += align64(dn_a_b);
+        o.dn_b = off; off += align64(dn_b_b);
+        s.dyn_offs_tmp.push_back(o);
+        const size_t ce = static_cast<size_t>(op.loc_e);
+        const uint8_t *src_gu_a = gu_iq ? (lw.gu_iq_raw_host + ce * gu_a_b)
+                                        : (reinterpret_cast<const uint8_t *>(lw.gu_packed_host) + ce * gu_a_b);
+        const uint8_t *src_gu_b = gu_iq ? nullptr
+                                        : (reinterpret_cast<const uint8_t *>(lw.gu_scale_host) + ce * gu_b_b);
+        const uint8_t *src_dn_a = dn_iq ? (lw.dn_iq_raw_host + ce * dn_a_b)
+                                        : (reinterpret_cast<const uint8_t *>(lw.dn_packed_host) + ce * dn_a_b);
+        const uint8_t *src_dn_b = dn_iq ? nullptr
+                                        : (reinterpret_cast<const uint8_t *>(lw.dn_scale_host) + ce * dn_b_b);
+        s.dyn_spans_tmp.push_back({stage_base + o.gu_a, src_gu_a, gu_a_b});
+        if (gu_b_b > 0) s.dyn_spans_tmp.push_back({stage_base + o.gu_b, src_gu_b, gu_b_b});
+        s.dyn_spans_tmp.push_back({stage_base + o.dn_a, src_dn_a, dn_a_b});
+        if (dn_b_b > 0) s.dyn_spans_tmp.push_back({stage_base + o.dn_b, src_dn_b, dn_b_b});
+        ++cnt;
+      }
+      return cnt;
+    };
+
+    auto repack_dyn_wave = [&](sycl::queue &q, CardScratch &s, LayerWeights &lw,
+                               size_t op_begin, size_t cnt, uint8_t *stage_base) {
+      const bool gu_iq = hy41_fmt_is_iq(lw.gu_fmt);
+      const bool dn_iq = hy41_fmt_is_iq(lw.dn_fmt);
+      for (size_t i = 0; i < cnt; ++i) {
+        const auto &op = s.dyn_ops_tmp[op_begin + i];
+        const auto &o = s.dyn_offs_tmp[i];
+        const size_t vslot = static_cast<size_t>(op.victim_slot);
+        if (gu_iq) {
+          k_hy41_repack_iq_raw_to_soa16_esimd(
+              q, 1, 2 * cfg.moe_intermediate, cfg.moe_hidden, hy41_to_iq_fmt(lw.gu_fmt),
+              reinterpret_cast<const uint16_t *>(stage_base + o.gu_a),
+              lw.gu_iq_soa16_dev + vslot * lw.gu_iq_expert_u16);
+        } else if (lw.int4_is_soa16) {
+          k_hy41_repack_int4_raw_to_soa16_esimd(
+              q, 1, 2 * cfg.moe_intermediate, cfg.moe_hidden,
+              reinterpret_cast<const uint32_t *>(stage_base + o.gu_a),
+              reinterpret_cast<const uint16_t *>(stage_base + o.gu_b),
+              lw.gu_packed_dev + vslot * gu_pk_e,
+              reinterpret_cast<uint16_t *>(lw.gu_scale_dev + vslot * gu_sc_e));
+        } else {
+          q.memcpy(lw.gu_packed_dev + vslot * gu_pk_e, stage_base + o.gu_a, gu_pk_e * sizeof(uint32_t));
+          q.memcpy(lw.gu_scale_dev + vslot * gu_sc_e, stage_base + o.gu_b, gu_sc_e * sizeof(bf16));
+        }
+        if (dn_iq) {
+          k_hy41_repack_iq_raw_to_soa16_esimd(
+              q, 1, cfg.moe_hidden, cfg.moe_intermediate, hy41_to_iq_fmt(lw.dn_fmt),
+              reinterpret_cast<const uint16_t *>(stage_base + o.dn_a),
+              lw.dn_iq_soa16_dev + vslot * lw.dn_iq_expert_u16);
+        } else if (lw.int4_is_soa16) {
+          k_hy41_repack_int4_raw_to_soa16_esimd(
+              q, 1, cfg.moe_hidden, cfg.moe_intermediate,
+              reinterpret_cast<const uint32_t *>(stage_base + o.dn_a),
+              reinterpret_cast<const uint16_t *>(stage_base + o.dn_b),
+              lw.dn_packed_dev + vslot * dn_pk_e,
+              reinterpret_cast<uint16_t *>(lw.dn_scale_dev + vslot * dn_sc_e));
+        } else {
+          q.memcpy(lw.dn_packed_dev + vslot * dn_pk_e, stage_base + o.dn_a, dn_pk_e * sizeof(uint32_t));
+          q.memcpy(lw.dn_scale_dev + vslot * dn_sc_e, stage_base + o.dn_b, dn_sc_e * sizeof(bf16));
+        }
+      }
+    };
+
     if (do_dyn_step) {
-      dyn_t0 = std::chrono::steady_clock::now();
       for (int rank = 0; rank < tp; ++rank) {
         auto &s = cs[static_cast<size_t>(rank)];
         const auto &lw = cw[static_cast<size_t>(rank)].layers[static_cast<size_t>(lid)];
@@ -2334,51 +2432,26 @@ struct Model::Impl {
             }
           }
         }
-        s.dyn_cache.plan_layer(lid, lw.local_to_slot.data(),
-                               s.dyn_act_e_tmp.data(), s.dyn_act_nt_tmp.data(),
-                               static_cast<int>(s.dyn_act_e_tmp.size()), dyn_cfg, s.dyn_ops_tmp);
+        if (do_dyn_prefill) {
+          s.dyn_cache.plan_prefill_layer(lid, lw.local_to_slot.data(),
+                                         s.dyn_act_e_tmp.data(), s.dyn_act_nt_tmp.data(),
+                                         static_cast<int>(s.dyn_act_e_tmp.size()), rows, dyn_cfg, s.dyn_ops_tmp);
+        } else {
+          s.dyn_cache.plan_layer(lid, lw.local_to_slot.data(),
+                                 s.dyn_act_e_tmp.data(), s.dyn_act_nt_tmp.data(),
+                                 static_cast<int>(s.dyn_act_e_tmp.size()), dyn_cfg, s.dyn_ops_tmp);
+        }
         if (s.dyn_ops_tmp.empty()) continue;
-
-        const bool gu_iq = hy41_fmt_is_iq(lw.gu_fmt);
-        const bool dn_iq = hy41_fmt_is_iq(lw.dn_fmt);
-        const size_t gu_a_b = gu_iq ? lw.gu_iq_expert_bytes : (gu_pk_e * sizeof(uint32_t));
-        const size_t gu_b_b = gu_iq ? 0u : (gu_sc_e * sizeof(bf16));
-        const size_t dn_a_b = dn_iq ? lw.dn_iq_expert_bytes : (dn_pk_e * sizeof(uint32_t));
-        const size_t dn_b_b = dn_iq ? 0u : (dn_sc_e * sizeof(bf16));
-        auto align64 = [](size_t x) -> size_t { return (x + 63u) & ~size_t{63}; };
 
         const int buf = s.dyn_buf_parity & 1;
         uint8_t *stage_base = s.dyn_streamer.active() ? s.dyn_streamer.stage_slab(buf) : s.dyn_stage_fallback;
-        s.dyn_offs_tmp.clear();
-        s.dyn_spans_tmp.clear();
-        size_t off = 0;
-        size_t fit_n = 0;
-        for (const auto &op : s.dyn_ops_tmp) {
-          const size_t need = align64(gu_a_b) + align64(gu_b_b) + align64(dn_a_b) + align64(dn_b_b);
-          if (off + need > s.dyn_stage_bytes) break;
-          CardScratch::DynSlotOffs o{};
-          o.gu_a = off; off += align64(gu_a_b);
-          o.gu_b = off; off += align64(gu_b_b);
-          o.dn_a = off; off += align64(dn_a_b);
-          o.dn_b = off; off += align64(dn_b_b);
-          s.dyn_offs_tmp.push_back(o);
-          const size_t ce = static_cast<size_t>(op.loc_e);
-          const uint8_t *src_gu_a = gu_iq ? (lw.gu_iq_raw_host + ce * gu_a_b)
-                                          : (reinterpret_cast<const uint8_t *>(lw.gu_packed_host) + ce * gu_a_b);
-          const uint8_t *src_gu_b = gu_iq ? nullptr
-                                          : (reinterpret_cast<const uint8_t *>(lw.gu_scale_host) + ce * gu_b_b);
-          const uint8_t *src_dn_a = dn_iq ? (lw.dn_iq_raw_host + ce * dn_a_b)
-                                          : (reinterpret_cast<const uint8_t *>(lw.dn_packed_host) + ce * dn_a_b);
-          const uint8_t *src_dn_b = dn_iq ? nullptr
-                                          : (reinterpret_cast<const uint8_t *>(lw.dn_scale_host) + ce * dn_b_b);
-          s.dyn_spans_tmp.push_back({stage_base + o.gu_a, src_gu_a, gu_a_b});
-          if (gu_b_b > 0) s.dyn_spans_tmp.push_back({stage_base + o.gu_b, src_gu_b, gu_b_b});
-          s.dyn_spans_tmp.push_back({stage_base + o.dn_a, src_dn_a, dn_a_b});
-          if (dn_b_b > 0) s.dyn_spans_tmp.push_back({stage_base + o.dn_b, src_dn_b, dn_b_b});
-          ++fit_n;
+        const size_t w0_n = pack_dyn_wave(s, lw, 0u, stage_base);
+        dyn_wave0_count[static_cast<size_t>(rank)] = w0_n;
+        if (w0_n == 0) {
+          s.dyn_ops_tmp.clear();
+          continue;
         }
-        s.dyn_ops_tmp.resize(fit_n);
-        if (!s.dyn_ops_tmp.empty() && s.dyn_streamer.active()) {
+        if (s.dyn_streamer.active()) {
           // WAR guard on stage_slab[buf] (previous repack on this ping-pong slab finished 2 layers ago -> 0.0 ms!)
           if (s.dyn_repack_valid[buf]) {
             s.dyn_repack_ev[buf].wait();
@@ -2390,7 +2463,7 @@ struct Model::Impl {
     }
 
     // 3) Execute EPYC AVX2 cold-expert pool DIRECTLY on calling thread + lock-free spin pool
-    //    while GPU hot experts + async BCS promotions run concurrently (3-way overlap!),
+    //    while GPU hot experts + async BCS Wave 0 promotions run concurrently (3-way overlap!),
     //    then upload & accumulate [rows, 1536] F32 onto rank 0!
     if (cpu_moe && !cpu_jobs.empty()) {
       cpu_moe->execute(rows, cfg.moe_hidden, cfg.moe_intermediate, cfg.swiglu_limit,
@@ -2401,75 +2474,69 @@ struct Model::Impl {
       k_add_f32_into_f32(*qs[0], static_cast<int>(n_lat), cs[0].cpu_lat_out_dev, cs[0].lat_out_f32);
     }
 
-    // 3b) Finalize Dynamic VRAM Expert Cache promotions (wait BCS -> in-order GPU 1-slot repack -> commit!)
+    // 3b) Finalize Dynamic VRAM Expert Cache promotions (Wave 0 overlapped + any Wave 1..N for prefill seed -> commit!)
     if (do_dyn_step) {
       for (int rank = 0; rank < tp; ++rank) {
         auto &q = *qs[static_cast<size_t>(rank)];
         auto &s = cs[static_cast<size_t>(rank)];
         auto &lw = cw[static_cast<size_t>(rank)].layers[static_cast<size_t>(lid)];
-        if (s.dyn_ops_tmp.empty()) continue;
+        const size_t w0_n = dyn_wave0_count[static_cast<size_t>(rank)];
+        if (s.dyn_ops_tmp.empty() || w0_n == 0) continue;
         if (!q.is_in_order()) {
           throw std::invalid_argument("hy41: dynamic expert cache requires an in-order SYCL queue");
         }
 
         const auto pt0 = std::chrono::steady_clock::now();
-        const int buf = s.dyn_buf_parity & 1;
-        uint8_t *stage_base = s.dyn_streamer.active() ? s.dyn_streamer.stage_slab(buf) : s.dyn_stage_fallback;
-        if (s.dyn_streamer.active()) {
-          s.dyn_streamer.wait_group(buf);
-        } else {
-          for (const auto &sp : s.dyn_spans_tmp) q.memcpy(sp.dst_dev, sp.src_host, sp.bytes);
-        }
-
-        const bool gu_iq = hy41_fmt_is_iq(lw.gu_fmt);
-        const bool dn_iq = hy41_fmt_is_iq(lw.dn_fmt);
-        for (size_t i = 0; i < s.dyn_ops_tmp.size(); ++i) {
-          const auto &op = s.dyn_ops_tmp[i];
-          const auto &o = s.dyn_offs_tmp[i];
-          const size_t vslot = static_cast<size_t>(op.victim_slot);
-          if (gu_iq) {
-            k_hy41_repack_iq_raw_to_soa16_esimd(
-                q, 1, 2 * cfg.moe_intermediate, cfg.moe_hidden, hy41_to_iq_fmt(lw.gu_fmt),
-                reinterpret_cast<const uint16_t *>(stage_base + o.gu_a),
-                lw.gu_iq_soa16_dev + vslot * lw.gu_iq_expert_u16);
-          } else if (lw.int4_is_soa16) {
-            k_hy41_repack_int4_raw_to_soa16_esimd(
-                q, 1, 2 * cfg.moe_intermediate, cfg.moe_hidden,
-                reinterpret_cast<const uint32_t *>(stage_base + o.gu_a),
-                reinterpret_cast<const uint16_t *>(stage_base + o.gu_b),
-                lw.gu_packed_dev + vslot * gu_pk_e,
-                reinterpret_cast<uint16_t *>(lw.gu_scale_dev + vslot * gu_sc_e));
+        // Finish Wave 0 (already DMAd during cpu_moe if BCS active!)
+        {
+          const int buf = s.dyn_buf_parity & 1;
+          uint8_t *stage_base = s.dyn_streamer.active() ? s.dyn_streamer.stage_slab(buf) : s.dyn_stage_fallback;
+          if (s.dyn_streamer.active()) {
+            s.dyn_streamer.wait_group(buf);
           } else {
-            q.memcpy(lw.gu_packed_dev + vslot * gu_pk_e, stage_base + o.gu_a, gu_pk_e * sizeof(uint32_t));
-            q.memcpy(lw.gu_scale_dev + vslot * gu_sc_e, stage_base + o.gu_b, gu_sc_e * sizeof(bf16));
+            for (const auto &sp : s.dyn_spans_tmp) q.memcpy(sp.dst_dev, sp.src_host, sp.bytes);
           }
-          if (dn_iq) {
-            k_hy41_repack_iq_raw_to_soa16_esimd(
-                q, 1, cfg.moe_hidden, cfg.moe_intermediate, hy41_to_iq_fmt(lw.dn_fmt),
-                reinterpret_cast<const uint16_t *>(stage_base + o.dn_a),
-                lw.dn_iq_soa16_dev + vslot * lw.dn_iq_expert_u16);
-          } else if (lw.int4_is_soa16) {
-            k_hy41_repack_int4_raw_to_soa16_esimd(
-                q, 1, cfg.moe_hidden, cfg.moe_intermediate,
-                reinterpret_cast<const uint32_t *>(stage_base + o.dn_a),
-                reinterpret_cast<const uint16_t *>(stage_base + o.dn_b),
-                lw.dn_packed_dev + vslot * dn_pk_e,
-                reinterpret_cast<uint16_t *>(lw.dn_scale_dev + vslot * dn_sc_e));
-          } else {
-            q.memcpy(lw.dn_packed_dev + vslot * dn_pk_e, stage_base + o.dn_a, dn_pk_e * sizeof(uint32_t));
-            q.memcpy(lw.dn_scale_dev + vslot * dn_sc_e, stage_base + o.dn_b, dn_sc_e * sizeof(bf16));
+          repack_dyn_wave(q, s, lw, 0u, w0_n, stage_base);
+          if (s.dyn_streamer.active()) {
+            s.dyn_repack_ev[buf] = q.ext_oneapi_submit_barrier();
+            s.dyn_repack_valid[buf] = true;
+            s.dyn_buf_parity ^= 1;
           }
         }
-        if (s.dyn_streamer.active()) {
-          s.dyn_repack_ev[buf] = q.ext_oneapi_submit_barrier();
-          s.dyn_repack_valid[buf] = true;
-          s.dyn_buf_parity ^= 1;
+        // Any remaining waves (only possible during opt-in prefill seeding when > stage_slab capacity)
+        size_t done = w0_n;
+        while (done < s.dyn_ops_tmp.size()) {
+          const int buf = s.dyn_buf_parity & 1;
+          uint8_t *stage_base = s.dyn_streamer.active() ? s.dyn_streamer.stage_slab(buf) : s.dyn_stage_fallback;
+          const size_t wn = pack_dyn_wave(s, lw, done, stage_base);
+          if (wn == 0) break;
+          if (s.dyn_streamer.active()) {
+            if (s.dyn_repack_valid[buf]) {
+              s.dyn_repack_ev[buf].wait();
+              s.dyn_repack_valid[buf] = false;
+            }
+            s.dyn_streamer.submit_group(buf, s.dyn_spans_tmp.data(), s.dyn_spans_tmp.size());
+            s.dyn_streamer.wait_group(buf);
+          } else {
+            for (const auto &sp : s.dyn_spans_tmp) q.memcpy(sp.dst_dev, sp.src_host, sp.bytes);
+          }
+          repack_dyn_wave(q, s, lw, done, wn, stage_base);
+          if (s.dyn_streamer.active()) {
+            s.dyn_repack_ev[buf] = q.ext_oneapi_submit_barrier();
+            s.dyn_repack_valid[buf] = true;
+            s.dyn_buf_parity ^= 1;
+          }
+          done += wn;
         }
+        s.dyn_ops_tmp.resize(done);
         const double p_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pt0).count();
-        s.dyn_cache.commit_layer(lid, lw.local_to_slot.data(), s.dyn_ops_tmp, p_ms);
+        if (do_dyn_prefill) {
+          s.dyn_cache.commit_prefill_layer(lid, lw.local_to_slot.data(), s.dyn_ops_tmp, p_ms);
+        } else {
+          s.dyn_cache.commit_layer(lid, lw.local_to_slot.data(), s.dyn_ops_tmp, p_ms);
+        }
       }
-      (void)dyn_t0;
-      if (lid == cfg.layers - 1) {
+      if (!do_dyn_prefill && lid == cfg.layers - 1) {
         ++dyn_log_steps;
         if ((dyn_log_steps % 64u) == 0u) {
           std::fprintf(stderr, "hy41: %s (step=%llu)\n",
@@ -3218,7 +3285,7 @@ struct Model::Impl {
   }
 
   // Core forward pass over `rows` tokens (prefill chunk, batched decode, or DFly2.1 verify!)
-  void forward_batch(int rows, const int32_t *slots_h, const int32_t *tokens_h, bool compute_logits_all, const int *tree_parents = nullptr) {
+  void forward_batch(int rows, const int32_t *slots_h, const int32_t *tokens_h, bool compute_logits_all, const int *tree_parents = nullptr, bool is_prefill = false) {
     const int mr_limit = std::max({opt.batch, opt.slots, kMaxP2pRows});
     if (rows <= 0) return;
     if (rows > mr_limit) {
@@ -3501,7 +3568,7 @@ struct Model::Impl {
             ~CntResetGuard() { for (int e : act) cnt[static_cast<size_t>(e)] = 0; }
           } reset_guard{pf_e_cnt, sp_active_exps};
           run_moe_experts(lid, rows, pf_e_off.data(), pf_e_cnt.data(), pf_e_toks.data(), pf_e_wts.data(),
-                          copy_lat_d2h, &sp_active_exps);
+                          copy_lat_d2h, &sp_active_exps, is_prefill);
         };
 
         for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(hg->l0[static_cast<size_t>(r)]);
@@ -3646,7 +3713,7 @@ struct Model::Impl {
           if (do_pfp) pf_prof.moe_route_ms += now_ms() - pm0;
           const double pm1 = do_pfp ? now_ms() : 0.0;
           const bool direct_bf16 = run_moe_experts(lid, rows, pf_e_off.data(), pf_e_cnt.data(),
-                                                   pf_e_toks.data(), pf_e_wts.data());
+                                                   pf_e_toks.data(), pf_e_wts.data(), false, nullptr, is_prefill);
           if (do_prof || do_pfp) for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->wait();
           const double tm2 = (do_prof || do_pfp) ? now_ms() : 0.0;
           if (do_prof) prof.moe_exec_ms += tm2 - tm1;
@@ -3926,14 +3993,14 @@ void Model::begin(int slot) {
 void Model::prefill(int slot, const int32_t *tokens, int n, int32_t /*next*/) {
   if (n <= 0) return;
   std::vector<int32_t> sls(static_cast<size_t>(n), slot);
-  m_->forward_batch(n, sls.data(), tokens, /*compute_logits_all=*/false);
+  m_->forward_batch(n, sls.data(), tokens, /*compute_logits_all=*/false, nullptr, /*is_prefill=*/true);
 }
 
 void Model::prefill_rows(int slot, const int32_t *tokens, int n, int32_t /*next*/, const RowsFn &on_rows) {
   if (n <= 0) return;
   std::vector<int32_t> sls(static_cast<size_t>(n), slot);
   if (n <= m_->logits_rows) {
-    m_->forward_batch(n, sls.data(), tokens, /*compute_logits_all=*/true);
+    m_->forward_batch(n, sls.data(), tokens, /*compute_logits_all=*/true, nullptr, /*is_prefill=*/true);
     if (m_->dfly21) {
       const int H = m_->cfg.hidden;
       if (!m_->dfly21->stats().cpu_mode) {
@@ -3955,7 +4022,7 @@ void Model::prefill_rows(int slot, const int32_t *tokens, int n, int32_t /*next*
   }
   // Streaming head-slice path: avoids O(batch * vocab) logits_f32 VRAM & host RAM allocation!
   // forward_batch(..., false) populates sr.streams[0..n-1] and updates last_picks_host & DFly2.1 state for row n-1.
-  m_->forward_batch(n, sls.data(), tokens, /*compute_logits_all=*/false);
+  m_->forward_batch(n, sls.data(), tokens, /*compute_logits_all=*/false, nullptr, /*is_prefill=*/true);
   if (on_rows) {
     const int slice = m_->logits_rows;
     std::vector<float> chunk_lg(static_cast<size_t>(slice) * static_cast<size_t>(m_->cfg.vocab));

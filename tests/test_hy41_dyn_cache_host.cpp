@@ -554,6 +554,53 @@ int test_all_6_formats_and_h128_swaps() {
   return 0;
 }
 
+
+// Test 6: Wave-0 High-Confidence Prefill-Seeded W-TinyLFU warm-start:
+// - Short prompts (<64 tok) skip seeding (zero TTFT tax on short turns; decode W-TinyLFU already warms in 1 turn).
+// - Substantial prompts (>=64 tok) promote top <=4 repeated cold hubs (nt>=4) BEFORE Token #1!
+int test_prefill_seed_warm_start() {
+  const int E = 512, H = 290;
+  std::vector<int> l2s(E, -1);
+  for (int i = 0; i < H; ++i) l2s[i] = i;
+
+  ModelDynamicExpertCache mc;
+  mc.resize(2);
+  mc.init_layer(1, E, H, l2s.data());
+
+  std::vector<int32_t> ae, an;
+  for (int i = 0; i < 12; ++i) { ae.push_back(i); an.push_back(10); }
+  for (int i = 0; i < 10; ++i) { ae.push_back(310 + i); an.push_back(1 + i); }  // nt = 1..10 (313..319 have nt>=4)
+
+  DynCacheConfig cfg;
+  cfg.prefill_max_promote = 4;
+  cfg.use_tinylfu = true;
+
+  std::vector<ExpertPromotionOp> ops;
+  // Short prompt (32 tok) -> must NOT seed noise (zero TTFT tax!)
+  mc.plan_prefill_layer(1, l2s.data(), ae.data(), an.data(), static_cast<int>(ae.size()), 32, cfg, ops);
+  CHECK(ops.empty());
+
+  // Substantial prompt (128 tok) -> promotes top 4 repeated cold hubs [319, 318, 317, 316] (nt=10,9,8,7)!
+  mc.plan_prefill_layer(1, l2s.data(), ae.data(), an.data(), static_cast<int>(ae.size()), 128, cfg, ops);
+  CHECK(ops.size() == 4);
+  for (const auto &op : ops) {
+    CHECK(op.loc_e >= 316 && op.loc_e <= 319);
+    CHECK(op.evicted_e >= 12);
+  }
+  mc.commit_prefill_layer(1, l2s.data(), ops, 0.04);
+  CHECK(mc.stats().prefill_seeded == 4);
+  CHECK(mc.stats().hits == 0 && mc.stats().misses == 0);
+  CHECK(mc.layer(1).verify_invariants(l2s.data()));
+
+  // First decode token routing to seeded hubs [319, 318] must IMMEDIATELY hit in VRAM!
+  int32_t dec_e[] = {0, 1, 319, 318};
+  int32_t dec_n[] = {1, 1, 1, 1};
+  mc.plan_layer(1, l2s.data(), dec_e, dec_n, 4, cfg, ops);
+  CHECK(mc.stats().hits == 4 && mc.stats().misses == 0);
+  std::printf("[PASS] test_prefill_seed_warm_start (short=0 noise, long=4 hubs seeded, Turn-0 hit=4/4=100%%)\n");
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -562,6 +609,7 @@ int main() {
   if (test_hy41_domain_shift_hit_rate() != 0) return 1;
   if (test_bit_exact_moe_parity_across_swaps() != 0) return 1;
   if (test_all_6_formats_and_h128_swaps() != 0) return 1;
+  if (test_prefill_seed_warm_start() != 0) return 1;
   std::printf("hy41_dyn_cache_host: ALL CHECKS PASS\n");
   return 0;
 }
