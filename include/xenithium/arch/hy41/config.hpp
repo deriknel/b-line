@@ -56,6 +56,7 @@ struct Config {
   float hc_magnitude = 2.0f;
   float hc_eps = 1e-6f;
   float rms_eps = 1e-5f;
+  int hadamard_block = 0;  // bline-quant V3 pre-rotated weights (0 = off, 128 or 256)
 
   // 4-layer Engram (config stores 1-based [2, 12, 22, 32] -> 0-based [1, 11, 21, 31])
   std::vector<int> engram_layers_0based = {1, 11, 21, 31};

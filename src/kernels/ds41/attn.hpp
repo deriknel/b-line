@@ -9,6 +9,7 @@
 #include "arch/ds41/attn_args.hpp"
 #include "arch/ds41/attn_comp.hpp"
 #include "arch/ds41/attn_core_fast.hpp"
+#include "arch/ds41/dspark_kv_commit.hpp"
 
 namespace xenithium::kernels::ds41 {
 
@@ -17,6 +18,8 @@ namespace A = xenithium::ds41::attn;
 // q prep / kv prep / compressor (attn_prep.cpp)
 sycl::event attn_q_rope(sycl::queue &q, const A::QRopeArgs &a);
 sycl::event attn_kv_prep(sycl::queue &q, const A::KvPrepArgs &a);
+sycl::event dspark_rope_table_fill(sycl::queue &q, const int64_t *pos, int t0, int n_active, const float *inv, float *cos_sin_out, int64_t row_stride = A::kRope);
+sycl::event attn_kv_prep_dspark3(sycl::queue &q, const A::DsparkKvPrep3Args &a);
 sycl::event attn_compress(sycl::queue &q, const A::CompressArgs &a);       // groups completing in the batch
 sycl::event attn_comp_state_save(sycl::queue &q, const A::CompressArgs &a);  // after attn_compress, same args
 

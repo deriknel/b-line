@@ -101,8 +101,10 @@ const char *kAdded[] = {"<|im_end|>", "<|endoftext|>", "<think>", "</think>", "<
 constexpr int kVocab = 256 + 11;
 
 // think_special: <think>, </think>, <tool_call> and </tool_call> are special tokens, as in a qwen4 checkpoint.
-std::string write_tokenizer_dir(bool think_special = false) {
-  const auto dir = std::filesystem::temp_directory_path() / ("xen-test-server-" + std::to_string(::getpid()) + (think_special ? "-special" : ""));
+// header: the token that opens a message, in <|im_start|>'s place (Muse-Glimmer: <|start|>).
+std::string write_tokenizer_dir(bool think_special = false, const std::string &header = "<|im_start|>") {
+  const auto dir = std::filesystem::temp_directory_path() / ("xen-test-server-" + std::to_string(::getpid()) + (think_special ? "-special" : "") +
+                                                             (header == "<|im_start|>" ? "" : "-header"));
   std::filesystem::create_directories(dir);
   std::string v = "{";
   for (int b = 0; b < 256; ++b) {
@@ -115,7 +117,7 @@ std::string write_tokenizer_dir(bool think_special = false) {
   for (int i = 0; i < static_cast<int>(std::size(kAdded)); ++i) {
     if (i) added += ",";
     added += "{\"id\":" + std::to_string(256 + i) + ",\"content\":";
-    json::write_string(kAdded[i], added);
+    json::write_string(std::string_view(kAdded[i]) == "<|im_start|>" ? header : std::string(kAdded[i]), added);
     added += std::string(",\"single_word\":false,\"lstrip\":false,\"rstrip\":false,\"normalized\":false,\"special\":") +
              (i < 2 || i >= 6 || think_special ? "true" : "false") + "}";
   }
@@ -957,6 +959,8 @@ class FakeModel final : public core::StepModel {
   // its last layer ran. A step on the pending slot or another prefill while one is pending is an error.
   int split_layers = 0, split_begins = 0, split_parts = 0, split_aborts = 0, steps_between_parts = 0;
   int prefill_layers() const override { return split_layers; }
+  bool long_parts = false;
+  bool prefill_long_parts() const override { return long_parts; }
   void prefill_begin(int s, const int32_t *t, int n, int32_t next) override {
     if (pend_ || split_layers <= 0) ++errors;
     pend_ = true;
@@ -3072,6 +3076,75 @@ void test_batch_engine() {
     expect(long_calls <= 1, "batch engine: the shorter prompt prefills first (the long one ran " + std::to_string(long_calls) + " calls before it finished)");
     expect(c.toks[2] == solo_long && c.toks[3] == solo_mid, "batch engine: budgeted prefill + decode interleaving == each alone");
     expect(fm.errors == 0, "batch engine: no slot misuse with the prefill budget");
+  }
+  // StepModel::prefill_long_parts: beside decoding, whole-chunk calls in layer parts instead of the stall budget's calls
+  {
+    const auto long_p = prompt_of(9, 600), mid_p = prompt_of(10, 300);
+    std::vector<int32_t> solo_long, solo_mid;
+    for (int which = 0; which < 2; ++which) {
+      FakeModel fm(1, 8192, 256, V);
+      core::BatchConfig bc;
+      bc.log_interval_s = 0;
+      core::BatchEngine e(fm, bc);
+      Collect c;
+      e.start(&c);
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.max_tokens = 10;
+      e.submit(1, which ? mid_p : long_p, p);
+      c.wait(1);
+      e.stop();
+      (which ? solo_mid : solo_long) = c.toks[1];
+    }
+    FakeModel fm(3, 8192, 256, V);
+    fm.split_layers = 8;
+    fm.long_parts = true;
+    fm.pf_us_fixed = 2000;
+    fm.pf_us_row = 50;
+    core::BatchConfig bc;
+    bc.log_interval_s = 0;
+    bc.prefill_stall_ms = 6;  // would cap calls at 64 rows without long parts
+    bc.prefill_part_ms = 1e-6;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    e.start(&c);
+    core::SamplingParams dp;
+    dp.temperature = 0;
+    dp.max_tokens = 1 << 20;
+    e.submit(1, prompt_of(8, 5), dp);  // decodes all along
+    while (true) {
+      {
+        std::lock_guard<std::mutex> lk(c.mu);
+        if (!c.toks[1].empty()) break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.max_tokens = 10;
+    e.submit(2, long_p, p);
+    e.submit(3, mid_p, p);
+    c.wait(2);
+    e.cancel(1);
+    c.wait(3);
+    e.stop();
+    int calls = 0, rows = 0;
+    bool whole = true;
+    std::map<int, int> total, done;
+    for (const auto &pc : fm.pf_log)
+      if (pc.slot != 0) total[pc.slot] += pc.n;
+    for (const auto &pc : fm.pf_log) {
+      if (pc.slot == 0) continue;
+      ++calls;
+      rows += pc.n;
+      whole &= pc.n == std::min(256, total[pc.slot] - done[pc.slot]);
+      done[pc.slot] += pc.n;
+    }
+    expect(whole && rows == 900 && calls == 5, "batch engine: long parts: beside decoding the calls are whole chunks (" + std::to_string(calls) + " calls, " + std::to_string(rows) + " rows)");
+    expect(fm.split_begins == calls && fm.steps_between_parts > 0,
+           "batch engine: long parts: every call beside decoding ran in parts with decode steps between (" + std::to_string(fm.split_begins) + " split, " +
+               std::to_string(fm.steps_between_parts) + " steps between)");
+    expect(c.toks[2] == solo_long && c.toks[3] == solo_mid && fm.errors == 0, "batch engine: long parts + decode interleaving == each alone");
   }
   // Burst admission (BatchConfig::pf_burst_min). Many short prompts arrive while one request decodes: without
   // the burst the loop runs one prefill call per decode step; with it the calls run back to back for at most pf_burst_ms,
@@ -5680,6 +5753,58 @@ void test_prefix_mark(const std::string &tokdir) {
                  "), a completion has none");
 }
 
+// The same for Muse-Glimmer, whose messages open with <|start|> (no <|im_start|> or <|assistant|> in its vocabulary): without
+// a mark no snapshot is cut at the turn's end, and a conversation of images is read again from the last call boundary that
+// happened to fall between two images.
+void test_prefix_mark_muse() {
+  const std::string dir = write_tokenizer_dir(false, "<|start|>");
+  std::ofstream(dir + "/chat_template.jinja")
+      << "{%- for m in messages -%}{{- '<|start|>' ~ m.role ~ (' to=user' if m.role == 'assistant' else '') ~ '<|message|>' ~ m.content ~ '<|eot|>' -}}{%- endfor -%}"
+         "{%- if add_generation_prompt -%}{{- '<|start|>assistant' -}}{%- endif -%}";
+  text::Tokenizer tok;
+  std::string err, note;
+  const bool loaded = tok.load(dir, err);
+  const auto chat = text::open_chat_format("muse", dir, "jinja", &note);
+  const int32_t start = loaded ? tok.token_id("<|start|>") : -1;
+  expect(loaded && chat && start >= 0 && tok.token_id("<|im_start|>") < 0 && tok.token_id("<|assistant|>") < 0,
+         "server: a tokenizer with Muse's message header loads (" + err + note + ")");
+  if (!loaded || !chat) return;
+  core::StubConfig sc;
+  sc.model.name = "test-model";
+  sc.model.max_model_len = 4096;
+  sc.script = tok.encode("The answer is 4.");
+  sc.eos_ids = {tok.token_id("<|im_end|>")};
+  sc.step_ms = 1;
+  sc.slots = 2;
+  core::StubEngine stub(sc);
+  RecEngine rec(stub);
+  Running r;
+  start_server(r, rec, tok, chat.get(), 0, {}, 2);
+  const std::string turn1 = "{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"2+2?\"}";
+  int st1 = 0, st2 = 0;
+  post(r.base + "/v1/chat/completions", "{\"messages\":[" + turn1 + "],\"max_tokens\":4}", &st1);
+  post(r.base + "/v1/chat/completions",
+       "{\"messages\":[" + turn1 + ",{\"role\":\"assistant\",\"content\":\"4\"},{\"role\":\"user\",\"content\":\"and 3+3?\"}],\"max_tokens\":4}", &st2);
+  std::vector<std::pair<std::vector<int32_t>, int32_t>> got;
+  {
+    std::lock_guard<std::mutex> lk(rec.mu);
+    got = rec.got;
+  }
+  bool ok = st1 == 200 && st2 == 200 && got.size() == 2;
+  for (size_t k = 0; ok && k < got.size(); ++k) {
+    int32_t want = -1;
+    for (size_t i = 0; i < got[k].first.size(); ++i)
+      if (got[k].first[i] == start) want = static_cast<int32_t>(i);
+    ok = want > 0 && got[k].second == want;
+  }
+  // what the mark is for: the next turn's prompt repeats everything before it
+  ok = ok && got[1].first.size() > static_cast<size_t>(got[0].second) &&
+       std::equal(got[0].first.begin(), got[0].first.begin() + got[0].second, got[1].first.begin());
+  expect(ok, "server: a Muse chat request's prefix mark is its last <|start|>, and the next turn repeats the prompt up to it (marks " +
+                 (got.empty() ? std::string("none") : std::to_string(got[0].second)) + " / " + (got.size() < 2 ? std::string("none") : std::to_string(got[1].second)) +
+                 "; status " + std::to_string(st1) + " / " + std::to_string(st2) + ")");
+}
+
 // The server must hand the engine reasoning_open = true for a thinking chat request (text or image), false for
 // enable_thinking:false and for /v1/completions. parse_sampling() starts from the model defaults, so a flag set before it was lost.
 void test_reasoning_wiring(const std::string &tokdir) {
@@ -7674,6 +7799,7 @@ int main() {
   test_server(dir);
   test_health_readiness(dir);
   test_prefix_mark(dir);
+  test_prefix_mark_muse();
   test_context_error(dir);
   test_output_token_limit(dir);
   test_reasoning_wiring(dir);

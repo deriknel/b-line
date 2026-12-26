@@ -65,7 +65,8 @@ void usage(const char *a0) {
                "       options: --out FILE --out-dir DIR --context N --prefill-chunk N --top K --quiet [--plan] [--chunked]\n"
                "                --kv bf16|int8|int4 --drafter DIR [--drafter-depth N] [--drafter-tree N] [--drafter-cut F] [--drafter-int4 0|1]\n"
                "                --tp 1|2|4 (TP2 weight split / TP4 quad require XEN_MUSE_TP2_ROW=0 and XEN_MUSE_QAT_FULL=1 for TP4)\n"
-               "                --capture-dir DIR [--capture-eos 200001,200008]\n",
+               "                --capture-dir DIR [--capture-eos 200001,200008]\n"
+               "                --check-prefill-parts (interleaved split/whole parity on two slots)\n",
                a0);
 }
 
@@ -118,6 +119,84 @@ struct Job {
 };
 
 bool g_chunked = false;  // --chunked: a dump with chunked prefill (only the chunk's last row per call)
+
+// Real-checkpoint regression: keep the prompt's logits, QAT head input and DFlash taps bit-exact across
+// several layer boundaries while another slot runs the normal decode/verify graphs.
+void check_prefill_parts(muse::EngineModel &m) {
+  const int n = std::min(512, m.prefill_chunk());
+  if (n < 64 || m.slots() < 2 || !m.prefill_long_parts())
+    throw std::runtime_error("prefill parity needs two slots and prefill chunk >= 64");
+  std::vector<int32_t> prompt(static_cast<size_t>(n)), other(32);
+  for (int i = 0; i < n; ++i) prompt[static_cast<size_t>(i)] = 1000 + (i * 37) % 7000;
+  for (size_t i = 0; i < other.size(); ++i) other[i] = 9000 + static_cast<int32_t>(i * 31);
+  prompt[0] = other[0] = m.config().bos_token_id;
+
+  m.capture_enable(m.has_drafter());
+  m.begin(1);
+  m.prefill(1, prompt.data(), n, -1);
+  const int32_t expected_pick = m.prefill_pick();
+  std::vector<float> expected_logits, actual_logits;
+  m.prefill_logits(expected_logits);
+  std::vector<uint16_t> expected_taps, expected_head, actual_taps, actual_head;
+  const int draft_depth = m.draft_depth(2);
+  std::vector<int32_t> expected_drafts;
+  if (m.has_drafter()) {
+    m.capture_take(n, expected_taps, expected_head);
+    expected_drafts = m.first_drafts(1, expected_pick, draft_depth, 2);
+  }
+
+  m.begin(1);
+  m.begin(0);
+  m.prefill(0, other.data(), static_cast<int>(other.size()), -1);
+  int32_t next = m.prefill_pick();
+  std::vector<int32_t> drafts;
+  if (m.has_drafter()) drafts = m.first_drafts(0, next, draft_depth, 2);
+
+  m.prefill_begin(1, prompt.data(), n, -1);
+  int parts = 1, decode_steps = 0;
+  while (!m.prefill_advance(3)) {
+    ++parts;
+    if (m.has_drafter()) {
+      std::vector<int32_t> feed{next};
+      feed.insert(feed.end(), drafts.begin(), drafts.end());
+      m.verify({{0, feed.data(), static_cast<int>(feed.size()), nullptr}});
+      std::vector<int32_t> picks(feed.size());
+      m.picks(static_cast<int>(picks.size()), picks.data());
+      int keep = 1;
+      while (keep < static_cast<int>(feed.size()) && picks[static_cast<size_t>(keep - 1)] == feed[static_cast<size_t>(keep)]) ++keep;
+      next = picks[static_cast<size_t>(keep - 1)];
+      auto out = m.accept({{keep, picks.data(), draft_depth, nullptr}});
+      drafts = out.empty() ? std::vector<int32_t>{} : std::move(out[0]);
+    } else {
+      m.step({0}, &next);
+      m.picks(1, &next);
+    }
+    ++decode_steps;
+  }
+  m.prefill_logits(actual_logits);
+  if (m.prefill_pick() != expected_pick || actual_logits != expected_logits)
+    throw std::runtime_error("split prefill logits differ from the whole prompt");
+  if (m.has_drafter()) {
+    m.capture_take(n, actual_taps, actual_head);
+    if (actual_taps != expected_taps || actual_head != expected_head)
+      throw std::runtime_error("split prefill taps or final head input differ");
+    if (m.first_drafts(1, expected_pick, draft_depth, 2) != expected_drafts)
+      throw std::runtime_error("split prefill drafts differ");
+  }
+
+  // An aborted part must not leave the slot or scratch pending when the request is re-admitted.
+  m.begin(1);
+  m.prefill_begin(1, prompt.data(), n, -1);
+  if (m.prefill_advance(1)) throw std::runtime_error("expected a pending prefill part");
+  m.prefill_abort();
+  m.begin(1);
+  m.prefill(1, prompt.data(), n, -1);
+  m.prefill_logits(actual_logits);
+  if (actual_logits != expected_logits) throw std::runtime_error("prefill after abort differs");
+  std::printf("PASS: %d layers in %d parts with %d interleaved decode steps; logits%s and abort/reuse match the whole prompt.\n",
+              m.prefill_layers(), parts, decode_steps, m.has_drafter() ? ", taps, head input, drafts" : "");
+}
+
 
 void run_job(muse::EngineModel &m, const Job &job, int max_new, int top_k, const std::string &out_file, bool quiet, const std::string &model_dir,
              const text::Tokenizer *tok) {
@@ -483,6 +562,7 @@ int main(int argc, char **argv) {
   int max_new = 0, top_k = 64, prefill_chunk = 1024;
   int64_t context = 8192;
   bool validate = false, quiet = false, plan = false, chunked = false;
+  bool check_parts = false;
   int tp = 1;
   std::string kv = "bf16", drafter_dir;
   int drafter_depth = 15, drafter_tree = 0, drafter_int4 = 0, draft_vocab = 0;
@@ -515,6 +595,7 @@ int main(int argc, char **argv) {
     else if (a == "--validate") validate = true;
     else if (a == "--plan") plan = true;
     else if (a == "--chunked") chunked = true;
+    else if (a == "--check-prefill-parts") check_parts = true;
     else if (a == "--kv") kv = need("--kv");
     else if (a == "--drafter") drafter_dir = need("--drafter");
     else if (a == "--drafter-depth") drafter_depth = std::stoi(need("--drafter-depth"));
@@ -749,7 +830,7 @@ int main(int argc, char **argv) {
       j.tokens = parse_tokens(tokens_arg);
       if (j.tokens.empty()) { std::fprintf(stderr, "no --tokens given\n"); return 2; }
       jobs.push_back(std::move(j));
-    } else {
+    } else if (!check_parts) {
       std::fprintf(stderr, "nothing to do: --prompt, --chat, --tokens or --batch\n");
       return 2;
     }
@@ -767,6 +848,11 @@ int main(int argc, char **argv) {
     muse::EngineOptions eo;
     eo.context = context;
     eo.prefill_chunk = prefill_chunk;
+    if (check_parts) {
+      if (tp != 1 || drafter_tree != 0) throw std::runtime_error("--check-prefill-parts requires TP1 and chain drafts");
+      eo.slots = 2;
+      eo.prefill_long_parts = true;
+    }
     eo.quiet = quiet;
     eo.kv = kv;
     eo.drafter_dir = drafter_dir;
@@ -777,6 +863,10 @@ int main(int argc, char **argv) {
     eo.drafter_cut = drafter_cut;
     eo.drafter_dense_bytes = drafter_int4 ? 4 : 1;
     muse::EngineModel m(*fab, model, eo);
+    if (check_parts) {
+      check_prefill_parts(m);
+      return 0;
+    }
     const double open_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_open).count();
     const auto &st = m.stats();
     const auto &cfg = m.config();

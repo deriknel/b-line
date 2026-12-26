@@ -1,6 +1,8 @@
 // Host unit tests for B-Line Hy4.1-flash (config, EP=1/2/3/4 sharding, HY41ENG1 FP8 bit-exact reader,
 // INT4-g128 offset-8 unpack, FP8 block-128 dequant, iHC 4-stream FP32, GLM RoPE, chat template).
 #include <cmath>
+#include <random>
+#include <unistd.h>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -435,9 +437,87 @@ void test_dense_quant_and_banding() {
   }
 }
 
+
+static void test_engram_nf4_g32() {
+  // 4,096-row Gaussian round-trip test for HY41ENG1 mode=3 (NF4_G32, 54 B/row) across mmap & pread!
+  const int N = 4096;
+  std::mt19937 rng(20261225);
+  std::normal_distribution<float> nd(0.0f, 0.89f);
+
+  std::vector<uint16_t> orig(static_cast<size_t>(N) * 96u);
+  std::vector<uint8_t> enc(static_cast<size_t>(N) * 54u);
+  for (int r = 0; r < N; ++r) {
+    for (int i = 0; i < 96; ++i) {
+      orig[static_cast<size_t>(r) * 96u + i] = f32_to_bf16_rne(nd(rng));
+    }
+    encode_engram_row_nf4_g32(orig.data() + static_cast<size_t>(r) * 96u, enc.data() + static_cast<size_t>(r) * 54u);
+  }
+
+  // Write valid HY41ENG1 mode=3 binary + dummy LUT and read back via both mmap & pread!
+  namespace fs = std::filesystem;
+  const fs::path tmpdir = fs::temp_directory_path() / ("hy41_engram_nf4_test_" + std::to_string(::getpid()));
+  fs::create_directories(tmpdir);
+  const std::string bin_p = (tmpdir / "engram_L1.bin").string();
+  const std::string lut_p = (tmpdir / "lookup_table_L1.bin").string();
+  {
+    std::ofstream bf(bin_p, std::ios::binary);
+    uint8_t hdr[64]{};
+    std::memcpy(hdr, "HY41ENG1", 8);
+    auto put32 = [&](int off, uint32_t v) { std::memcpy(hdr + off, &v, 4); };
+    auto put64 = [&](int off, uint64_t v) { std::memcpy(hdr + off, &v, 8); };
+    put32(8, 1u);
+    put32(12, 3u);   // mode = 3 (NF4_G32)
+    put32(16, 1u);   // layer_idx = 1
+    put64(20, static_cast<uint64_t>(N));
+    put32(28, 96u);  // head_dim = 96
+    put32(32, 54u);  // row_bytes = 54
+    bf.write(reinterpret_cast<const char *>(hdr), 64);
+    bf.write(reinterpret_cast<const char *>(enc.data()), static_cast<std::streamsize>(enc.size()));
+    std::ofstream lf(lut_p, std::ios::binary);
+    std::vector<int32_t> lut(128, 0);
+    for (int i = 0; i < 128; ++i) lut[static_cast<size_t>(i)] = i;
+    lf.write(reinterpret_cast<const char *>(lut.data()), static_cast<std::streamsize>(lut.size() * 4));
+  }
+
+  std::vector<int64_t> hvs(16, N / 16), offs(16), mults = {3, 5, 7};
+  for (int h = 0; h < 16; ++h) offs[static_cast<size_t>(h)] = static_cast<int64_t>(h) * (N / 16);
+
+  EngramLayerReader r_mmap, r_pread;
+  r_mmap.open(bin_p, lut_p, 1, hvs, offs, mults, 0, EngramBackend::mmap);
+  r_pread.open(bin_p, lut_p, 1, hvs, offs, mults, 0, EngramBackend::pread);
+  CHECK(r_mmap.mode() == 3u && r_mmap.row_bytes() == 54, "NF4_G32 header mode=3 row_bytes=54");
+
+  std::vector<int64_t> idxs(static_cast<size_t>(N));
+  for (int i = 0; i < N; ++i) idxs[static_cast<size_t>(i)] = i;
+  std::vector<uint16_t> out_m(static_cast<size_t>(N) * 96u), out_p(static_cast<size_t>(N) * 96u);
+  r_mmap.lookup_rows_bf16(idxs.data(), N, out_m.data());
+  r_pread.lookup_rows_bf16(idxs.data(), N, out_p.data());
+  CHECK(out_m == out_p, "NF4_G32 mmap == pread bit-exact across 4096 rows");
+
+  double cos_sum = 0.0;
+  for (int r = 0; r < N; ++r) {
+    double dot = 0.0, n1 = 0.0, n2 = 0.0;
+    for (int i = 0; i < 96; ++i) {
+      const double a = bf16_to_f32(orig[static_cast<size_t>(r) * 96u + i]);
+      const double b = bf16_to_f32(out_m[static_cast<size_t>(r) * 96u + i]);
+      dot += a * b; n1 += a * a; n2 += b * b;
+    }
+    cos_sum += dot / std::sqrt(std::max(n1 * n2, 1e-24));
+  }
+  const double mean_cos = cos_sum / static_cast<double>(N);
+  std::printf("[PASS] Engram NF4_G32 (mode=3, 54 B/row): 4096-row mean cos=%.6f, mmap==pread exact\n", mean_cos);
+  CHECK(mean_cos >= 0.996, "NF4_G32 4096-row mean cosine >= 0.996");
+
+  r_mmap.close();
+  r_pread.close();
+  std::error_code ec;
+  fs::remove_all(tmpdir, ec);
+}
+
 int main() {
   test_config_and_sharding();
   test_engram_fp8_and_store();
+  test_engram_nf4_g32();
   test_quant_and_ihc_ops();
   test_dense_quant_and_banding();
   if (g_fail == 0) {

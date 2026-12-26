@@ -244,7 +244,7 @@ void test_catalog(const std::string &root) {
     const Spec *kvs = cat.find("XEN_KV"), *sl = cat.find("XEN_SLOTS"), *dm = cat.find("XEN_DRAFTER_MODEL"), *vis = cat.find("XEN_VISION"), *port = cat.find("XEN_PORT");
     expect(moves_memory("XEN_KV") && moves_memory("XEN_SLOTS") && moves_memory("XEN_DRAFTER_INT4") && !moves_memory("XEN_PORT") && !moves_memory("XEN_QUEUE_POLICY"),
            "moves_memory: the settings the memory plan reads");
-    expect(kvs && whatif_values(*kvs, "int8") == std::vector<std::string>({"int8", "bf16", "int8-v4", "int8-v4h"}), "whatif_values: a closed list's choices");
+    expect(kvs && whatif_values(*kvs, "int8") == std::vector<std::string>({"int8", "bf16", "int8-v4", "int8-v4h", "int4", "int4-swa8"}), "whatif_values: a closed list's choices");
     expect(sl && whatif_values(*sl, "12") == std::vector<std::string>({"1", "2", "4", "8", "12", "16", "32", "64"}), "whatif_values: a number's suggestions with the current value, ascending");
     expect(vis && whatif_values(*vis, "0") == std::vector<std::string>({"1", "0"}) && whatif_name(*vis, "1") == "on" && whatif_name(*vis, "0") == "off", "whatif_values: on / off");
     expect(dm && whatif_values(*dm, "/m/a", {"/m/a", "/m/b"}) == std::vector<std::string>({"", "/m/a", "/m/b"}) && whatif_name(*dm, "/m/a") == "a" && whatif_name(*dm, "") == "(none)",
@@ -588,6 +588,10 @@ void test_catalog(const std::string &root) {
                !unused_reason(*vi, "llama", voff).empty() && unused_reason(*vp, "qwen35", von).empty() &&
                !unused_reason(*vp, "qwen35", voff).empty() && !check_value(*vp, "1000", "qwen38", "").empty() && check_value(*vn, "64", "qwen38", "").empty(),
            "image input (round 167): qwen38 / qwen35 only (Scope::Vision, named so in the help), defaults 0 / 1048576 / 16 and flags from the docs, size settings shown with it on");
+    const Spec *ec = cat.find("XEN_VISION_EMB_CACHE_MB");
+    expect(ec && ec->known && ec->in_docs && ec->diag && unused_reason(*ec, "muse", von).empty() && !unused_reason(*ec, "muse", voff).empty() &&
+               check_value(*ec, "16384", "muse", "").empty() && !check_value(*ec, "65537", "muse", "").empty(),
+           "XEN_VISION_EMB_CACHE_MB: a documented switch the server reads, up to 65536, shown with image input on");
     const Spec *mu = cat.find("XEN_MEDIA_URLS"), *md = cat.find("XEN_MEDIA_DOMAINS"), *mt = cat.find("XEN_MEDIA_TIMEOUT");
     Values uoff = von;
     uoff["XEN_MEDIA_URLS"] = "0";
@@ -742,6 +746,9 @@ void test_validate(const std::string &root) {
   expect(chk("XEN_KV", "int8-v4h", "qwen35").empty() && !chk("XEN_KV", "int8-v4h", "qwen38").empty() && !chk("XEN_KV", "int8-v4h", "flint").empty() &&
              !chk("XEN_KV", "int8-v4h", "llama").empty(),
          "KV int8-v4h (int8-v4 with V rotated): offered for the 27B only, refused with a reason elsewhere");
+  expect(chk("XEN_KV", "int4-swa8", "muse").empty() && chk("XEN_KV", "int4-swa8", "hy41").empty() &&
+             !chk("XEN_KV", "int4-swa8", "qwen38").empty() && !chk("XEN_KV", "int4-swa8", "qwen35").empty(),
+         "KV int4-swa8 (mixed SWA=int8 + Global=int4): offered for muse and hy41, refused elsewhere");
   expect(chk("XEN_WIRE", "int8", "qwen35").empty() && chk("XEN_WIRE", "bf16", "flint").empty() && !chk("XEN_WIRE", "int8", "flint").empty() &&
              !chk("XEN_WIRE", "int8", "llama").empty() && !chk("XEN_WIRE", "int4", "qwen35").empty(),
          "wire int8 (qwen38-27b round 89): offered for the dense 27B, refused with a reason for llama / flint");

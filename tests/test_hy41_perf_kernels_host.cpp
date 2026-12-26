@@ -255,6 +255,49 @@ void test_iq_soa16_and_dequant() {
     }
     check(ok, "INT4-g128 SOA-16 host repack exact bijective mapping");
   }
+
+  // Exact algebraic proof for IQ decode s8x8 kernel helpers:
+  // (a) kSignsIq2xs[i] == i | ((popcount(i) & 1) << 7) for all i in 0..127 (hardware cbit parity)
+  {
+    bool ok = true;
+    for (uint32_t i = 0; i < 128u; ++i) {
+      const uint32_t expected = i | ((static_cast<uint32_t>(__builtin_popcount(i)) & 1u) << 7);
+      if (xenithium::nemochonk::iq::kSignsIq2xs[i] != expected) ok = false;
+    }
+    check(ok, "IQ2_XXS cbit parity matches kSignsIq2xs[0..127] bit-for-bit");
+  }
+  // (b) 5-op SIMD-in-a-word 2's complement sign-flip exact across ALL IQ2_XXS / IQ2_S / IQ3_S grids x 16 masks
+  {
+    bool ok = true;
+    auto verify_u32 = [&](uint32_t g32) {
+      for (uint32_t s = 0; s < 16u; ++s) {
+        const uint32_t ones = (s * 0x00204081u) & 0x01010101u;
+        const uint32_t mask = ones * 0xFFu;
+        const uint32_t got = (g32 ^ mask) + ones;
+        for (int b = 0; b < 4; ++b) {
+          const int orig = static_cast<int>((g32 >> (8 * b)) & 0xFFu);
+          if (orig <= 0 || orig > 127) { ok = false; return; }
+          const int expected = ((s >> b) & 1u) ? -orig : orig;
+          const int actual = static_cast<int>(static_cast<int8_t>((got >> (8 * b)) & 0xFFu));
+          if (actual != expected) { ok = false; return; }
+        }
+      }
+    };
+    for (int i = 0; i < 256 && ok; ++i) {
+      const uint64_t g = xenithium::nemochonk::iq::kIq2xxsGrid[i];
+      verify_u32(static_cast<uint32_t>(g & 0xFFFFFFFFu));
+      verify_u32(static_cast<uint32_t>(g >> 32));
+    }
+    for (int i = 0; i < 1024 && ok; ++i) {
+      const uint64_t g = xenithium::nemochonk::iq::kIq2sGrid[i];
+      verify_u32(static_cast<uint32_t>(g & 0xFFFFFFFFu));
+      verify_u32(static_cast<uint32_t>(g >> 32));
+    }
+    for (int i = 0; i < 512 && ok; ++i) {
+      verify_u32(xenithium::nemochonk::iq::kIq3sGrid[i]);
+    }
+    check(ok, "IQ2_XXS/IQ2_S/IQ3_S 5-op magic s8 sign-flip bit-exact across all grids x 16 masks");
+  }
 }
 
 void bench_epyc_cold_moe() {
@@ -380,7 +423,7 @@ void maybe_run_gpu_parity() {
     q.memcpy(gu_sd, gu_soa.data(), gu_soa.size());
     q.memcpy(dn_sd, dn_soa.data(), dn_soa.size()).wait();
 
-    for (int k : {1, 4, 8}) {
+    for (int k : {1, 2, 4, 8}) {
       Hy41IqBatchedJob jh{gu_sd, dn_sd, {}, {}, k, 0};
       for (int t = 0; t < k; ++t) {
         jh.tok_pos[t] = t;
@@ -393,9 +436,16 @@ void maybe_run_gpu_parity() {
       q.memcpy(gpu_out.data(), out_d, gpu_out.size() * 4).wait();
       Hy41IqHostJob hj{gu_raw.data(), dn_raw.data(), jh.tok_pos, jh.tok_w, k};
       hy41_moe_iq_host_ref(8, H, I, 10.0f, fmt, lat_in_h.data(), &hj, 1, cpu_out.data(), true);
+      double dot = 0.0, nc = 0.0, ng = 0.0;
+      for (size_t idx = 0; idx < cpu_out.size(); ++idx) {
+        dot += static_cast<double>(cpu_out[idx]) * static_cast<double>(gpu_out[idx]);
+        nc += static_cast<double>(cpu_out[idx]) * static_cast<double>(cpu_out[idx]);
+        ng += static_cast<double>(gpu_out[idx]) * static_cast<double>(gpu_out[idx]);
+      }
+      const double cos_sim = dot / (std::sqrt(nc * ng) + 1e-30);
       const float err = max_abs_err(cpu_out, gpu_out);
-      std::printf("[GPU PASS] IQ fmt=%d ESIMD k=%d: CPU==GPU max_err=%.2e\n", static_cast<int>(fmt), k, err);
-      check(err < 1e-3f, "GPU IQ ESIMD matches CPU host ref (< 1e-3)");
+      std::printf("[GPU PASS] IQ fmt=%d s8x8 ESIMD k=%d: cos=%.6f max_err=%.2e\n", static_cast<int>(fmt), k, cos_sim, err);
+      check(cos_sim > 0.9995, "GPU IQ s8x8 ESIMD matches CPU host ref (cos > 0.9995)");
     }
     sycl::free(gu_sd, q);
     sycl::free(dn_sd, q);
@@ -744,8 +794,9 @@ void test_cpu_moe_iq_parity() {
       cj.gu_fmt = static_cast<uint8_t>(gf); cj.dn_fmt = static_cast<uint8_t>(df);
       cj.tok_pos = pos; cj.tok_w = wt; cj.n_tok = k;
 
-      std::vector<float> ref(R * H, 0.0f), got(R * H, 0.0f);
+      std::vector<float> ref(R * H, 0.0f), got(R * H, 0.0f), got_m1(R * H, 0.0f);
       hy41_moe_mixed_host_ref(R, H, I, 10.0f, gf, df, lat_in.data(), &rj, 1, ref.data(), true);
+      setenv("XEN_HY41_CPU_IQ_Q8", "0", 1);
       pool.execute(R, H, I, 10.0f, lat_in.data(), &cj, 1, got.data(), true);
       float max_err = 0.0f, max_ref = 1.0f;
       for (size_t i = 0; i < ref.size(); ++i) {
@@ -753,22 +804,269 @@ void test_cpu_moe_iq_parity() {
         max_ref = std::max(max_ref, std::fabs(ref[i]));
       }
       const float rel_err = max_err / max_ref;
-      char msg[160];
-      std::snprintf(msg, sizeof(msg), "CPU IQ(%s/%s) k=%d parity (abs=%.2e rel=%.2e)",
+      char msg[180];
+      std::snprintf(msg, sizeof(msg), "CPU IQ-FP32(%s/%s) k=%d parity (abs=%.2e rel=%.2e)",
                     hy41_matrix_fmt_name(gf), hy41_matrix_fmt_name(df), k, max_err, rel_err);
       check(rel_err < 1e-5f, msg);
+      for (const char *mode_s : {"1", "2"}) {
+        setenv("XEN_HY41_CPU_IQ_Q8", mode_s, 1);
+        pool.execute(R, H, I, 10.0f, lat_in.data(), &cj, 1, got.data(), true);
+        double dot = 0.0, nr = 0.0, ng = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+          dot += double(ref[i]) * double(got[i]);
+          nr += double(ref[i]) * double(ref[i]);
+          ng += double(got[i]) * double(got[i]);
+        }
+        const double cos_v = (nr > 0.0 && ng > 0.0) ? (dot / std::sqrt(nr * ng)) : 1.0;
+        std::snprintf(msg, sizeof(msg), "CPU IQ-Q8(m=%s %s/%s) k=%d cos=%.7f",
+                      mode_s, hy41_matrix_fmt_name(gf), hy41_matrix_fmt_name(df), k, cos_v);
+        check(cos_v > 0.9995, msg);
+        if (k == 4) {
+          std::fill(got_m1.begin(), got_m1.end(), 0.0f);
+          for (int ti = 0; ti < k; ++ti) {
+            Hy41CpuExpertJob cj1 = cj;
+            cj1.tok_pos = &pos[ti];
+            cj1.tok_w = &wt[ti];
+            cj1.n_tok = 1;
+            pool.execute(R, H, I, 10.0f, lat_in.data(), &cj1, 1, got_m1.data(), false);
+          }
+          float m1_diff = 0.0f;
+          for (size_t i = 0; i < got.size(); ++i) m1_diff = std::max(m1_diff, std::fabs(got[i] - got_m1[i]));
+          std::snprintf(msg, sizeof(msg), "CPU IQ-Q8(m=%s %s/%s) M=1==M=4 bit-exact (diff=%.2e)",
+                        mode_s, hy41_matrix_fmt_name(gf), hy41_matrix_fmt_name(df), m1_diff);
+          check(m1_diff == 0.0f, msg);
+        }
+      }
+      unsetenv("XEN_HY41_CPU_IQ_Q8");
     }
   }
   std::printf("[PASS] CPU AVX2 Wave 2 IQ3_S / IQ2_S / IQ2_XXS / Mixed parity verified (10/10)\n");
 }
 
+
+static void test_iq_s8_sign_pack_and_grids() {
+  // Exact host mirror of ESIMD sign_pack4_s8: verify 0 cross-byte carry across all 16 sign combos incl. mag=0 & 43 & 127.
+  auto sign_pack4_s8_ref = [](uint32_t g32, uint32_t sg, int bit0) -> uint32_t {
+    uint32_t c0 = (g32 >> 0) & 0xFFu, c1 = (g32 >> 8) & 0xFFu, c2 = (g32 >> 16) & 0xFFu, c3 = (g32 >> 24) & 0xFFu;
+    uint32_t m0 = 0u - ((sg >> (bit0 + 0)) & 1u), m1 = 0u - ((sg >> (bit0 + 1)) & 1u);
+    uint32_t m2 = 0u - ((sg >> (bit0 + 2)) & 1u), m3 = 0u - ((sg >> (bit0 + 3)) & 1u);
+    uint32_t r0 = ((c0 ^ m0) - m0) & 0xFFu, r1 = ((c1 ^ m1) - m1) & 0xFFu;
+    uint32_t r2 = ((c2 ^ m2) - m2) & 0xFFu, r3 = ((c3 ^ m3) - m3) & 0xFFu;
+    return r0 | (r1 << 8) | (r2 << 16) | (r3 << 24);
+  };
+  const uint8_t mags[6] = {0, 1, 7, 15, 43, 127};
+  bool ok = true;
+  for (uint8_t a : mags) for (uint8_t b : mags) for (uint8_t c : mags) for (uint8_t d : mags) {
+    const uint32_t g32 = uint32_t(a) | (uint32_t(b) << 8) | (uint32_t(c) << 16) | (uint32_t(d) << 24);
+    for (uint32_t sg = 0; sg < 16u; ++sg) {
+      const uint32_t got = sign_pack4_s8_ref(g32, sg << 4, 4);
+      const int8_t e0 = (sg & 1u) ? -int8_t(a) : int8_t(a);
+      const int8_t e1 = (sg & 2u) ? -int8_t(b) : int8_t(b);
+      const int8_t e2 = (sg & 4u) ? -int8_t(c) : int8_t(c);
+      const int8_t e3 = (sg & 8u) ? -int8_t(d) : int8_t(d);
+      const uint32_t exp = uint32_t(uint8_t(e0)) | (uint32_t(uint8_t(e1)) << 8) |
+                           (uint32_t(uint8_t(e2)) << 16) | (uint32_t(uint8_t(e3)) << 24);
+      if (got != exp) ok = false;
+    }
+  }
+  check(ok, "sign_pack4_s8 zero-carry bit-exact across 6^4 x 16 sign combinations (incl. mag=0,43,127)");
+}
+
+
+static void test_pf64_contracts_and_repack_v2_math() {
+  // 1) Verify M=64 job struct contracts & V2 tile-fused repack geometry (NB=6, NU16 in {33, 41, 55})
+  static_assert(sizeof(Hy41Int4Prefill64Job) <= 600, "compact M=64 INT4 job");
+  static_assert(sizeof(Hy41IqPrefill64Job) <= 600, "compact M=64 IQ job");
+  const Hy41IqFmt fmts[3] = {Hy41IqFmt::iq2xxs, Hy41IqFmt::iq2s, Hy41IqFmt::iq3s};
+  for (Hy41IqFmt fmt : fmts) {
+    const int n_u16 = static_cast<int>(hy41_iq_block_bytes(fmt) / 2u);
+    const int nb = 6;
+    const int row_u32 = (nb * n_u16) / 2;
+    const int tile_u32 = 16 * row_u32;
+    if ((row_u32 & 1) != 1 || (tile_u32 % 16) != 0) {
+      std::fprintf(stderr, "FAIL: V2 repack bank-conflict-free invariant violated for n_u16=%d\n", n_u16);
+      std::exit(1);
+    }
+    // Verify exact software simulation of V2 paired-u32 tile-fused transpose matches repack_hy41_iq_soa16 bit-for-bit!
+    const int n_exp = 2, out_dim = 32, cols = nb * 256;
+    const size_t total_bytes = static_cast<size_t>(n_exp) * static_cast<size_t>(out_dim) *
+                               static_cast<size_t>(nb) * hy41_iq_block_bytes(fmt);
+    std::vector<uint8_t> raw(total_bytes), ref(total_bytes), sim(total_bytes, 0);
+    for (size_t i = 0; i < total_bytes; ++i) raw[i] = static_cast<uint8_t>((i * 131u + 29u + static_cast<size_t>(n_u16)) & 0xFFu);
+    repack_hy41_iq_soa16(raw.data(), ref.data(), n_exp, out_dim, cols, fmt);
+
+    const uint32_t *src_u32 = reinterpret_cast<const uint32_t *>(raw.data());
+    uint16_t *dst_u16 = reinterpret_cast<uint16_t *>(sim.data());
+    const int n_tiles = out_dim / 16;
+    const int kPairs = (n_u16 + 1) / 2;
+    for (int et = 0; et < n_exp * n_tiles; ++et) {
+      const uint32_t *tile_src = src_u32 + static_cast<size_t>(et) * static_cast<size_t>(tile_u32);
+      uint16_t *tile_dst = dst_u16 + static_cast<size_t>(et) * static_cast<size_t>(nb * n_u16 * 16);
+      for (int b = 0; b < nb; ++b) {
+        const int b_u16 = b * n_u16;
+        const bool odd = (b_u16 & 1) != 0;
+        const int b_u32 = b_u16 >> 1;
+        uint16_t *dst_b = tile_dst + static_cast<size_t>(b * n_u16 * 16);
+        for (int p = 0; p < kPairs; ++p) {
+          for (int r = 0; r < 16; ++r) {
+            const uint32_t c0 = tile_src[r * row_u32 + b_u32 + p];
+            uint16_t lo = 0, hi = 0;
+            if (!odd) {
+              lo = static_cast<uint16_t>(c0 & 0xFFFFu);
+              hi = static_cast<uint16_t>(c0 >> 16);
+            } else {
+              lo = static_cast<uint16_t>(c0 >> 16);
+              if (p * 2 + 1 < n_u16) {
+                const uint32_t c1 = tile_src[r * row_u32 + b_u32 + p + 1];
+                hi = static_cast<uint16_t>(c1 & 0xFFFFu);
+              }
+            }
+            dst_b[(p * 2) * 16 + r] = lo;
+            if (p * 2 + 1 < n_u16) dst_b[(p * 2 + 1) * 16 + r] = hi;
+          }
+        }
+      }
+    }
+    if (sim != ref) {
+      std::fprintf(stderr, "FAIL: V2 repack sim != ref for n_u16=%d\n", n_u16);
+      std::exit(1);
+    }
+  }
+  // 2) Verify 2D L2 N-stripe bijection for representative (n_wg_m, n_wg_n, n_stripe) shapes (qkvg, oproj, qb, odd tail)
+  const int cases[4][3] = {{64, 80, 12}, {64, 24, 6}, {64, 64, 12}, {17, 13, 6}};
+  for (const auto &c : cases) {
+    const int n_wg_m = c[0], n_wg_n = c[1], n_stripe = c[2];
+    const int total = n_wg_m * n_wg_n;
+    std::vector<int> seen(static_cast<size_t>(total), 0);
+    const int wgs_per_stripe = n_wg_m * n_stripe;
+    for (int wg_id = 0; wg_id < total; ++wg_id) {
+      const int stripe = wg_id / wgs_per_stripe;
+      const int srem = wg_id - stripe * wgs_per_stripe;
+      const int sn0 = stripe * n_stripe;
+      const int sw = (sn0 + n_stripe <= n_wg_n) ? n_stripe : (n_wg_n - sn0);
+      const int wg_m = srem / sw;
+      const int wg_n = sn0 + (srem - wg_m * sw);
+      if (wg_m < 0 || wg_m >= n_wg_m || wg_n < 0 || wg_n >= n_wg_n) {
+        std::fprintf(stderr, "FAIL: L2 swizzle out of bounds\n");
+        std::exit(1);
+      }
+      seen[static_cast<size_t>(wg_m * n_wg_n + wg_n)] += 1;
+    }
+    for (int v : seen) {
+      if (v != 1) {
+        std::fprintf(stderr, "FAIL: L2 swizzle not a bijection\n");
+        std::exit(1);
+      }
+    }
+  }
+  std::printf("PASS: test_pf64_contracts_and_repack_v2_math (IQ2_XXS/IQ2_S/IQ3_S bit-exact + L2 swizzle bijection)\n");
+}
+
+static void test_host_ar_vs_sycl_bf16() {
+  using bf16 = sycl::ext::oneapi::bfloat16;
+  static_assert(sizeof(bf16) == sizeof(uint16_t), "bf16 size");
+  const size_t n = 4097u;
+  for (int tp : {2, 3, 4}) {
+    std::vector<std::vector<bf16>> sycl_b(static_cast<size_t>(tp), std::vector<bf16>(n));
+    std::vector<std::vector<uint16_t>> fast_b(static_cast<size_t>(tp), std::vector<uint16_t>(n));
+    uint32_t rng = 0x55AA1234u + static_cast<uint32_t>(tp * 31);
+    for (int r = 0; r < tp; ++r) {
+      for (size_t i = 0; i < n; ++i) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        uint16_t bits = static_cast<uint16_t>(rng & 0xFFFFu);
+        if (i == 0) bits = 0x0000u;
+        else if (i == 1) bits = 0x8000u;
+        else if (i == 2) bits = 0x3F80u;
+        else if (i == 3) bits = 0x3B80u;
+        else if (i == 4) bits = 0x7F7Fu;
+        else if (i == 5) bits = 0x7F80u;
+        else if (i == 6) bits = 0xFF80u;
+        else if (i == 7) bits = 0x7FC0u;
+        bf16 v{};
+        std::memcpy(&v, &bits, sizeof(bits));
+        sycl_b[static_cast<size_t>(r)][i] = v;
+        fast_b[static_cast<size_t>(r)][i] = bits;
+      }
+    }
+    for (size_t i = 0; i < n; ++i) {
+      float acc = static_cast<float>(sycl_b[0][i]);
+      for (int r = 1; r < tp; ++r) acc += static_cast<float>(sycl_b[static_cast<size_t>(r)][i]);
+      sycl_b[0][i] = bf16(acc);
+    }
+    std::vector<uint16_t *> ptrs(static_cast<size_t>(tp));
+    for (int r = 0; r < tp; ++r) ptrs[static_cast<size_t>(r)] = fast_b[static_cast<size_t>(r)].data();
+    hy41_host_allreduce_bf16_range(ptrs.data(), tp, 0u, n);
+    for (size_t i = 0; i < n; ++i) {
+      uint16_t sbits = 0;
+      std::memcpy(&sbits, &sycl_b[0][i], sizeof(sbits));
+      const bool s_nan = ((sbits & 0x7F80u) == 0x7F80u) && ((sbits & 0x007Fu) != 0u);
+      const bool f_nan = ((fast_b[0][i] & 0x7F80u) == 0x7F80u) && ((fast_b[0][i] & 0x007Fu) != 0u);
+      if (s_nan && f_nan) continue;
+      if (sbits != fast_b[0][i]) {
+        std::fprintf(stderr, "SYCL bf16 mismatch tp=%d i=%zu sycl=0x%04x fast=0x%04x\n", tp, i, sbits, fast_b[0][i]);
+        std::exit(1);
+      }
+    }
+  }
+}
+
 int main() {
+  test_host_ar_vs_sycl_bf16();
+  test_iq_s8_sign_pack_and_grids();
+  test_pf64_contracts_and_repack_v2_math();
   test_cpu_moe_parity_and_async();
   test_hot_ranker();
   test_iq_soa16_and_dequant();
   test_cpu_moe_iq_parity();
   bench_epyc_cold_moe();
   maybe_run_gpu_parity();
+    // 64-thread mixed-active-wave barrier stress test (alternates n_jobs=1..6 across all 3 Q8 modes!)
+  {
+    const int nt_stress = std::min<int>(64, std::max<int>(4, static_cast<int>(std::thread::hardware_concurrency() / 2u)));
+    Hy41CpuMoePool stress_pool(nt_stress);
+    const int H = 256, I = 256;
+    std::vector<uint8_t> gu_raw(static_cast<size_t>(2 * I) * 66u, 0u);
+    std::vector<uint8_t> dn_raw(static_cast<size_t>(H) * 66u, 0u);
+    for (size_t i = 0; i < gu_raw.size(); i += 66u) { gu_raw[i] = 0x00; gu_raw[i + 1] = 0x38; gu_raw[i + 2] = 0x55; }
+    for (size_t i = 0; i < dn_raw.size(); i += 66u) { dn_raw[i] = 0x00; dn_raw[i + 1] = 0x38; dn_raw[i + 2] = 0x33; }
+    std::vector<uint16_t> x_in(static_cast<size_t>(8 * H), 0x3F80u);
+    std::vector<float> y_ref(static_cast<size_t>(8 * H), 0.0f);
+    std::vector<float> y_cur(static_cast<size_t>(8 * H), 0.0f);
+    Hy41CpuExpertJob base_job{};
+    base_job.gu_iq_raw = gu_raw.data();
+    base_job.dn_iq_raw = dn_raw.data();
+    base_job.gu_fmt = 1;
+    base_job.dn_fmt = 1;
+    base_job.n_tok = 4;
+    const int32_t s_pos[4] = {0, 1, 2, 3};
+    const float s_w[4] = {0.25f, 0.25f, 0.25f, 0.25f};
+    base_job.tok_pos = s_pos;
+    base_job.tok_w = s_w;
+    bool stress_ok = true;
+    for (int mode = 0; mode <= 2; ++mode) {
+      char mbuf[4];
+      std::snprintf(mbuf, sizeof(mbuf), "%d", mode);
+      setenv("XEN_HY41_CPU_IQ_Q8", mbuf, 1);
+      stress_pool.execute(8, H, I, 0.0f, x_in.data(), &base_job, 1, y_ref.data(), true);
+      for (int iter = 0; iter < 40; ++iter) {
+        const int nj = 1 + (iter % 6);
+        std::vector<Hy41CpuExpertJob> js(static_cast<size_t>(nj), base_job);
+        stress_pool.execute(8, H, I, 0.0f, x_in.data(), js.data(), nj, y_cur.data(), true);
+        for (int c = 0; c < H; ++c) {
+          if (std::fabs(y_cur[static_cast<size_t>(c)] - static_cast<float>(nj) * y_ref[static_cast<size_t>(c)]) > 1e-3f) {
+            stress_ok = false;
+            break;
+          }
+        }
+        if (!stress_ok) break;
+      }
+      if (!stress_ok) break;
+    }
+    unsetenv("XEN_HY41_CPU_IQ_Q8");
+    check(stress_ok, "64-thread mixed-wave barrier stress test across Q8 modes 0/1/2 (120 waves)");
+    if (stress_ok) std::printf("[PASS] 64-thread mixed-wave barrier stress test (120 waves across Q8 modes 0/1/2)\n");
+  }
+
   std::printf("hy41_perf_kernels_host: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

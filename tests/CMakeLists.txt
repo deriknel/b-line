@@ -87,6 +87,7 @@ xenithium_test(video-host LIBS xenithium_model xenithium_text)  # video sampling
 target_compile_definitions(xenithium-test-video-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(qwen38-mrope-host LIBS xenithium_model xenithium_pack)  # qwen38 M-RoPE: the reference's positions / cos / sin / rotations, the prep kernel's row choice, the chunk state
 target_compile_definitions(xenithium-test-qwen38-mrope-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(qwen35-host-prefill)
 xenithium_test(moe-topk-host LIBS xenithium_model xenithium_pack)  # c587: opt-in test-time MoE top-k + token_alpha (Eq. 4): the routing math vs a full-softmax reference, the lane algorithm, default identity, bounds / refusals, Config
 target_compile_definitions(xenithium-test-moe-topk-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 xenithium_test(ds41-vision-host TIMEOUT 120 LIBS xenithium_ds41_vision xenithium_kernels xenithium_kernels_xl xenithium_model xenithium_util Threads::Threads)
@@ -95,13 +96,27 @@ target_link_options(xenithium-test-ds41-vision-host PRIVATE -fsycl -fsycl-target
 xenithium_test(hy41-vision-host TIMEOUT 120 LIBS xenithium_hy41_vision xenithium_kernels xenithium_kernels_xl xenithium_model xenithium_util Threads::Threads)
 target_compile_options(xenithium-test-hy41-vision-host PRIVATE -fsycl)
 target_link_options(xenithium-test-hy41-vision-host PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg")
+xenithium_test(ling33-vision-host TIMEOUT 120 LIBS xenithium_ling33_vision xenithium_model xenithium_util Threads::Threads)
+target_compile_options(xenithium-test-ling33-vision-host PRIVATE -fsycl)
+target_link_options(xenithium-test-ling33-vision-host PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg")
 xenithium_test(hy41-dfly21-host TIMEOUT 120 LIBS xenithium_hy41_dfly21 xenithium_model xenithium_util Threads::Threads)
+xenithium_test(hy41-tail-v4-host TIMEOUT 120 LIBS xenithium_hy41_dfly21 xenithium_model xenithium_util Threads::Threads)
+target_compile_options(xenithium-test-hy41-tail-v4-host PRIVATE -fsycl)
+target_link_options(xenithium-test-hy41-tail-v4-host PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg")
 target_compile_options(xenithium-test-hy41-dfly21-host PRIVATE -fsycl)
 target_link_options(xenithium-test-hy41-dfly21-host PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg")
 xenithium_test(hy41-perf-kernels-host TIMEOUT 120 LIBS xenithium_hy41_cpu_moe xenithium_hy41_moe_esimd Threads::Threads)
 target_include_directories(xenithium-test-hy41-perf-kernels-host PRIVATE ${PROJECT_SOURCE_DIR}/src/arch)
 target_compile_options(xenithium-test-hy41-perf-kernels-host PRIVATE -fsycl -fsycl-targets=spir64_gen -mavx2 -mfma)
 target_link_options(xenithium-test-hy41-perf-kernels-host PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg")
+xenithium_test(hy41-iq1-h128 TIMEOUT 180 LIBS xenithium_hy41_cpu_moe xenithium_hy41_moe_esimd xenithium_hadamard xenithium_model Threads::Threads)
+target_include_directories(xenithium-test-hy41-iq1-h128 PRIVATE ${PROJECT_SOURCE_DIR}/src/arch ${PROJECT_SOURCE_DIR}/src/kernels)
+target_compile_options(xenithium-test-hy41-iq1-h128 PRIVATE -fsycl -fsycl-targets=spir64_gen -mavx2 -mfma)
+target_link_options(xenithium-test-hy41-iq1-h128 PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg")
+xenithium_test(hy41-1x-ceiling-gpu GPU SOURCE test_hy41_1x_ceiling_gpu.cpp TIMEOUT 180 LIBS xenithium_arch xenithium_hy41_moe_esimd xenithium_rt xenithium_model Threads::Threads)
+target_include_directories(xenithium-test-hy41-1x-ceiling-gpu PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+target_compile_options(xenithium-test-hy41-1x-ceiling-gpu PRIVATE -fsycl -fsycl-targets=spir64_gen)
+target_link_options(xenithium-test-hy41-1x-ceiling-gpu PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg")
 xenithium_test(hy41-iq-loader-host TIMEOUT 120 LIBS xenithium_hy41_cpu_moe xenithium_hy41_moe_esimd xenithium_model Threads::Threads)
 target_compile_options(xenithium-test-hy41-iq-loader-host PRIVATE -fsycl -fsycl-targets=spir64_gen)
 target_link_options(xenithium-test-hy41-iq-loader-host PRIVATE -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device bmg")
@@ -137,6 +152,7 @@ endif()
 # headers (validate, the RTN bake's layout, the TP2 plan / budget), the PLE layout, the QAT NVFP4 quantiser, resident PLE rows
 xenithium_test(qwen4-host LIBS xenithium_model xenithium_serve)
 target_compile_definitions(xenithium-test-qwen4-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+xenithium_test(qwen38-rowguard-host)
 # Qwen4 prompts tokenized span by span = the reference encoder (encoding_qwen4.py + tiktoken) id for id, every
 # renderer (built-in, checkpoint Jinja, a Jinja with an operator system note); --effort-raise (high / unset -> xhigh)
 xenithium_test(qwen4-segments-host LIBS xenithium_model xenithium_serve xenithium_text)
@@ -309,6 +325,7 @@ xenithium_test(ds41-chat-dsv41 SOURCE test_chat_dsv41.cpp LIBS xenithium_text)
 xenithium_test(chat-muse SOURCE test_chat_muse.cpp LIBS xenithium_text)
 # Hy4.1-flash: the output parser and the effort words, host only
 xenithium_test(chat-hy41 SOURCE test_chat_hy41.cpp LIBS xenithium_text)
+xenithium_test(chat-ling33 SOURCE test_chat_ling33.cpp LIBS xenithium_text)
 target_compile_definitions(xenithium-test-ds41-chat-dsv41 PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 # c733 / c738: one-card identity gate + microbenchmark of the decode attention kernels (bf16 pool only in this tree) (GPU label)
 xenithium_test(ds41-attn-dec-bench GPU SOURCE ds41_attn_dec_bench.cpp LIBS xenithium_ds41)
@@ -316,6 +333,9 @@ target_compile_options(xenithium-test-ds41-attn-dec-bench PRIVATE -ffp-contract=
 # c749: rollback plan (ring + compressor restore), spec_decode / spec_accept arithmetic + stop handling, greedy-pick merge tie rule. No SYCL.
 xenithium_test(ds41-spec-host SOURCE ds41_spec_host.cpp)
 target_include_directories(xenithium-test-ds41-spec-host PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/tools)
+xenithium_test(ds41-dspark-kv-host SOURCE test_ds41_dspark_kv_host.cpp LIBS xenithium_model)
+target_include_directories(xenithium-test-ds41-dspark-kv-host PRIVATE ${PROJECT_SOURCE_DIR}/src/arch/ds41 ${PROJECT_SOURCE_DIR}/src/kernels ${PROJECT_SOURCE_DIR}/src)
+target_compile_options(xenithium-test-ds41-dspark-kv-host PRIVATE -ffp-contract=off -Wno-overriding-option)
 # c764: the step bridge (B-Line BatchEngine -> RemoteStepModel -> /v1/sm/* -> StepServer) over a toy engine, loopback only
 xenithium_test(ds41-step-bridge-host SOURCE ds41_step_bridge_host.cpp LIBS xenithium_serve xenithium_model)
 xenithium_test(ds41-gumbel-host SOURCE ds41_gumbel_host.cpp)  # c810: the cards' Gumbel-max pick keeps the target's distribution under chains / trees
@@ -343,6 +363,9 @@ xenithium_test(ds41-idx-xmx-card GPU TIMEOUT 1800 SOURCE ds41_idx_xmx_card_test.
 target_compile_options(xenithium-test-ds41-idx-xmx-card PRIVATE -ffp-contract=off -fno-fast-math)
 
 xenithium_test(nemotron-h-host SOURCE nemotron_h_host.cpp LIBS xenithium_model xenithium_util)
+xenithium_test(nemotron-h-prefix GPU TIMEOUT 600 LIBS xenithium_arch xenithium_serve)
+target_link_options(xenithium-test-nemotron-h-prefix PRIVATE -fiopenmp)
+set_tests_properties(nemotron-h-prefix PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
 target_include_directories(xenithium-test-nemotron-h-host PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 
 xenithium_test(dory2-host SOURCE dory2_host.cpp LIBS xenithium_model xenithium_util xenithium_engram_graft)
@@ -350,6 +373,10 @@ target_include_directories(xenithium-test-dory2-host PRIVATE ${PROJECT_SOURCE_DI
 
 xenithium_test(hy41-host SOURCE hy41_host.cpp LIBS xenithium_model xenithium_util)
 target_include_directories(xenithium-test-hy41-host PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+xenithium_test(ling33-host SOURCE test_ling33_host.cpp LIBS xenithium_model xenithium_util Threads::Threads)
+target_include_directories(xenithium-test-ling33-host PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+xenithium_test(ling33-pack-host SOURCE test_ling33_pack_host.cpp LIBS xenithium_model xenithium_util Threads::Threads)
+target_include_directories(xenithium-test-ling33-pack-host PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 
 xenithium_test(suffix-drafter-v5-host SOURCE test_suffix_drafter_v5_host.cpp LIBS xenithium_serve xenithium_util)
 target_include_directories(xenithium-test-suffix-drafter-v5-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
@@ -358,3 +385,30 @@ xenithium_test(ze-tree-exactness-host SOURCE test_ze_tree_exactness_host.cpp LIB
 target_include_directories(xenithium-test-ze-tree-exactness-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
 
 xenithium_test(vit-cpu-fallback-host SOURCE test_vit_cpu_fallback_host.cpp LIBS Threads::Threads)
+
+xenithium_test(dspine2-host SOURCE test_dspine2_host.cpp LIBS xenithium_model xenithium_util)
+target_include_directories(xenithium-test-dspine2-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
+
+xenithium_test(page-cache-host SOURCE test_page_cache_host.cpp LIBS xenithium_util)
+target_include_directories(xenithium-test-page-cache-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
+
+xenithium_test(hy41-adaptive-verify-host SOURCE test_hy41_adaptive_verify_host.cpp LIBS xenithium_util)
+target_include_directories(xenithium-test-hy41-adaptive-verify-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
+
+xenithium_test(hybrid-kv-host SOURCE test_hybrid_kv_host.cpp LIBS xenithium_model xenithium_util)
+target_include_directories(xenithium-test-hybrid-kv-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
+
+xenithium_test(hy41-sparse-reuse-host SOURCE test_hy41_sparse_reuse_host.cpp LIBS xenithium_util)
+xenithium_test(hy41-scratch-arena-host SOURCE test_hy41_scratch_arena_host.cpp LIBS xenithium_util)
+target_include_directories(xenithium-test-hy41-scratch-arena-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
+xenithium_test(hadamard-weight-host SOURCE test_hadamard_weight_host.cpp LIBS xenithium_model xenithium_hy41_cpu_moe xenithium_util Threads::Threads)
+target_include_directories(xenithium-test-hadamard-weight-host PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
+target_include_directories(xenithium-test-hy41-sparse-reuse-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
+
+xenithium_test(bcs-cold-stream-host SOURCE test_bcs_cold_stream_host.cpp LIBS xenithium_util)
+xenithium_test(hy41-dyn-cache-host SOURCE test_hy41_dyn_cache_host.cpp LIBS xenithium_hy41_cpu_moe)
+xenithium_test(hy41-host-ar-host SOURCE test_hy41_host_ar_host.cpp LIBS xenithium_hy41_cpu_moe Threads::Threads)
+target_include_directories(xenithium-test-hy41-host-ar-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_include_directories(xenithium-test-bcs-cold-stream-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
+xenithium_test(hy41-cold-fastpath-host SOURCE test_hy41_cold_fastpath_host.cpp LIBS xenithium_hy41_cpu_moe Threads::Threads)
+target_include_directories(xenithium-test-hy41-cold-fastpath-host PRIVATE ${PROJECT_SOURCE_DIR}/include)

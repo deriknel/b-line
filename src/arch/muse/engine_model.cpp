@@ -20,6 +20,7 @@
 #include <sycl/sycl.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <deque>
 #include <fstream>
@@ -32,6 +33,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <tuple>
 #include <string>
@@ -57,6 +59,7 @@
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
+#include "xenithium/model/hybrid_kv.hpp"
 #include "xenithium/model/config.hpp"
 #include "xenithium/model/kv_spill.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -245,6 +248,22 @@ struct EngineModel::Impl {
     size_t spill_bounce_bytes = 0;
   };
   std::vector<CardState> cs;
+  // Only the residual, the next layer's normalized or prequantized input, and the draft taps survive a layer boundary.
+  // Keep them apart from decode scratch: recorded decode graphs must always see their original addresses.
+  struct PrefillBuffers {
+    bf16 *res = nullptr, *xn = nullptr, *qat_rs = nullptr, *features = nullptr;
+    int8_t *qat_aq = nullptr;
+    float *qat_sa = nullptr;
+  };
+  struct PrefillCall {
+    int slot = -1, layer = 0;
+    int64_t pos0 = 0;
+    std::vector<int32_t> tokens;
+    std::vector<ImageEmbedSpan> images;
+    std::array<bool, 4> qat_ready{};
+  };
+  std::vector<PrefillBuffers> split_pf;
+  std::optional<PrefillCall> pending_prefill;
   std::vector<float> row_host;
   std::vector<int64_t> pos;
   int32_t last_pick = -1;
@@ -254,6 +273,9 @@ struct EngineModel::Impl {
   int drafter_depth_max = 0;
   bool kv_i8 = false;
   bool kv_i4 = false;
+  bool kv_swa_i8 = false;  // --kv int4-swa8: 39 SWA rings int8 + 13 global layers int4
+  bool layer_is_i4(int l) const { return kv_i4 && !(kv_swa_i8 && cfg.local[static_cast<size_t>(l)] != 0); }
+  bool layer_is_i8(int l) const { return kv_i8 || (kv_swa_i8 && cfg.local[static_cast<size_t>(l)] != 0); }
   // capture readback: the feature buffer (prefill_features / step_features) of the last run and its rows
   bool cap_on = false;
   const bf16 *cap_src = nullptr;
@@ -393,11 +415,11 @@ struct EngineModel::Impl {
     return kFallback;
   }
 
-  size_t kv_bytes_per_page_layer() const {
+  size_t kv_bytes_per_page_layer(int l) const {
     const size_t toks = 64ULL * static_cast<size_t>(kv_heads_local());
     const size_t hd = static_cast<size_t>(cfg.head_dim);
-    if (kv_i4) return toks * (hd + 16);
-    if (kv_i8) return toks * (2 * hd + 8);
+    if (layer_is_i4(l)) return toks * (hd + 16);
+    if (layer_is_i8(l)) return toks * (2 * hd + 8);
     return toks * (4 * hd);
   }
 
@@ -423,14 +445,14 @@ struct EngineModel::Impl {
     const size_t spg = static_cast<size_t>(S.slot_pages[static_cast<size_t>(l)]);
     const size_t tok_off = static_cast<size_t>(slot) * spg * 64ULL * hkv_l;
     const size_t tok_cnt = static_cast<size_t>(n_pages) * 64ULL * hkv_l;
-    if (kv_i4) {
+    if (layer_is_i4(l)) {
       const size_t q_bytes = tok_cnt * (hd / 2);
       const size_t s_bytes = tok_cnt * 2 * sizeof(uint32_t);
       fn(reinterpret_cast<char *>(S.kv_k4[static_cast<size_t>(l)] + tok_off * (hd / 2)), q_bytes);
       fn(reinterpret_cast<char *>(S.kv_v4[static_cast<size_t>(l)] + tok_off * (hd / 2)), q_bytes);
       fn(reinterpret_cast<char *>(S.kv_ks4[static_cast<size_t>(l)] + tok_off * 2), s_bytes);
       fn(reinterpret_cast<char *>(S.kv_vs4[static_cast<size_t>(l)] + tok_off * 2), s_bytes);
-    } else if (kv_i8) {
+    } else if (layer_is_i8(l)) {
       const size_t q_bytes = tok_cnt * hd;
       const size_t s_bytes = tok_cnt * sizeof(float);
       fn(reinterpret_cast<char *>(S.kv_k8[static_cast<size_t>(l)] + tok_off * hd), q_bytes);
@@ -598,11 +620,11 @@ struct EngineModel::Impl {
         kv_shard_idx[static_cast<size_t>(c)] = it->second;
       }
     }
-    const size_t bpp = kv_bytes_per_page_layer();
     loc_shard_bytes = 0;
     glob_page_shard_bytes = 0;
     int loc_rp = 0;
     for (int l = 0; l < cfg.layers; ++l) {
+      const size_t bpp = kv_bytes_per_page_layer(l);
       if (cfg.local[static_cast<size_t>(l)] != 0) {
         loc_rp = cs[0].ring_pages[static_cast<size_t>(l)];
         loc_shard_bytes += static_cast<size_t>(loc_rp) * bpp;
@@ -649,7 +671,7 @@ struct EngineModel::Impl {
     mix_u64(static_cast<uint64_t>(cfg.sliding_window));
     mix_u64(static_cast<uint64_t>(cfg.n_local));
     mix_u64(static_cast<uint64_t>(cfg.n_global));
-    mix_u64(static_cast<uint64_t>(kv_i4 ? 4 : (kv_i8 ? 8 : 16)));
+    mix_u64(model::muse_kv_spill_code(kv_swa_i8 ? model::HybridKvMode::int4_swa8 : (kv_i4 ? model::HybridKvMode::int4 : (kv_i8 ? model::HybridKvMode::int8 : model::HybridKvMode::bf16))));
     mix_u64(static_cast<uint64_t>(C));
     mix_u64(static_cast<uint64_t>(kv_reps.size()));
     mix_u64(static_cast<uint64_t>(kv_heads_local()));
@@ -761,12 +783,12 @@ struct EngineModel::Impl {
         const size_t sc0 = p0 * 64 * static_cast<size_t>(hkv_l);
         const size_t n = rp * 64 * static_cast<size_t>(hkv_l) * static_cast<size_t>(cfg.head_dim);
         const size_t sn = rp * 64 * static_cast<size_t>(hkv_l);
-        if (kv_i4) {
+        if (layer_is_i4(l)) {
           cp(S.kv_k4[static_cast<size_t>(l)] + elem0 / 2, n / 2);
           cp(S.kv_v4[static_cast<size_t>(l)] + elem0 / 2, n / 2);
           cp(S.kv_ks4[static_cast<size_t>(l)] + sc0 * 2, sn * 2 * sizeof(uint32_t));
           cp(S.kv_vs4[static_cast<size_t>(l)] + sc0 * 2, sn * 2 * sizeof(uint32_t));
-        } else if (kv_i8) {
+        } else if (layer_is_i8(l)) {
           cp(S.kv_k8[static_cast<size_t>(l)] + elem0, n);
           cp(S.kv_v8[static_cast<size_t>(l)] + elem0, n);
           cp(S.kv_ks[static_cast<size_t>(l)] + sc0, sn * sizeof(float));
@@ -814,12 +836,12 @@ struct EngineModel::Impl {
         const size_t d_sc = dst_p0 * 64 * static_cast<size_t>(hkv_l);
         const size_t n = n_pages * 64 * static_cast<size_t>(hkv_l) * static_cast<size_t>(cfg.head_dim);
         const size_t sn = n_pages * 64 * static_cast<size_t>(hkv_l);
-        if (kv_i4) {
+        if (layer_is_i4(l)) {
           q.memcpy(S.kv_k4[static_cast<size_t>(l)] + d_elem / 2, S.kv_k4[static_cast<size_t>(l)] + s_elem / 2, n / 2);
           q.memcpy(S.kv_v4[static_cast<size_t>(l)] + d_elem / 2, S.kv_v4[static_cast<size_t>(l)] + s_elem / 2, n / 2);
           q.memcpy(S.kv_ks4[static_cast<size_t>(l)] + d_sc * 2, S.kv_ks4[static_cast<size_t>(l)] + s_sc * 2, sn * 2 * sizeof(uint32_t));
           q.memcpy(S.kv_vs4[static_cast<size_t>(l)] + d_sc * 2, S.kv_vs4[static_cast<size_t>(l)] + s_sc * 2, sn * 2 * sizeof(uint32_t));
-        } else if (kv_i8) {
+        } else if (layer_is_i8(l)) {
           q.memcpy(S.kv_k8[static_cast<size_t>(l)] + d_elem, S.kv_k8[static_cast<size_t>(l)] + s_elem, n);
           q.memcpy(S.kv_v8[static_cast<size_t>(l)] + d_elem, S.kv_v8[static_cast<size_t>(l)] + s_elem, n);
           q.memcpy(S.kv_ks[static_cast<size_t>(l)] + d_sc, S.kv_ks[static_cast<size_t>(l)] + s_sc, sn * sizeof(float));
@@ -884,9 +906,11 @@ struct EngineModel::Impl {
     tree_parents_.resize(static_cast<size_t>(num_slots));
     if (cfg.head_dim != 128) fail("the attention kernels are built for head_dim 128 (config has " + std::to_string(cfg.head_dim) + ")");
     if (cfg.heads % cfg.kv_heads) fail("num_attention_heads not a multiple of num_key_value_heads");
-    if (opts.kv != "bf16" && opts.kv != "int8" && opts.kv != "int4") fail("--kv must be bf16, int8, or int4 (got " + opts.kv + ")");
+    if (opts.kv != "bf16" && opts.kv != "int8" && opts.kv != "int4" && opts.kv != "int4-swa8")
+      fail("--kv must be bf16, int8, int4, or int4-swa8 (got " + opts.kv + ")");
     kv_i8 = opts.kv == "int8";
-    kv_i4 = opts.kv == "int4";
+    kv_swa_i8 = opts.kv == "int4-swa8";
+    kv_i4 = (opts.kv == "int4" || kv_swa_i8);
     {
       const bool kv_host_env = muse_kv_host_env_on(std::getenv("XEN_MUSE_KV_HOST"));
       const bool need_col = opts.force_col_split || kv_i8 || kv_i4 || num_slots > 1 || !opts.drafter_dir.empty() ||
@@ -995,8 +1019,8 @@ struct EngineModel::Impl {
           if (!rp) continue;
           const size_t n = rp * 64 * static_cast<size_t>(hkv_l) * static_cast<size_t>(cfg.head_dim);
           const size_t sn = rp * 64 * static_cast<size_t>(hkv_l);
-          if (kv_i4) b += n + sn * 4 * sizeof(uint32_t);
-          else if (kv_i8) b += 2 * n + 2 * sn * sizeof(float);
+          if (layer_is_i4(l)) b += n + sn * 4 * sizeof(uint32_t);
+          else if (layer_is_i8(l)) b += 2 * n + 2 * sn * sizeof(float);
           else b += 2 * n * sizeof(bf16);
         }
         if (kvqsa) b += static_cast<size_t>(kvqsa->n_global()) * MuseKvQsa::kRawRingBytesPerLayer;
@@ -1087,9 +1111,9 @@ struct EngineModel::Impl {
     const int hkv_stats = kv_heads_local();
     for (size_t l = 0; l < pg.size(); ++l) {
       const int64_t n = static_cast<int64_t>(pg[l]) * 64 * hkv_stats * cfg.head_dim;
-      if (kv_i4)
+      if (layer_is_i4(static_cast<int>(l)))
         stats.kv_bytes += (n + static_cast<int64_t>(pg[l]) * 64 * hkv_stats * 8 * 2) * C;
-      else if (kv_i8)
+      else if (layer_is_i8(static_cast<int>(l)))
         stats.kv_bytes += (n * 2 + static_cast<int64_t>(pg[l]) * 64 * hkv_stats * 4 * 2) * C;
       else
         stats.kv_bytes += n * 2 * 2 * C;
@@ -1185,6 +1209,7 @@ struct EngineModel::Impl {
     dp.cards = C;
     dp.kv_bytes = (kv_i8 || kv_i4) ? 1 : 2;
     dp.kv_v4 = kv_i4;
+    dp.kv_swa_i8 = kv_swa_i8;
     dp.seqs = num_slots;
     dp.force_col_split = !row_split;
     auto plan = arch->dense_plan(ck, dp);
@@ -1766,15 +1791,16 @@ struct EngineModel::Impl {
       S.kv_k.resize(static_cast<size_t>(cfg.layers));
       S.kv_v.resize(static_cast<size_t>(cfg.layers));
       if (kv_i4) {
-        S.kv_k4.resize(static_cast<size_t>(cfg.layers));
-        S.kv_v4.resize(static_cast<size_t>(cfg.layers));
-        S.kv_ks4.resize(static_cast<size_t>(cfg.layers));
-        S.kv_vs4.resize(static_cast<size_t>(cfg.layers));
-      } else if (kv_i8) {
-        S.kv_k8.resize(static_cast<size_t>(cfg.layers));
-        S.kv_v8.resize(static_cast<size_t>(cfg.layers));
-        S.kv_ks.resize(static_cast<size_t>(cfg.layers));
-        S.kv_vs.resize(static_cast<size_t>(cfg.layers));
+        S.kv_k4.assign(static_cast<size_t>(cfg.layers), nullptr);
+        S.kv_v4.assign(static_cast<size_t>(cfg.layers), nullptr);
+        S.kv_ks4.assign(static_cast<size_t>(cfg.layers), nullptr);
+        S.kv_vs4.assign(static_cast<size_t>(cfg.layers), nullptr);
+      }
+      if (kv_i8 || kv_swa_i8) {
+        S.kv_k8.assign(static_cast<size_t>(cfg.layers), nullptr);
+        S.kv_v8.assign(static_cast<size_t>(cfg.layers), nullptr);
+        S.kv_ks.assign(static_cast<size_t>(cfg.layers), nullptr);
+        S.kv_vs.assign(static_cast<size_t>(cfg.layers), nullptr);
       }
       for (int l = 0; l < cfg.layers; ++l) {
         const bool local = cfg.local[static_cast<size_t>(l)] != 0;
@@ -1786,13 +1812,13 @@ struct EngineModel::Impl {
         S.kv_pages[static_cast<size_t>(l)] = pages;
         const size_t n = static_cast<size_t>(pages) * 64 * hkv_l * cfg.head_dim;
         const bool hkv_host = (!local && kv_host_global);
-        if (kv_i4) {  // int4 KV: packed 4-bit K/V codes (64 B/head) + 2 packed (bf16 s, bf16 z) uint32 per (token, KV head)
+        if (layer_is_i4(l)) {  // int4 KV: packed 4-bit K/V codes (64 B/head) + 2 packed (bf16 s, bf16 z) uint32 per (token, KV head)
           S.kv_k4[static_cast<size_t>(l)] = alloc_kv<uint8_t>(c, n / 2, hkv_host);
           S.kv_v4[static_cast<size_t>(l)] = alloc_kv<uint8_t>(c, n / 2, hkv_host);
           const size_t sn = static_cast<size_t>(pages) * 64 * hkv_l;
           S.kv_ks4[static_cast<size_t>(l)] = alloc_kv<uint32_t>(c, sn * 2, hkv_host);
           S.kv_vs4[static_cast<size_t>(l)] = alloc_kv<uint32_t>(c, sn * 2, hkv_host);
-        } else if (kv_i8) {  // TP1 / TP2 weight split int8 KV: K and V int8 codes + one fp32 scale per (token, KV head)
+        } else if (layer_is_i8(l)) {  // TP1 / TP2 weight split int8 KV: K and V int8 codes + one fp32 scale per (token, KV head)
           S.kv_k8[static_cast<size_t>(l)] = alloc_kv<int8_t>(c, n, hkv_host);
           S.kv_v8[static_cast<size_t>(l)] = alloc_kv<int8_t>(c, n, hkv_host);
           const size_t sn = static_cast<size_t>(pages) * 64 * hkv_l;
@@ -1824,11 +1850,17 @@ struct EngineModel::Impl {
     const int D = cfg.hidden, QD = cfg.heads * cfg.head_dim, I = cfg.intermediate, V = cfg.vocab;
     const int QDl = row_split ? QD : QD / C, KVDl = kv_heads_local() * cfg.head_dim;
     const size_t R = row_split ? static_cast<size_t>((rows_max + 1) / 2) : static_cast<size_t>(rows_max);
+    if (opts.prefill_long_parts && C == 1) split_pf.resize(static_cast<size_t>(C));
     for (int c = 0; c < C; ++c) {
       const int Il = mlp_il[static_cast<size_t>(c)];
       CardState &S = cs[static_cast<size_t>(c)];
       S.res = alloc<bf16>(c, R * D);
       S.xn = alloc<bf16>(c, R * D);
+      if (!split_pf.empty()) {
+        auto &P = split_pf[static_cast<size_t>(c)];
+        P.res = alloc<bf16>(c, R * D);
+        P.xn = alloc<bf16>(c, R * D);
+      }
       S.q_b = alloc<bf16>(c, R * QDl);
       S.attn_b = alloc<bf16>(c, R * QDl);
       S.ffn_b = alloc<bf16>(c, R * Il);
@@ -1880,6 +1912,12 @@ struct EngineModel::Impl {
         S.qat_sa = alloc<float>(c, R * maxNg);
         S.qat_rs = alloc<bf16>(c, R * maxNgPad);
         if (qat_corr_fuse) S.qat_rs_in = alloc<bf16>(c, R * maxNgPad);
+        if (!split_pf.empty()) {
+          auto &P = split_pf[static_cast<size_t>(c)];
+          P.qat_aq = alloc<int8_t>(c, R * maxK);
+          P.qat_sa = alloc<float>(c, R * maxNg);
+          P.qat_rs = alloc<bf16>(c, R * maxNgPad);
+        }
       }
       if (mix_on) {
         const size_t maxK = static_cast<size_t>(std::max({D, QD, I}));
@@ -1890,6 +1928,8 @@ struct EngineModel::Impl {
         S.df_tn = alloc<bf16>(c, R * D);
         S.df_part = alloc<float>(c, R * D);
         S.df_ykv = alloc<float>(c, R * 2 * static_cast<size_t>(dflash->config().kv_heads) * 128);
+        if (!split_pf.empty())
+          split_pf[static_cast<size_t>(c)].features = alloc<bf16>(c, static_cast<size_t>(rows_max) * dflash->feat_cols());
       }
     }
     row_host.assign(static_cast<size_t>(head_rows) * V, 0.0f);
@@ -2175,6 +2215,12 @@ struct EngineModel::Impl {
     }
     return wave_layers_ok == 1;
   }
+  // TP1 uses the ordinary prefill kernel, never the TP4 wave path. Optional graft and KVQSA
+  // use the upstream whole-call path until their state can be preserved across TP1 parts.
+  bool tp1_parts_available() const {
+    return C == 1 && opts.prefill_long_parts && !split_pf.empty() && !graft && !kvqsa;
+  }
+
   // XEN_MUSE_PARTS: split calls are available (the wave path's static requirements).
   bool parts_available() {
     return part_env && C == 4 && !row_split && lane_n > 0 && wave_n > 0 && qat_on && qat_onednn && !mix_on && !debug && !prof && !cap_on &&
@@ -2271,6 +2317,8 @@ struct EngineModel::Impl {
     const uint64_t *seg_trees = nullptr;  // [n_segs] (when multi_slot && is_tree)
     const int32_t *row_rope_pos = nullptr;  // [n_segs * seg_m] (when multi_slot && is_tree)
     const std::vector<ImageEmbedSpan> *img_spans = nullptr;  // host bf16 image embeddings injected into S.res after embed_norm
+    int layer_begin = 0, layer_end = -1;  // [begin, end); -1 = the last layer
+    PrefillCall *part = nullptr;          // split prompt's saved fused-QAT readiness and private draft features
   };
 
   // Run one forward pass: either a single-slot prefill / --slots 1 step (multi_slot=false) or a batched multi-slot
@@ -2289,6 +2337,10 @@ struct EngineModel::Impl {
       fail("run: invalid split call part " + std::to_string(pl0) + ".." + std::to_string(pl1));
     PartSwap pswap(*this, parted);
     const int rows = sp.n_segs * sp.seg_m;
+    const int layer_end = sp.layer_end < 0 ? cfg.layers : sp.layer_end;
+    if (sp.layer_begin < 0 || sp.layer_begin >= layer_end || layer_end > cfg.layers) fail("run: invalid layer part");
+    const bool final_part = layer_end == cfg.layers;
+    if (!final_part && !sp.part) fail("run: partial layers require a pending prefill");
     if (rows < 1 || rows > rows_max) fail("run: rows " + std::to_string(rows) + " outside 1.." + std::to_string(rows_max));
     if (sp.multi_slot && (sp.n_segs < 1 || sp.n_segs > (step_rows > 16 ? 16 : 8) || sp.seg_m < 1 || sp.seg_m > 16 || rows > step_rows))
       fail("run: invalid multi_slot shape " + std::to_string(sp.n_segs) + "x" + std::to_string(sp.seg_m));
@@ -2403,7 +2455,7 @@ struct EngineModel::Impl {
       return sp.decode_head && S.rows_c > 0 && S.rows_c == rows && qat_head && qat_onednn && S.head4.corr != nullptr && !S.head_m.valid() &&
              S.qat_aq != nullptr && S.qat_sa != nullptr && S.qat_rs != nullptr;
     };
-    std::array<bool, 4> qat_ready_qkvg = {false, false, false, false};
+    std::array<bool, 4> qat_ready_qkvg = sp.part ? sp.part->qat_ready : std::array<bool, 4>{};
     std::array<bool, 4> qat_ready_head = {false, false, false, false};
     const int ng_pad_D = ((D / 256) + 15) & ~15;
 
@@ -2456,7 +2508,7 @@ struct EngineModel::Impl {
       const bool rs_x = rs_on && C == 4 && D % 512 == 0 && !fab.host_staged();
       // XEN_MUSE_PF_BF16=1: the lanes' GEMMs write bf16 (the same buffers, half used): half the traffic of every output and of its reader
       static const bool b16_on = env_on("XEN_MUSE_PF_BF16");
-      const bool b16 = b16_on && rs_x && kv_i4;
+      const bool b16 = b16_on && rs_x && kv_i4 && !kv_swa_i8;
       auto wgemm = [&](sycl::queue &q, int c, int r0, int m, const QatMat &w, float *base, int ld) {
         if (b16)
           kernels::onednn_qat_g256_gemm_b16(q, gemm_rows(m, r0), w.n, w.k, aqp(c, r0), sap(c, r0), rsp(c, r0), w.w, w.s, w.corr,
@@ -2576,14 +2628,15 @@ struct EngineModel::Impl {
               const int spg = S.slot_pages[static_cast<size_t>(l)];
               const int sid = sp.slot0;
               const int32_t *posw = lx[static_cast<size_t>(c)].pos + i;
-              if (kv_i4)
+              const bool lay_i4 = layer_is_i4(l), lay_i8 = layer_is_i8(l);
+              if (lay_i4)
                 b16 ? gpu::qk_prep_i4(q, q_b16, q_b16 + QDl, q_b16 + QDl + KVDl, qb, S.kv_k4[static_cast<size_t>(l)], S.kv_v4[static_cast<size_t>(l)], S.kv_ks4[static_cast<size_t>(l)],
                                 S.kv_vs4[static_cast<size_t>(l)], m, pos0_single + r0, S.inv_freq, Hl, KVHl, HD, cfg.qk_scale, cfg.rms_eps, local,
                                 S.ring_pages[static_cast<size_t>(l)], posw, nullptr, QKVGl_w, QKVGl_w, QKVGl_w, sid, spg, nullptr, nullptr, nullptr)
                     : gpu::qk_prep_i4(q, q_ptr, k_ptr, v_ptr, qb, S.kv_k4[static_cast<size_t>(l)], S.kv_v4[static_cast<size_t>(l)], S.kv_ks4[static_cast<size_t>(l)],
                                 S.kv_vs4[static_cast<size_t>(l)], m, pos0_single + r0, S.inv_freq, Hl, KVHl, HD, cfg.qk_scale, cfg.rms_eps, local,
                                 S.ring_pages[static_cast<size_t>(l)], posw, nullptr, QKVGl_w, QKVGl_w, QKVGl_w, sid, spg, nullptr, nullptr, nullptr);
-              else if (kv_i8)
+              else if (lay_i8)
                 gpu::qk_prep_i8(q, q_ptr, k_ptr, v_ptr, qb, S.kv_k8[static_cast<size_t>(l)], S.kv_v8[static_cast<size_t>(l)], S.kv_ks[static_cast<size_t>(l)],
                                 S.kv_vs[static_cast<size_t>(l)], m, pos0_single + r0, S.inv_freq, Hl, KVHl, HD, cfg.qk_scale, cfg.rms_eps, local,
                                 S.ring_pages[static_cast<size_t>(l)], posw, nullptr, QKVGl_w, QKVGl_w, QKVGl_w, sid, spg, nullptr, nullptr, nullptr);
@@ -2593,14 +2646,14 @@ struct EngineModel::Impl {
                              QKVGl_w, sid, spg, nullptr, nullptr, nullptr);
               kernels::GqaShape as;
               as.hidden = D; as.q_heads = Hl; as.kv_heads = KVHl; as.cards = 1; as.card = 0; as.eps = cfg.rms_eps;
-              as.kv = kv_i4 ? kernels::QsaKv::i4 : kv_i8 ? kernels::QsaKv::i8 : kernels::QsaKv::bf16;
+              as.kv = lay_i4 ? kernels::QsaKv::i4 : lay_i8 ? kernels::QsaKv::i8 : kernels::QsaKv::bf16;
               as.head_dim = HD; as.gate = false; as.qk_norm = true; as.norm_plus1 = false; as.rot = local ? HD : 0;
               as.window = local ? static_cast<int>(cfg.sliding_window) : 0;
               kernels::GqaCache gc;
-              if (kv_i4) {
+              if (lay_i4) {
                 gc.k = S.kv_k4[static_cast<size_t>(l)]; gc.v = S.kv_v4[static_cast<size_t>(l)];
                 gc.ks = reinterpret_cast<float *>(S.kv_ks4[static_cast<size_t>(l)]); gc.vs = reinterpret_cast<float *>(S.kv_vs4[static_cast<size_t>(l)]);
-              } else if (kv_i8) {
+              } else if (lay_i8) {
                 gc.k = reinterpret_cast<uint8_t *>(S.kv_k8[static_cast<size_t>(l)]); gc.v = reinterpret_cast<uint8_t *>(S.kv_v8[static_cast<size_t>(l)]);
                 gc.ks = S.kv_ks[static_cast<size_t>(l)]; gc.vs = S.kv_vs[static_cast<size_t>(l)];
               } else {
@@ -2613,7 +2666,7 @@ struct EngineModel::Impl {
               gc.slot_pages = 0;
               kernels::gqa_attn_fa_muse(q, as, m, gc, posw, reinterpret_cast<const kernels::gqa_bf16 *>(qb), reinterpret_cast<kernels::gqa_bf16 *>(ab), local,
                                         nullptr, nullptr, 0, nullptr, nullptr);
-              if (kv_i4)
+              if (lay_i4)
                 b16 ? gpu::gate_apply_unrot128_strided_qat_prequant(q, ab, q_b16 + QDl + 2 * KVDl, m, QDl, QKVGl_w, aqp(c, r0), sap(c, r0), rsp(c, r0))
                     : gpu::gate_apply_unrot128_strided_qat_prequant(q, ab, q_ptr + QDl + 2 * KVDl, m, QDl, QKVGl_w, aqp(c, r0), sap(c, r0), rsp(c, r0));
               else
@@ -2673,7 +2726,8 @@ struct EngineModel::Impl {
       if (dflash && sp.feat_mode != 0 && l > 0 && feat_of[static_cast<size_t>(l - 1)] >= 0) {
         const int fi = feat_of[static_cast<size_t>(l - 1)];
         for (int c = 0; c < C; ++c) {
-          bf16 *fd = sp.feat_mode == 1 ? dflash->prefill_features(c) : dflash->step_features(c);
+          bf16 *fd = sp.part ? split_pf[static_cast<size_t>(c)].features :
+                   (sp.feat_mode == 1 ? dflash->prefill_features(c) : dflash->step_features(c));
           dflash->capture(c, fab.compute(static_cast<size_t>(c)), fi, cs[static_cast<size_t>(c)].res, cs[static_cast<size_t>(c)].rows_c, fd);
         }
       }
@@ -2757,12 +2811,12 @@ struct EngineModel::Impl {
         const float *k_ptr = fused_qkvg ? (S.qkvg_f + QDl) : S.k_f;
         const float *v_ptr = fused_qkvg ? (S.qkvg_f + QDl + KVDl) : S.v_f;
         const int ld_qkv = fused_qkvg ? QKVGl : 0;
-        if (kv_i4)
+        if (layer_is_i4(l))
           gpu::qk_prep_i4(q, q_ptr, k_ptr, v_ptr, S.q_b, S.kv_k4[static_cast<size_t>(l)], S.kv_v4[static_cast<size_t>(l)],
                           S.kv_ks4[static_cast<size_t>(l)], S.kv_vs4[static_cast<size_t>(l)], cnt, pos0_single + S.row0, S.inv_freq, Hl, KVHl, HD,
                           cfg.qk_scale, cfg.rms_eps, local, S.ring_pages[static_cast<size_t>(l)], S.pos_word_d, td,
                           ld_qkv, ld_qkv, ld_qkv, sid, spg, r_slots, r_pos, r_rope);
-        else if (kv_i8)
+        else if (layer_is_i8(l))
           gpu::qk_prep_i8(q, q_ptr, k_ptr, v_ptr, S.q_b, S.kv_k8[static_cast<size_t>(l)], S.kv_v8[static_cast<size_t>(l)],
                           S.kv_ks[static_cast<size_t>(l)], S.kv_vs[static_cast<size_t>(l)], cnt, pos0_single + S.row0, S.inv_freq, Hl, KVHl, HD,
                           cfg.qk_scale, cfg.rms_eps, local, S.ring_pages[static_cast<size_t>(l)], S.pos_word_d, td,
@@ -2786,7 +2840,8 @@ struct EngineModel::Impl {
           as.cards = 1;
           as.card = 0;
           as.eps = cfg.rms_eps;
-          as.kv = kv_i4 ? kernels::QsaKv::i4 : kv_i8 ? kernels::QsaKv::i8 : kernels::QsaKv::bf16;
+          const bool lay_i4 = layer_is_i4(l), lay_i8 = layer_is_i8(l);
+          as.kv = lay_i4 ? kernels::QsaKv::i4 : lay_i8 ? kernels::QsaKv::i8 : kernels::QsaKv::bf16;
           as.head_dim = HD;
           as.gate = false;
           as.qk_norm = true;
@@ -2794,12 +2849,12 @@ struct EngineModel::Impl {
           as.rot = local ? HD : 0;
           as.window = local ? static_cast<int>(cfg.sliding_window) : 0;
           kernels::GqaCache gc;
-          if (kv_i4) {
+          if (lay_i4) {
             gc.k = S.kv_k4[static_cast<size_t>(l)];
             gc.v = S.kv_v4[static_cast<size_t>(l)];
             gc.ks = reinterpret_cast<float *>(S.kv_ks4[static_cast<size_t>(l)]);
             gc.vs = reinterpret_cast<float *>(S.kv_vs4[static_cast<size_t>(l)]);
-          } else if (kv_i8) {
+          } else if (lay_i8) {
             gc.k = reinterpret_cast<uint8_t *>(S.kv_k8[static_cast<size_t>(l)]);
             gc.v = reinterpret_cast<uint8_t *>(S.kv_v8[static_cast<size_t>(l)]);
             gc.ks = S.kv_ks[static_cast<size_t>(l)];
@@ -2869,7 +2924,7 @@ struct EngineModel::Impl {
         const bool fused_qkvg = can_qat_qkvg(c, l);
         const bool fused_gate_q = fused_qkvg && w.o4.corr != nullptr && !w.o_m.valid() && !debug && S.qat_aq != nullptr && S.qat_sa != nullptr && S.qat_rs != nullptr;
         if (fused_gate_q) {
-          if (kv_i4)
+          if (layer_is_i4(l))
             gpu::gate_apply_unrot128_strided_qat_prequant(q, S.attn_b, S.qkvg_f + QDl + 2 * KVDl, cnt, QDl, QKVGl,
                                                           S.qat_aq, S.qat_sa, S.qat_rs);
           else
@@ -2877,7 +2932,7 @@ struct EngineModel::Impl {
                                                  S.qat_aq, S.qat_sa, S.qat_rs);
           if (!lane_here) gemm(c, w.o, &w.o4, &w.o_m, S.attn_b, S.o_f, cnt, D);
         } else {
-          if (kv_i4)
+          if (layer_is_i4(l))
             gpu::gate_apply_unrot128_strided(q, S.attn_b, fused_qkvg ? (S.qkvg_f + QDl + 2 * KVDl) : S.gate_f,
                                              cnt, QDl, fused_qkvg ? QKVGl : QDl);
           else if (fused_qkvg)
@@ -3074,6 +3129,10 @@ struct EngineModel::Impl {
         if (do_p) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.post_ms += ms(t0, t1); t0 = t1; }
       }
     }
+    if (!final_part) {
+      sp.part->qat_ready = qat_ready_qkvg;
+      return;
+    }
     if (l_hi == cfg.layers) {
     if (!fuse_norm) {
       for (int c = 0; c < C; ++c) {
@@ -3186,7 +3245,12 @@ struct EngineModel::Impl {
       }
       if (!replayed) submit_body(false, 0, cfg.layers);
     } else {
-      submit_body(false, 0, cfg.layers);
+      submit_body(false, sp.layer_begin, layer_end);
+    }
+    if (!final_part) {
+      // The scheduler times each part and can immediately run another slot's decode.
+      for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait();
+      return;
     }
     if (part_more) return;  // a split call's part before the last: its rows stay in the part buffers, no head yet
     if (sp.decode_head) {
@@ -3270,6 +3334,90 @@ struct EngineModel::Impl {
     logits_on_device = false;
     verify_logits_in_gu = false;
   }
+
+  PrefillCall make_prefill(int slot, const int32_t *tokens, int n) {
+    if (slot < 0 || slot >= num_slots) fail("prefill: slot " + std::to_string(slot) + " outside 0.." + std::to_string(num_slots - 1));
+    if (n < 1 || n > rows_max || !tokens) fail("prefill rows " + std::to_string(n) + " outside 1.." + std::to_string(rows_max));
+    PrefillCall call;
+    call.slot = slot;
+    call.pos0 = pos[static_cast<size_t>(slot)];
+    check_context(call.pos0, n, max_ctx);
+    const int64_t V = cfg.vocab;
+    const int64_t vcap = vision_store ? vision_store->capacity_rows() : 0;
+    call.tokens.assign(tokens, tokens + n);
+    for (int i = 0; i < n; ++i) {
+      const int64_t t = call.tokens[static_cast<size_t>(i)];
+      if (t < 0 || t >= V + vcap) fail("token id out of range: " + std::to_string(t));
+      if (t >= V) {
+        const uint16_t *ptr = vision_store->row_ptr(t - V);
+        call.tokens[static_cast<size_t>(i)] = 0;
+        if (!call.images.empty() && call.images.back().row0 + call.images.back().len == i &&
+            call.images.back().data + static_cast<size_t>(call.images.back().len) * cfg.hidden == ptr)
+          call.images.back().len += 1;
+        else
+          call.images.push_back(ImageEmbedSpan{i, 1, ptr});
+      }
+    }
+    return call;
+  }
+
+  void swap_prefill_scratch() {
+    for (int c = 0; c < C; ++c) {
+      auto &S = cs[static_cast<size_t>(c)];
+      auto &P = split_pf[static_cast<size_t>(c)];
+      std::swap(S.res, P.res);
+      std::swap(S.xn, P.xn);
+      std::swap(S.qat_aq, P.qat_aq);
+      std::swap(S.qat_sa, P.qat_sa);
+      std::swap(S.qat_rs, P.qat_rs);
+    }
+  }
+
+  void drain_prefill() noexcept {
+    for (int c = 0; c < C; ++c) {
+      try { fab.compute(static_cast<size_t>(c)).wait(); } catch (...) {}
+    }
+  }
+
+  bool advance_prefill(PrefillCall &call, int layers) {
+    const int n = static_cast<int>(call.tokens.size());
+    if (pos[static_cast<size_t>(call.slot)] != call.pos0) fail("pending prefill slot advanced by another call");
+    RunSpec sp;
+    sp.n_segs = 1;
+    sp.seg_m = n;
+    sp.feat_mode = dflash ? 1 : 0;
+    sp.slot0 = call.slot;
+    sp.tokens = call.tokens.data();
+    sp.img_spans = call.images.empty() ? nullptr : &call.images;
+    sp.layer_begin = call.layer;
+    sp.layer_end = call.layer + std::min(std::max(1, layers), cfg.layers - call.layer);
+    sp.part = &call;
+    swap_prefill_scratch();
+    try {
+      run(sp);
+    } catch (...) {
+      drain_prefill();
+      swap_prefill_scratch();
+      throw;
+    }
+    swap_prefill_scratch();
+    call.layer = sp.layer_end;
+    if (call.layer < cfg.layers) return false;
+
+    if (dflash) {
+      // Copy the saved taps back only at completion. Even a long copy-lookup verify on another slot
+      // can use the normal prefill_features buffer between parts without erasing this prompt's taps.
+      for (int c = 0; c < C; ++c) {
+        auto &q = fab.compute(static_cast<size_t>(c));
+        auto &P = split_pf[static_cast<size_t>(c)];
+        q.memcpy(dflash->prefill_features(c), P.features, static_cast<size_t>(n) * dflash->feat_cols() * sizeof(bf16));
+        // The capture tool reads the head input from the ordinary scratch after prefill returns.
+        if (cap_on) q.memcpy(cs[static_cast<size_t>(c)].xn, P.xn, static_cast<size_t>(n) * cfg.hidden * sizeof(bf16));
+      }
+      for (int c = 0; c < C; ++c) fab.compute(static_cast<size_t>(c)).wait();
+    }
+    return true;
+  }
 };
 
 int step_rows_env() {
@@ -3316,6 +3464,7 @@ int64_t EngineModel::kv_fill_tokens() const {
   return n;
 }
 void EngineModel::kv_release(int slot) {
+  if ((impl_->pending_prefill && impl_->pending_prefill->slot == slot) || (impl_->part.active && impl_->part.slot == slot)) prefill_abort();
   if (slot >= 0 && slot < impl_->num_slots) {
     impl_->pos[static_cast<size_t>(slot)] = 0;
     if (impl_->graft) impl_->graft->reset_slot(slot);
@@ -3336,6 +3485,7 @@ int64_t EngineModel::kv_ahead(int depth) const {
 
 void EngineModel::begin(int slot) {
   if (slot < 0 || slot >= impl_->num_slots) fail("begin: slot " + std::to_string(slot) + " outside 0.." + std::to_string(impl_->num_slots - 1));
+  if ((impl_->pending_prefill && impl_->pending_prefill->slot == slot) || (impl_->part.active && impl_->part.slot == slot)) prefill_abort();
   impl_->pos[static_cast<size_t>(slot)] = 0;
   impl_->tree_parents_[static_cast<size_t>(slot)].clear();
   if (impl_->graft) impl_->graft->reset_slot(slot);
@@ -3475,6 +3625,7 @@ void EngineModel::set_engram_graft(engram_graft::GraftLayer *graft) {
 }
 
 void EngineModel::prefill(int slot, const int32_t *tokens, int n, int32_t next) {
+  if (impl_->pending_prefill || impl_->part.active) fail("prefill while a split prompt is pending");
   (void)next;
   if (slot < 0 || slot >= impl_->num_slots) fail("prefill: slot " + std::to_string(slot) + " outside 0.." + std::to_string(impl_->num_slots - 1));
   if (n < 1 || n > impl_->rows_max) fail("prefill rows " + std::to_string(n) + " outside 1.." + std::to_string(impl_->rows_max));
@@ -3555,12 +3706,17 @@ void EngineModel::prefill_post(int slot, int n, int64_t p0, const std::chrono::s
 }
 
 // ---- split calls (XEN_MUSE_PARTS=1; core::StepModel::prefill_begin / prefill_advance, the qwen38 4-card scheme)
-int EngineModel::prefill_layers() const { return impl_->parts_available() ? impl_->cfg.layers : 0; }
-bool EngineModel::prefill_long_parts() const { return impl_->parts_available(); }
+int EngineModel::prefill_layers() const { return prefill_long_parts() ? impl_->cfg.layers : 0; }
+bool EngineModel::prefill_long_parts() const { return impl_->tp1_parts_available() || impl_->parts_available(); }
 
 void EngineModel::prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) {
   Impl &m = *impl_;
-  if (m.part.active) fail("prefill_begin while a split prefill call is pending");
+  if (m.pending_prefill || m.part.active) fail("prefill_begin while a split prefill call is pending");
+  if (m.tp1_parts_available()) {
+    m.pending_prefill = m.make_prefill(slot, tokens, n);
+    return;
+  }
+  if (!m.parts_available()) fail("prefill_begin: split prefill unavailable");
   if (slot < 0 || slot >= m.num_slots) fail("prefill_begin: slot " + std::to_string(slot) + " outside 0.." + std::to_string(m.num_slots - 1));
   if (n < 1 || n > m.rows_max || !tokens) fail("prefill_begin rows " + std::to_string(n) + " outside 1.." + std::to_string(m.rows_max));
   const int64_t V = m.cfg.vocab;
@@ -3594,6 +3750,18 @@ void EngineModel::prefill_begin(int slot, const int32_t *tokens, int n, int32_t 
 
 bool EngineModel::prefill_advance(int layers) {
   Impl &m = *impl_;
+  if (m.pending_prefill) {
+    try {
+      auto &call = *m.pending_prefill;
+      if (!m.advance_prefill(call, layers)) return false;
+      prefill_post(call.slot, static_cast<int>(call.tokens.size()), call.pos0, nullptr, std::chrono::steady_clock::now());
+      m.pending_prefill.reset();
+      return true;
+    } catch (...) {
+      prefill_abort();
+      throw;
+    }
+  }
   if (!m.part.active) fail("prefill_advance without a pending split prefill call");
   if (m.part.whole) {
     m.part.active = false;
@@ -3631,6 +3799,10 @@ bool EngineModel::prefill_advance(int layers) {
 
 void EngineModel::prefill_abort() {
   Impl &m = *impl_;
+  if (m.pending_prefill) {
+    m.drain_prefill();
+    m.pending_prefill.reset();
+  }
   if (!m.part.active) return;
   for (int c = 0; c < m.C; ++c) {
     try { m.fab.compute(static_cast<size_t>(c)).wait(); } catch (...) {}
@@ -3654,6 +3826,7 @@ void EngineModel::step(const std::vector<int> &slots, const int32_t *tokens) {
   for (int k = 0; k < N; ++k) {
     const int s = slots[static_cast<size_t>(k)];
     if (s < 0 || s >= impl_->num_slots) fail("step: slot " + std::to_string(s) + " out of range");
+    if ((impl_->pending_prefill && impl_->pending_prefill->slot == s) || (impl_->part.active && impl_->part.slot == s)) fail("step on a partially prefilled slot");
     if (seen & (1u << s)) fail("step: duplicate slot " + std::to_string(s));
     seen |= (1u << s);
     if (tokens[k] < 0 || tokens[k] >= impl_->cfg.vocab) fail("token id out of range: " + std::to_string(tokens[k]));
@@ -3748,6 +3921,7 @@ void EngineModel::verify(const std::vector<SpecSeg> &segs) {
   for (int k = 0; k < N; ++k) {
     const SpecSeg &g = segs[static_cast<size_t>(k)];
     if (g.slot < 0 || g.slot >= impl_->num_slots) fail("verify: slot " + std::to_string(g.slot) + " out of range");
+    if ((impl_->pending_prefill && impl_->pending_prefill->slot == g.slot) || (impl_->part.active && impl_->part.slot == g.slot)) fail("verify on a partially prefilled slot");
     if (seen & (1u << g.slot)) fail("verify: duplicate slot " + std::to_string(g.slot));
     seen |= (1u << g.slot);
     if (g.rows != sr || !g.tokens) fail("verify: segments must have equal rows and non-null tokens");
@@ -3922,7 +4096,7 @@ std::vector<std::vector<int32_t>> EngineModel::accept(const std::vector<SpecAcce
           for (int r = 0; r < x.n; ++r) ph[r] = static_cast<int32_t>(x.path[r]);
           qc.memcpy(pd, ph, static_cast<size_t>(x.n) * sizeof(int32_t));
           static const bool one_launch = [] { const char *e = std::getenv("XEN_MUSE_COMPACT1"); return !e || std::string(e) != "0"; }();
-          if (impl_->kv_i4 && impl_->cfg.head_dim == 128 && one_launch) {
+          if (impl_->kv_i4 && !impl_->kv_swa_i8 && impl_->cfg.head_dim == 128 && one_launch) {
             auto &tab = impl_->compact_tab[static_cast<size_t>(c)];
             if (!tab) {
               const size_t NL = static_cast<size_t>(impl_->cfg.layers);
@@ -3936,11 +4110,11 @@ std::vector<std::vector<int32_t>> EngineModel::accept(const std::vector<SpecAcce
           } else
           for (int l = 0; l < impl_->cfg.layers; ++l) {
             const int spg = S.slot_pages[static_cast<size_t>(l)];
-            if (impl_->kv_i4)
+            if (impl_->layer_is_i4(l))
               gpu::kv_compact_i4(qc, S.kv_k4[static_cast<size_t>(l)], S.kv_v4[static_cast<size_t>(l)],
                                  S.kv_ks4[static_cast<size_t>(l)], S.kv_vs4[static_cast<size_t>(l)],
                                  KVHl, impl_->cfg.head_dim, S.ring_pages[static_cast<size_t>(l)], p0, pd, x.n, slot, spg);
-            else if (impl_->kv_i8)
+            else if (impl_->layer_is_i8(l))
               gpu::kv_compact_i8(qc, S.kv_k8[static_cast<size_t>(l)], S.kv_v8[static_cast<size_t>(l)],
                                  S.kv_ks[static_cast<size_t>(l)], S.kv_vs[static_cast<size_t>(l)],
                                  KVHl, impl_->cfg.head_dim, S.ring_pages[static_cast<size_t>(l)], p0, pd, x.n, slot, spg);

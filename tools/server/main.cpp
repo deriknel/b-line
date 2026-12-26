@@ -42,6 +42,7 @@
 #include "xenithium/util/cards.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/host_mem.hpp"
+#include "xenithium/util/page_cache.hpp"
 #include "xenithium/util/json.hpp"
 #include "xenithium/util/tls.hpp"
 #include "xenithium/util/wsl.hpp"
@@ -367,6 +368,29 @@ int server_main(int argc, char **argv) {
     } catch (const serve::OptionError &e) {
       std::fprintf(stderr, "%s\n", e.what());
       return 2;
+    }
+    if (o.release_weight_page_cache != 0) {
+      xenithium::util::PageCacheReleaseOptions pco;
+      if (!o.ple_dir.empty()) pco.exclude_paths.push_back(o.ple_dir);
+      if (!o.engram_tables.empty()) pco.exclude_paths.push_back(o.engram_tables);
+      if (!o.kv_spill_dir.empty()) pco.exclude_paths.push_back(o.kv_spill_dir);
+      pco.skip_mmap_backed = true;
+      pco.skip_open_fds = true;
+      auto st = xenithium::util::release_model_dir_weight_page_cache(o.model_dir, pco);
+      if (!o.drafter_model.empty() && o.drafter_model != o.model_dir) {
+        const auto dst = xenithium::util::release_model_dir_weight_page_cache(o.drafter_model, pco);
+        st.files_attempted += dst.files_attempted;
+        st.files_released += dst.files_released;
+        st.files_skipped_mmap += dst.files_skipped_mmap;
+        st.files_skipped_open_fd += dst.files_skipped_open_fd;
+        st.files_skipped_excluded += dst.files_skipped_excluded;
+        st.files_skipped_other += dst.files_skipped_other;
+        st.bytes_released += dst.bytes_released;
+      }
+      std::fprintf(stderr,
+                   "server: released OS weight page cache (%zu files, %.2f GiB; skipped mmap=%zu open=%zu excl=%zu)\n",
+                   st.files_released, static_cast<double>(st.bytes_released) / 1073741824.0,
+                   st.files_skipped_mmap, st.files_skipped_open_fd, st.files_skipped_excluded);
     }
     vocab = backend->vocab();
     if (auto remote = backend->make_engine(info, eos)) {  // an engine that is not a StepModel (DeepSeek-V4.1: its engine process over loopback)

@@ -175,6 +175,8 @@ const char *brief_of(std::string_view key) {
        "`bf16`  full precision\n"
        "`int8-v4`  keys int8, values int4: about a quarter less memory than int8 (qwen38 and the 27B)\n"
        "`int8-v4h`  int8-v4 with each 32-dim block of a value rotated (Hadamard) before its int4 codes: the same memory, closer to bf16 (the 27B only)\n"
+       "`int4`  4-bit KV cache (muse, hy41, nemotron_h)\n"
+       "`int4-swa8`  mixed-precision hybrid KV: sliding-window layers at int8 (or native lossless bf16 on hy41) + global layers at int4 (muse and hy41)\n"
        "\n"
        "Gives (int8): + KV pool: twice the tokens of bf16.\n"
        "Takes (int8): - nothing noticeable: the quality change is within run-to-run noise.\n"
@@ -357,6 +359,23 @@ const char *brief_of(std::string_view key) {
        "Gives: + decode speed at one stream.\n"
        "Takes: - nothing.\n"
        "Output: the same."},
+      {"XEN_DRAFTER_ADAPTIVE_CUT",
+       "Hy4.1 DFly2.1 / DBlaze confidence-guided adaptive verification: dynamically trims verify length once cumulative confidence `prod(conf_probs)` falls below this threshold, skipping low-yield MoE verify rows on high-entropy turns.\n"
+       "\n"
+       "`0`  off (the default)\n"
+       "\n"
+       "Gives: + decode speed on high-entropy turns.\n"
+       "Takes: - nothing.\n"
+       "Output: identical (exact rejection sampling)."},
+      {"XEN_HY41_SPARSE_VERIFY_REUSE",
+       "Hy4.1 long-context speculative verify optimization: runs the compressed sparse indexer once for the anchor token of a single-slot verify block (`M=2..16`), unions with the guaranteed local causal tail window, and reuses the historical top-K list across remaining verify rows.\n"
+       "\n"
+       "`0`  off (the default)\n"
+       "`1`  reuse sparse indexer across verify rows\n"
+       "\n"
+       "Gives (1): + long-context speculative decode speed.\n"
+       "Takes (1): - small approximate change to historical block picks on draft rows `1..M-1`.\n"
+       "Output: strictly causal (zero future leak)."},
       {"XEN_DRAFTER_TREE",
        "With a block drafter: guess a small tree of alternatives (up to this many guesses) instead of one line, and keep the longest branch the model agrees with. Greedy and sampled requests.\n"
        "\n"
@@ -1109,6 +1128,15 @@ const char *brief_of(std::string_view key) {
        "Gives: + time to first token of the first real request.\n"
        "Takes: - the server is ready a moment later. Leaves no trace in the stats.\n"
        "KV context (qwen35 / llama / flint): without it the auto pool keeps 1.5 GiB more per card free for the kernels' first use, so it holds fewer tokens."},
+      {"XEN_RELEASE_WEIGHT_PAGE_CACHE",
+       "After GPU-resident weight shards finish uploading to VRAM, advise Linux (`posix_fadvise POSIX_FADV_DONTNEED`) to release their duplicate clean OS page-cache pages, while keeping mmap-backed and open-fd runtime tables (Engram, PLE, cold offload) hot in RAM.\n"
+       "\n"
+       "`0`  off (the default)\n"
+       "`1`  release clean shard page cache after load\n"
+       "\n"
+       "Gives (1): + free host RAM on 64 GB machines running large models.\n"
+       "Takes (1): - restarting the same model reads weights from NVMe again.\n"
+       "Output: identical."},
       {"XEN_LOG_INTERVAL",
        "Seconds between the server's status lines in the log while it is busy: step time, prefill speed, KV pool, prefix cache, host RAM.\n"
        "\n"
@@ -1144,6 +1172,40 @@ const char *brief_of(std::string_view key) {
        "\n"
        "Gives (more): + time to first token when images repeat across requests.\n"
        "Takes (more): - VRAM: each takes ~5 MiB (qwen38) or ~10 MiB (27B) per card at the default size."},
+      {"XEN_HY41_PF_PCIE_STREAM",
+       "Hy4.1 hybrid VRAM+RAM prefill (cold_ram > 0, discrete GPUs only): streams cold experts over PCIe via Battlemage BCS copy engines into a VRAM ping-pong slab for GPU XMX/ESIMD prefill. Decode stays on CPU AVX2.\n"
+       "\n"
+       "`empty`  auto: on for discrete TP=1 when cold_ram > 0, off for TP>1 (the default)\n"
+       "`0`  off\n"
+       "`1`  on (auto-off when pure VRAM or on integrated GPUs)\n"
+       "\n"
+       "Gives (1): + 2x-4x hybrid prefill speed.\n"
+       "Takes (1): - ~96 MiB VRAM/card at default 32 MiB slab when cold_ram > 0 (0 B when pure VRAM)."},
+      {"XEN_HY41_PF_STREAM_MIN_ROWS",
+       "With XEN_HY41_PF_PCIE_STREAM active: minimum prefill batch rows before switching cold experts from CPU AVX2 to BCS PCIe streaming. Default `1024`."},
+      {"XEN_HY41_PF_STREAM_SLAB_MB",
+       "With XEN_HY41_PF_PCIE_STREAM active: per-slab VRAM size in MiB (`8`..`64`, default `32`; 3 slabs = 96 MiB when cold_ram > 0)."},
+      {"XEN_LING33_PF_PCIE_STREAM",
+       "Ling-3.3 hybrid VRAM+RAM prefill (cold_ram > 0, discrete GPUs only): streams SOA-16 cold experts over PCIe via Battlemage BCS copy engines into a 2-slab VRAM ping-pong buffer (zero repack).\n"
+       "\n"
+       "`0`  off (the default)\n"
+       "`1`  on (auto-off when pure VRAM or on integrated GPUs)\n"
+       "\n"
+       "Gives (1): + 5x-12x hybrid prefill speed.\n"
+       "Takes (1): - ~48 MiB VRAM/card when cold_ram > 0 (0 B when pure VRAM)."},
+      {"XEN_LING33_PF_STREAM_MIN_ROWS",
+       "With XEN_LING33_PF_PCIE_STREAM=1: minimum prefill chunk rows before switching cold experts to BCS PCIe streaming. Default `16`."},
+      {"XEN_LING33_PF_STREAM_SLAB_MB",
+       "With XEN_LING33_PF_PCIE_STREAM=1: per-slab VRAM size in MiB (`16`..`64`, default `24`; 2 slabs = 48 MiB when cold_ram > 0)."},
+      {"XEN_VISION_EMB_CACHE_MB",
+       "Muse, NemoChonk, Inkling 2 and Hy4.1 with image input: host RAM in MiB for the encoder's output of recent images. An image a chat sends again on its next turn is then not encoded again.\n"
+       "\n"
+       "`128`  the default\n"
+       "`0`  off\n"
+       "\n"
+       "Gives (more): + time to first token in chats with many images.\n"
+       "Takes (more): - host RAM, as images arrive: about 17 MiB per 1,296-token image on Muse.\n"
+       "Note: the least recently used image goes first, so a chat with more images than fit encodes all of them again each turn."},
       {"XEN_MEDIA_URLS",
        "With image input on: requests may link images by `http://` or `https://` URL, and the server downloads them.\n"
        "\n"
@@ -1493,6 +1555,13 @@ const char *brief_of(std::string_view key) {
        "`empty`  2 (the default)\n"
        "\n"
        "More: + fewer repacks per prompt call; - VRAM (one repacked matrix per slot)."},
+      {"XEN_QWEN35_HOST_PREFILL",
+       "qwen35 (Qwen3.8-27B) on switchless / host-staged TP2 (XEN_P2P_MODE=host): disables the peer-DMA BCS path and chooses the host staging transport.\n"
+       "\n"
+       "`empty` / `mailbox`  stock shared-host row mailbox (the default)\n"
+       "`split`  double-buffered pinned SplitHost wire owned by card 0\n"
+       "\n"
+       "Ignored on TP1 and direct-peer TP2."},
       {"XEN_UNCOMPRESSED",
        "Which device memory the server asks the driver to keep uncompressed. The driver may compress device memory (compute runtime 26.35 and 26.44 do on cards with peer access under Linux 7.2.7 and later); the mailboxes the other cards store into and load from must not be compressed, the rest may be.\n"
        "\n"
@@ -1610,6 +1679,16 @@ const char *brief_of(std::string_view key) {
        "`1`  each card prepares its own quarter of rows and shares compact int8 inputs\n"
        "\n"
        "Gives (`1`): + faster merged prefill calls and less inter-card traffic.\n"
+       "Takes (`1`): nothing.\n"
+       "Output: the same."},
+      {"XEN_QWEN38_PF_LONG_PARTS",
+       "qwen38: while other streams generate, read a new prompt in whole prefill-chunk calls split into parts of whole layers (a generation step between parts) instead of the stall budget's short calls.\n"
+       "\n"
+       "`empty`  on four cards only (the default)\n"
+       "`1`  on for any card count\n"
+       "`0`  off for any card count\n"
+       "\n"
+       "Gives (`1` on one / two cards): + prompt speed and time to first token of a prompt read beside running streams.\n"
        "Takes (`1`): nothing.\n"
        "Output: the same."},
       {"XEN_PLE_MLOCK",
@@ -1793,8 +1872,8 @@ std::vector<Spec> schema() {
   }
   {
     auto &s = add("XEN_KV", "KV cache dtype", cap, Kind::Choice);
-    s.choices = {"int8", "bf16", "int8-v4", "int8-v4h"};  // int8-v4: qwen38 and the 27B; int8-v4h: the 27B
-    s.names = {{"int8", "int8"}, {"bf16", "bf16"}, {"int8-v4", "int8 K + int4 V (qwen38, 27B)"}, {"int8-v4h", "int8-v4, V rotated (27B)"}};
+    s.choices = {"int8", "bf16", "int8-v4", "int8-v4h", "int4", "int4-swa8"};  // int4: muse/hy41/nemotron_h; int4-swa8: muse/hy41
+    s.names = {{"int8", "int8"}, {"bf16", "bf16"}, {"int8-v4", "int8 K + int4 V (qwen38, 27B)"}, {"int8-v4h", "int8-v4, V rotated (27B)"}, {"int4", "4-bit KV (muse, hy41, nemotron_h)"}, {"int4-swa8", "hybrid SWA=int8 + Global=int4 (muse, hy41)"}};
   }
   {
     auto &s = add("XEN_KV_SPLIT", "KV split on four cards", cap, Kind::Choice);
@@ -1924,6 +2003,14 @@ std::vector<Spec> schema() {
     s.choices = {"0", "0.01", "0.02", "0.05"};
     s.names = {{"0", "off"}};
   }
+  {
+    auto &s = add("XEN_DRAFTER_ADAPTIVE_CUT", "Adaptive verify confidence cut", spec, Kind::Float);
+    s.lo = 0;
+    s.hi = 0.99;
+    s.choices = {"0", "0.1", "0.2", "0.35"};
+    s.names = {{"0", "off"}};
+  }
+  add("XEN_HY41_SPARSE_VERIFY_REUSE", "Hy4.1 verify sparse-index reuse", spec, Kind::Bool);
   {
     auto &s = add("XEN_DRAFTER_TREE", "DFlash draft tree", spec, Kind::Int);
     s.scope = Scope::Qwen35;
@@ -2249,6 +2336,16 @@ std::vector<Spec> schema() {
     s.hi = 256;
     s.choices = {"4", "16", "64"};
   }
+  {  // the encoded-image cache the server reads itself (core::media_emb_cache_default_bytes)
+    auto &s = add("XEN_VISION_EMB_CACHE_MB", "Encoded image cache", net, Kind::Int);
+    s.lo = 0;
+    s.hi = 65536;
+    s.choices = {"128", "4096", "16384"};
+    s.names = {{"0", "off"}};
+    s.unit = "MiB";
+    s.diag = true;
+    s.allow_empty = true;
+  }
   {  // Media URLs
     auto &s = add("XEN_MEDIA_URLS", "Images by http(s) link", net, Kind::Bool);
     s.scope = Scope::Vision;
@@ -2517,6 +2614,7 @@ std::vector<Spec> schema() {
     s.unit = "threads";
   }
   add("XEN_WARMUP", "Warm-up", rt, Kind::Bool);
+  add("XEN_RELEASE_WEIGHT_PAGE_CACHE", "Release weight page cache", rt, Kind::Bool);
   {
     auto &s = add("XEN_LOG_INTERVAL", "Status log interval", rt, Kind::Float);
     s.lo = 0;
@@ -2787,6 +2885,50 @@ std::vector<Spec> schema() {
     s.choices = {"", "peer", "all", "none"};
     s.names = {{"", "mailboxes (default)"}, {"peer", "mailboxes"}, {"all", "all device memory"}, {"none", "none (driver's choice)"}};
   }
+  {  // BCS PCIe cold-expert prefill streaming (auto-ON for discrete TP=1 when cold_ram > 0)
+    auto &s = add("XEN_HY41_PF_PCIE_STREAM", "Hy4.1 BCS PCIe prefill stream", dg, Kind::Bool);
+    s.diag = true;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_HY41_PF_STREAM_MIN_ROWS", "Hy4.1 BCS stream min rows", dg, Kind::Int);
+    s.lo = 1;
+    s.hi = 2048;
+    s.choices = {"64", "256", "1024"};
+    s.diag = true;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_HY41_PF_STREAM_SLAB_MB", "Hy4.1 BCS stream slab", dg, Kind::Int);
+    s.lo = 8;
+    s.hi = 64;
+    s.choices = {"16", "32", "64"};
+    s.unit = "MiB";
+    s.diag = true;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_LING33_PF_PCIE_STREAM", "Ling-3.3 BCS PCIe prefill stream", dg, Kind::Bool);
+    s.diag = true;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_LING33_PF_STREAM_MIN_ROWS", "Ling-3.3 BCS stream min rows", dg, Kind::Int);
+    s.lo = 1;
+    s.hi = 256;
+    s.choices = {"8", "16", "32"};
+    s.diag = true;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_LING33_PF_STREAM_SLAB_MB", "Ling-3.3 BCS stream slab", dg, Kind::Int);
+    s.lo = 16;
+    s.hi = 64;
+    s.choices = {"16", "24", "48"};
+    s.unit = "MiB";
+    s.diag = true;
+    s.allow_empty = true;
+  }
   {  // c254: the host-staged transport (read by the server from its environment)
     auto &s = add("XEN_P2P_MODE", "Inter-card transport", dg, Kind::Choice);
     s.diag = true;
@@ -2876,6 +3018,19 @@ std::vector<Spec> schema() {
     s.diag = true;
     s.scope = Scope::Qwen38;
     s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_QWEN38_PF_LONG_PARTS", "Whole-chunk prompt calls in parts beside decoding", dg, Kind::Bool);
+    s.diag = true;
+    s.scope = Scope::Qwen38;
+    s.allow_empty = true;
+  }
+  {
+    auto &s = add("XEN_QWEN35_HOST_PREFILL", "Host-staged TP2 prefill wire (mailbox / split)", dg, Kind::Choice);
+    s.diag = true;
+    s.scope = Scope::Qwen35;
+    s.choices = {"", "mailbox", "split"};
+    s.names = {{"", "row mailbox (default)"}, {"mailbox", "row mailbox"}, {"split", "pinned SplitHost wire"}};
   }
   {
     auto &s = add("XEN_PLE_MLOCK", "mlock resident PLE table", dg, Kind::Bool);
@@ -3403,7 +3558,8 @@ std::string unused_reason(const Spec &s, std::string_view arch, const Values &va
     return "needs the prefix cache on";
   if (s.key == "XEN_RESERVE" && (arch == "qwen35" || arch == "llama" || arch == "flint") && v("XEN_KV_POOL_TOKENS") != "auto")
     return "qwen35 / llama / flint read it only with an auto KV pool";
-  if ((s.key == "XEN_VISION_MAX_PIXELS" || s.key == "XEN_VISION_IMAGES" || s.key == "XEN_VISION_FFMPEG" || s.key.rfind("XEN_MEDIA", 0) == 0 ||
+  if ((s.key == "XEN_VISION_MAX_PIXELS" || s.key == "XEN_VISION_IMAGES" || s.key == "XEN_VISION_EMB_CACHE_MB" ||
+       s.key == "XEN_VISION_FFMPEG" || s.key.rfind("XEN_MEDIA", 0) == 0 ||
        s.key.rfind("XEN_VIDEO", 0) == 0) &&
       v("XEN_VISION") != "1")
     return "needs image input on";
@@ -3691,6 +3847,10 @@ std::string check_value(const Spec &s, const std::string &v, std::string_view ar
         return "int8-v4 is built for qwen38 and the dense 27B (int8 or bf16 here)";
       if (s.key == "XEN_KV" && v == "int8-v4h" && !arch.empty() && arch != "qwen35")  // the dense 27B's attention only
         return arch == "qwen38" ? "int8-v4h is built for the dense 27B (int8, bf16 or int8-v4 here)" : "int8-v4h is built for the dense 27B (int8 or bf16 here)";
+      if (s.key == "XEN_KV" && v == "int4" && !arch.empty() && arch != "muse" && arch != "hy41" && arch != "nemotron_h")
+        return "int4 KV is built for muse, hy41, and nemotron_h";
+      if (s.key == "XEN_KV" && v == "int4-swa8" && !arch.empty() && arch != "muse" && arch != "hy41")
+        return "int4-swa8 mixed KV is built for muse and hy41";
       if (s.key == "XEN_MTP_DEPTH" && arch == "qwen38" && v > "3") return "1-3 for qwen38 (4-6 are the Qwen3.8-27B's)";
       if (s.key == "XEN_WIRE" && v == "int8" && !arch.empty() && arch != "qwen35")
         return "the int8 wire is built for the dense 27B (bf16 or fp32 here)";

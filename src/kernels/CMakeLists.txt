@@ -30,7 +30,9 @@ xenithium_kernel_family(embed
 xenithium_kernel_family(head
   SOURCES head.cpp logprob.cpp)
 xenithium_kernel_family(drafter
-  SOURCES mtp.cpp dflash.cpp dspine.cpp)
+  SOURCES mtp.cpp dflash.cpp dspine.cpp
+          dspine2/entry_conv_esimd.cpp dspine2/clsm_qsa_esimd.cpp dspine2/clsm_gdn_esimd.cpp
+          dspine2/sdcb_esimd.cpp dspine2/tail_esimd.cpp)
 xenithium_kernel_family(comm
   SOURCES wire.cpp)
 xenithium_kernel_family(encoder
@@ -55,7 +57,7 @@ add_library(xenithium_kernels STATIC ${XENITHIUM_KERNELS_SOURCES})
 xenithium_sycl(xenithium_kernels)
 # the families' private device headers (e.g. "gemm/w4a16_c32.hpp") are included relative to src/kernels
 target_include_directories(xenithium_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(xenithium_kernels PUBLIC xenithium_rt xenithium_pack xenithium_kernels_xl)
+target_link_libraries(xenithium_kernels PUBLIC xenithium_rt xenithium_pack xenithium_kernels_xl xenithium_hadamard)
 # onednn-refactor: the W4A8 prefill GEMMs on oneDNN (gemm/onednn_pf.cpp in the XL library beside w4a16_rows.cpp, its
 # caller; dnnl from $DNNLROOT when scripts/oneapi-env.sh got XEN_DNNL_ROOT, else oneAPI's)
 find_library(XENITHIUM_DNNL dnnl HINTS $ENV{DNNLROOT}/lib NO_DEFAULT_PATH)  # $DNNLROOT first: oneapi-vars' CMAKE_PREFIX_PATH beats HINTS

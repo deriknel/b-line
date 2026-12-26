@@ -1,6 +1,7 @@
 // Xenithium · MoE block over many rows.
 // Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 #include "xenithium/kernels/moe/moe_rows.hpp"
+#include "xenithium/kernels/hadamard.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -735,6 +736,7 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
   // a8 + rot: rotation and quantiser in one launch each (moe_rot_quant_rows: the same bits as
   // moe_hadamard_rows then quant_rows, without the bf16 round trip); no rotated x copy is needed.
   if (a8) {
+    if (s.hadamard_block > 0) throw std::invalid_argument("moe_rows: hadamard_block packs require BF16 activations (a8=false)");
     if (!quant_early && !routed) {
       if (s.rot) moe_rot_quant_rows(q, m, s.hidden, s.hidden, x, sc.xq, sc.xs, kGroup, true);
       else quant_rows<kGroup>(q, m, s.hidden, x, sc.xq, sc.xs);
@@ -751,7 +753,11 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
     }
   } else {
     const bf16 *xe = x;
-    if (s.rot && m > 0) {
+    if (s.hadamard_block > 0 && m > 0) {
+      if (!q.is_in_order()) throw std::invalid_argument("moe_rows: hadamard_block requires an in-order SYCL queue");
+      hadamard_transform_bf16(q, x, sc.xr, m, s.hidden, s.hadamard_block);
+      xe = sc.xr;
+    } else if (s.rot && m > 0) {
       moe_hadamard_rows(q, m, s.hidden, s.hidden, x, sc.xr, kGroup);
       xe = sc.xr;
     }
@@ -766,7 +772,10 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const bf16 *x, cons
     ev.gate_up = split    ? moe_rows_gate_up_blk_split(q, s, max_blks, xe, ws, sc)
                  : blocks ? moe_rows_gate_up_blk(q, s, max_blks, xe, ws, sc)
                           : moe_rows_gate_up(q, s, max_segs, xe, ws, sc);
-    if (s.rot && m > 0) moe_hadamard_rows(q, m * s.topk, s.inter_local(), s.inter_local(), sc.h, sc.h, kHalf);
+    if (s.hadamard_block > 0 && m > 0)
+      hadamard_transform_bf16(q, sc.h, sc.h, m * s.topk, s.inter_local(), s.hadamard_block);
+    else if (s.rot && m > 0)
+      moe_hadamard_rows(q, m * s.topk, s.inter_local(), s.inter_local(), sc.h, sc.h, kHalf);
     const bool quarters = moe_tp_piece(s.inter_local()) == kQuarter;  // TP4's 160 columns per card
     ev.down = blocks                ? moe_rows_down_blk(q, s, max_blks, ws, sc)
               : s.hidden % 32 == 0 ? moe_rows_down2(q, s, max_segs, ws, sc)

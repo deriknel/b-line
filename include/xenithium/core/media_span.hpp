@@ -346,10 +346,11 @@ inline int64_t media_lcp2(const std::vector<int32_t> &a, const std::vector<Media
   return static_cast<int64_t>(i);
 }
 
-// Default host-RAM cap for per-VisionStore ViT embedding LRU caches (XEN_VISION_EMB_CACHE_MB, default 128 MiB, 0 = off).
+// Default host-RAM cap for per-VisionStore ViT embedding LRU caches (XEN_VISION_EMB_CACHE_MB, default 128 MiB, 0 = off,
+// at most 64 GiB).
 inline size_t media_emb_cache_default_bytes() {
   constexpr size_t kDefaultMb = 128;
-  constexpr size_t kMaxMb = 4096;
+  constexpr size_t kMaxMb = 65536;
   const char *v = std::getenv("XEN_VISION_EMB_CACHE_MB");
   if (!v || !*v) return kDefaultMb * 1024ull * 1024ull;
   char *end = nullptr;

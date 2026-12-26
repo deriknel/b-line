@@ -67,6 +67,11 @@ export XEN_THINKING_BUDGET=${XEN_THINKING_BUDGET:-8192}   # close a runaway reas
 export XEN_RESERVE=${XEN_RESERVE:-${P_RESERVE:-1.6}}
 # there is no 1-card preset file; these two come from the 2-card one
 export XEN_PREFILL_CHUNK=${XEN_PREFILL_CHUNK:-4096} XEN_SAMPLE_THREADS=${XEN_SAMPLE_THREADS:-8}
+# Panther Lake iGPU build (build.sh XEN_SYCL_DEVICE=ptl-h, Arc B390): use whole-chunk prompt calls
+# split into layer parts targeting 60 ms while other requests decode.
+if grep -qx 'XENITHIUM_SYCL_DEVICE:STRING=ptl-h' build/CMakeCache.txt 2>/dev/null; then
+  export XEN_QWEN38_PF_LONG_PARTS=${XEN_QWEN38_PF_LONG_PARTS:-1} XEN_PREFILL_PART_MS=${XEN_PREFILL_PART_MS:-60}
+fi
 
 # Raise memlock limit where permitted so XEN_PLE_RESIDENT=1 can mlock the 21 GB PLE table in RAM.
 ulimit -l unlimited 2>/dev/null || ulimit -l "$(ulimit -Hl)" 2>/dev/null || true

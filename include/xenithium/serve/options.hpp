@@ -122,6 +122,9 @@ struct Options {
   int drafter_depth = 0;      // optional explicit block-drafter chain depth (0 = auto/checkpoint max, 1..15)
   int drafter_defer = 64;
   double drafter_cut = 0.02;
+  double drafter_adaptive_cut = 0.0;  // Hy4.1 DFly2.1/DBlaze cumulative confidence cutoff (0 = off, default)
+  int drafter_sparse_reuse = 0;       // Hy4.1 verify-block sparse indexer reuse (0 = off default, 1 = on)
+  int dyn_cache = -1;                 // Hy4.1 W-TinyLFU dynamic VRAM expert cache (-1 = auto ON for TP=1 cold, 0 = off, 1 = on)
   int drafter_tree = 7;  // DDTree: qwen35's DFlash 2 tree nodes per pass, one greedy stream (0 = the chain)
   int drafter_tree_seqs = 2;  // trees in steps of up to this many sequences (1 = one stream only)
   // auto | on | off: a sampled request's DSpine tree scores carry its draws (DFlashOptions::tree_noise: by_temperature,
@@ -294,6 +297,9 @@ struct Options {
   int dory_loops = 0;
   std::string dory_kv_mode;
   int dory_loop_draft = -1;
+
+  // ---- OS weight page-cache release (0 = off default, 1 = posix_fadvise DONTNEED after VRAM upload) ----
+  int release_weight_page_cache = 0;
 };
 
 // ServeOptions:draft_depths parsed ("" = none; false on a bad list: not 0..15 integers, more than 16)

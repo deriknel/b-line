@@ -1560,7 +1560,11 @@ void drafter_archs() {
          "drafter archs: DFlashDraftModel and DSpineDraftModel are DSpine");
   expect(!a::is_block_drafter_arch("Qwen3ForCausalLM") && !a::is_block_drafter_arch("DSpine") && !a::is_block_drafter_arch(""),
          "drafter archs: other names are not block drafters");
-  expect(a::block_drafter_arch_names() == "DFlash2DraftModel, DFlashDraftModel or DSpineDraftModel", "drafter archs: the names for messages");
+  expect(a::is_dspine2_arch("Qwen4DSpine2DraftModel") && a::is_dspine2_arch("BLineDBlazeV4DraftModel") &&
+             a::is_block_drafter_arch("Qwen4DSpine2DraftModel") && a::is_block_drafter_arch("BLineDBlazeV4DraftModel"),
+         "drafter archs: Qwen4DSpine2DraftModel and BLineDBlazeV4DraftModel are DSpine2");
+  expect(a::block_drafter_arch_names() == "DFlash2DraftModel, DFlashDraftModel, DSpineDraftModel, Qwen4DSpine2DraftModel or BLineDBlazeV4DraftModel",
+         "drafter archs: the names for messages");
 }
 
 void mtp_depth_cap() {

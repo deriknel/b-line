@@ -120,7 +120,7 @@ if [[ -n "${XEN_SPIN_BACKOFF:-}" ]]; then
   fi
   unset _sb
 fi
-for _k in XEN_P2P_TOPO_RC XEN_HOST_SMALL_MAIL XEN_HOST_PLE_OVERLAP XEN_HOST_FLAG_WAIT XEN_HOST_BATCH_COPY XEN_VERIFY_FETCH XEN_STEP_TIMERS XEN_PLE_MLOCK XEN_QWEN38_PF_FUSED_OWNER XEN_MOE_WIRE_BF16 XEN_DFLASH_WIRE_BF16 XEN_DEC_SKIP_FINAL_RES_SHARE XEN_Q38_DRAFTER_INT4 XEN_HC_PAIR_NORM; do
+for _k in XEN_P2P_TOPO_RC XEN_HOST_SMALL_MAIL XEN_HOST_PLE_OVERLAP XEN_HOST_FLAG_WAIT XEN_HOST_BATCH_COPY XEN_VERIFY_FETCH XEN_STEP_TIMERS XEN_PLE_MLOCK XEN_QWEN38_PF_FUSED_OWNER XEN_QWEN38_PF_LONG_PARTS XEN_MOE_WIRE_BF16 XEN_DFLASH_WIRE_BF16 XEN_DEC_SKIP_FINAL_RES_SHARE XEN_Q38_DRAFTER_INT4 XEN_HC_PAIR_NORM; do
   case "${!_k:-}" in
     ""|0|1) ;;
     *) echo "start-server: ${_k}=${!_k}: use 0 (the default, also when empty) or 1" >&2; exit 1 ;;
@@ -233,6 +233,8 @@ XEN_LORA_ADAPTER=${XEN_LORA_ADAPTER:-}
 XEN_DRAFT_VOCAB=${XEN_DRAFT_VOCAB:-98304}
 XEN_DRAFTER_DEFER=${XEN_DRAFTER_DEFER:-64}
 XEN_DRAFTER_CUT=${XEN_DRAFTER_CUT:-0.02}
+XEN_DRAFTER_ADAPTIVE_CUT=${XEN_DRAFTER_ADAPTIVE_CUT:-0}
+XEN_HY41_SPARSE_VERIFY_REUSE=${XEN_HY41_SPARSE_VERIFY_REUSE:-0}
 XEN_DRAFTER_TREE=${XEN_DRAFTER_TREE:-7}
 XEN_DRAFTER_TREE_SEQS=${XEN_DRAFTER_TREE_SEQS:-2}
 XEN_DRAFTER_TREE_NOISE=${XEN_DRAFTER_TREE_NOISE:-auto}
@@ -289,6 +291,7 @@ XEN_LOOKUP=${XEN_LOOKUP:-4}
 XEN_CONF_ROWS=${XEN_CONF_ROWS:-1}
 XEN_MTP_DEPTH=${XEN_MTP_DEPTH:-3}
 XEN_WARMUP=${XEN_WARMUP:-1}
+XEN_RELEASE_WEIGHT_PAGE_CACHE=${XEN_RELEASE_WEIGHT_PAGE_CACHE:-0}
 XEN_MAX_QUEUE=${XEN_MAX_QUEUE:-0}
 XEN_MAX_BODY_BYTES=${XEN_MAX_BODY_BYTES:-67108864}
 if [[ "$XEN_MAX_BODY_BYTES" == "-1" ]]; then
@@ -361,9 +364,9 @@ fi
 
 cmd=(./build/xenithium-server --model "$XEN_MODEL" --host "$XEN_HOST" --port "$XEN_PORT" --served-model-name "$XEN_SERVED_NAME"
      --slots "$XEN_SLOTS" --context "$XEN_CONTEXT" --kv-pool-tokens "$XEN_KV_POOL_TOKENS" --kv "$XEN_KV" --kv-split "$XEN_KV_SPLIT" --reserve "$XEN_RESERVE" --graphs "$XEN_GRAPHS"
-     --prefill-chunk "$XEN_PREFILL_CHUNK" --prefill-stall-ms "$XEN_PREFILL_STALL_MS" --prefill-part-ms "$XEN_PREFILL_PART_MS" --prefill-merge "$XEN_PREFILL_MERGE" --prefill-moe "$XEN_PREFILL_MOE" --prefill-dense "$XEN_PREFILL_DENSE" --decode-moe "$XEN_DECODE_MOE" --gdn-w4 "$XEN_GDN_W4" --prefill-cold-stage "$XEN_PREFILL_COLD_STAGE" --prefill-fetch "$XEN_PREFILL_FETCH" --prefill-graphs "$XEN_PREFILL_GRAPHS" --sample-threads "$XEN_SAMPLE_THREADS" --warmup "$XEN_WARMUP" --max-queue "$XEN_MAX_QUEUE" --max-body-bytes "$XEN_MAX_BODY_BYTES" --queue-policy "$XEN_QUEUE_POLICY"
+     --prefill-chunk "$XEN_PREFILL_CHUNK" --prefill-stall-ms "$XEN_PREFILL_STALL_MS" --prefill-part-ms "$XEN_PREFILL_PART_MS" --prefill-merge "$XEN_PREFILL_MERGE" --prefill-moe "$XEN_PREFILL_MOE" --prefill-dense "$XEN_PREFILL_DENSE" --decode-moe "$XEN_DECODE_MOE" --gdn-w4 "$XEN_GDN_W4" --prefill-cold-stage "$XEN_PREFILL_COLD_STAGE" --prefill-fetch "$XEN_PREFILL_FETCH" --prefill-graphs "$XEN_PREFILL_GRAPHS" --sample-threads "$XEN_SAMPLE_THREADS" --warmup "$XEN_WARMUP" --release-weight-page-cache "$XEN_RELEASE_WEIGHT_PAGE_CACHE" --max-queue "$XEN_MAX_QUEUE" --max-body-bytes "$XEN_MAX_BODY_BYTES" --queue-policy "$XEN_QUEUE_POLICY"
      --queue-aging "$XEN_QUEUE_AGING" --queue-timeout "$XEN_QUEUE_TIMEOUT" --idle-timeout "$XEN_IDLE_TIMEOUT" --sse-keepalive-ms "$XEN_SSE_KEEPALIVE_MS"
-     --log-interval "$XEN_LOG_INTERVAL" --drafter "$XEN_DRAFTER" --draft-vocab "$XEN_DRAFT_VOCAB" --drafter-defer "$XEN_DRAFTER_DEFER" --drafter-cut "$XEN_DRAFTER_CUT" --drafter-tree "$XEN_DRAFTER_TREE" --drafter-tree-seqs "$XEN_DRAFTER_TREE_SEQS" --drafter-tree-noise "$XEN_DRAFTER_TREE_NOISE" --step-rows "$XEN_STEP_ROWS" --seg-rows "$XEN_SEG_ROWS" --drafter-wide "$XEN_DRAFTER_WIDE" --drafter-tree-wide "$XEN_DRAFTER_TREE_WIDE" --drafter-mtp-from "$XEN_DRAFTER_MTP_FROM" --drafter-int4 "$XEN_DRAFTER_INT4" --wire "$XEN_WIRE" --prefill-wire "$XEN_PREFILL_WIRE" --yarn-tiers "$XEN_YARN_TIERS" --tp "$tp" --card "$card" --emu-card "$XEN_EMU_CARD" --launch-profile "$XEN_LAUNCH_PROFILE" --w4-items "$XEN_W4_ITEMS" --attn-select "$XEN_ATTN_SELECT" --prefill-select "$XEN_PREFILL_SELECT" --decode-attn "$XEN_DECODE_ATTN" --decode-w4 "$XEN_DECODE_W4"
+     --log-interval "$XEN_LOG_INTERVAL" --drafter "$XEN_DRAFTER" --draft-vocab "$XEN_DRAFT_VOCAB" --drafter-defer "$XEN_DRAFTER_DEFER" --drafter-cut "$XEN_DRAFTER_CUT" --drafter-adaptive-cut "$XEN_DRAFTER_ADAPTIVE_CUT" --drafter-sparse-reuse "$XEN_HY41_SPARSE_VERIFY_REUSE" --drafter-tree "$XEN_DRAFTER_TREE" --drafter-tree-seqs "$XEN_DRAFTER_TREE_SEQS" --drafter-tree-noise "$XEN_DRAFTER_TREE_NOISE" --step-rows "$XEN_STEP_ROWS" --seg-rows "$XEN_SEG_ROWS" --drafter-wide "$XEN_DRAFTER_WIDE" --drafter-tree-wide "$XEN_DRAFTER_TREE_WIDE" --drafter-mtp-from "$XEN_DRAFTER_MTP_FROM" --drafter-int4 "$XEN_DRAFTER_INT4" --wire "$XEN_WIRE" --prefill-wire "$XEN_PREFILL_WIRE" --yarn-tiers "$XEN_YARN_TIERS" --tp "$tp" --card "$card" --emu-card "$XEN_EMU_CARD" --launch-profile "$XEN_LAUNCH_PROFILE" --w4-items "$XEN_W4_ITEMS" --attn-select "$XEN_ATTN_SELECT" --prefill-select "$XEN_PREFILL_SELECT" --decode-attn "$XEN_DECODE_ATTN" --decode-w4 "$XEN_DECODE_W4"
      --prefill-attn "$XEN_PREFILL_ATTN" --prefill-w4 "$XEN_PREFILL_W4" --prefill-gemm "$XEN_PREFILL_GEMM" --attn-tail "$XEN_ATTN_TAIL" --prefill-short "$XEN_PREFILL_SHORT" --prefill-a8-body "$XEN_PREFILL_A8_BODY" --lm-head "$XEN_LM_HEAD" --lm-head-tiles "$XEN_LM_HEAD_TILES" --draft-head "$XEN_DRAFT_HEAD"
      --prefill-gemm-rows "$XEN_PREFILL_GEMM_ROWS" --kv-lend "$XEN_KV_LEND" --kv-lend-keep "$XEN_KV_LEND_KEEP" --kv-lend-park-s "$XEN_KV_LEND_PARK_S" --kv-lend-pressure "$XEN_KV_LEND_PRESSURE" --kv-lend-grace-s "$XEN_KV_LEND_GRACE_S" --expert-exchange "$XEN_EXPERT_EXCHANGE" --prefix-cache "$XEN_PREFIX_CACHE" --prefix-cache-gib "$XEN_PREFIX_CACHE_GIB" --prefix-mark-min "$XEN_PREFIX_MARK_MIN" --prefix-live "$XEN_PREFIX_LIVE" --pc-mark-last "$XEN_PC_MARK_LAST" --pc-slot-reserve "$XEN_PC_SLOT_RESERVE"
      --adaptive-depth "$XEN_ADAPTIVE_DEPTH" --unequal-segments "$XEN_UNEQUAL_SEGMENTS" --lookup "$XEN_LOOKUP" --conf-rows "$XEN_CONF_ROWS" --mtp-depth "$XEN_MTP_DEPTH" --chat-template "${XEN_CHAT_TEMPLATE/#\~/$HOME}"

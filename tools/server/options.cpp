@@ -408,6 +408,9 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--drafter-depth", "N", i32(o.drafter_depth)},
       {"--drafter-defer", "N", i32(o.drafter_defer)},
       {"--drafter-cut", "P", f64(o.drafter_cut)},
+      {"--drafter-adaptive-cut", "P", f64(o.drafter_adaptive_cut)},
+      {"--drafter-sparse-reuse", "0|1", i32(o.drafter_sparse_reuse)},
+      {"--dyn-cache", "0|1", i32(o.dyn_cache)},
       {"--drafter-tree", "N", i32(o.drafter_tree)},
       {"--drafter-tree-seqs", "N", i32(o.drafter_tree_seqs)},
       {"--drafter-tree-noise", "auto|on|off", str(o.drafter_tree_noise)},
@@ -493,6 +496,7 @@ std::vector<Flag> flags(serve::Options &o, std::string &kv_pool, bool &host_give
       {"--markup-guard", "0|1", [&](const std::string &v) { o.markup_guard = v == "1" ? 1 : v == "0" ? 0 : -2; }},
       // serving loop
       {"--warmup", "0|1", on(o.warmup)},
+      {"--release-weight-page-cache", "0|1", i32(o.release_weight_page_cache)},
       {"--sample-threads", "N", i32(o.sample_threads)},
       {"--max-queue", "N", i32(o.max_queue)},
       {"--max-body-bytes", "N", i64(o.max_body_bytes)},
@@ -581,7 +585,7 @@ int validate(const serve::Options &o) {
   if (o.max_output_tokens < 0)
     return bad("--max-output-tokens / XEN_MAX_OUTPUT_TOKENS takes a nonnegative integer (0 = off)");
   const bool int8_attn = o.prefill_attn.rfind("int8", 0) == 0;
-  if (o.slots < 1 || o.slots > 64 || !one_of(o.kv, {"int8", "bf16", "fp16", "int8-v4", "int8-v4h", "int4"}) || !one_of(o.wire, {"bf16", "fp32", "int8"}) || !one_of(o.prefill_wire, {"auto", "bf16", "fp32"}) || !one_of(o.decode_wire, {"auto", "bf16", "fp32"}) || !one_of(o.decode_moe_wire, {"auto", "bf16", "fp32"}) || !one_of(o.yarn_tiers, {"on", "off"}) || (o.w4_items != 512 && o.w4_items != 1024) ||
+  if (o.slots < 1 || o.slots > 64 || !one_of(o.kv, {"int8", "bf16", "fp16", "int8-v4", "int8-v4h", "int4", "int4-swa8"}) || !one_of(o.wire, {"bf16", "fp32", "int8"}) || !one_of(o.prefill_wire, {"auto", "bf16", "fp32"}) || !one_of(o.decode_wire, {"auto", "bf16", "fp32"}) || !one_of(o.decode_moe_wire, {"auto", "bf16", "fp32"}) || !one_of(o.yarn_tiers, {"on", "off"}) || (o.w4_items != 512 && o.w4_items != 1024) ||
       !one_of(o.prefill_attn, {"auto", "exact", "fast", "int8", "int8-fast", "onednn"}) || (int8_attn && o.kv == "bf16") || !one_of(o.prefill_w4, {"exact", "dequant", "a8"}) || !one_of(o.prefill_gemm, {"onednn", "onednn-all", "esimd"}) || !one_of(o.prefill_a8_body, {"auto", "slm", "direct"}) ||
       !one_of(o.lm_head, {"auto", "int8", "int4", "int4-rescore"}) || o.lm_head_tiles < 1 || o.lm_head_tiles > 32 || !one_of(o.draft_head, {"auto", "int8", "int4"}) ||
       o.prefill_chunk < 0 || o.prefill_chunk % 4 || o.draft_vocab < 0 || o.draft_vocab % 32 || !one_of(o.prefill_moe, {"auto", "w4a8", "w4a16", "w4a16-fast", "w8a16"}) ||
@@ -609,6 +613,14 @@ int validate(const serve::Options &o) {
     return bad("--engram-graft-alpha takes a finite value >= 0.0 (0.0 = bit-exact bypass, 1.0 = default)");
   if (o.drafter_depth < 0 || o.drafter_depth > 15) return bad("--drafter-depth takes 0..15");
   if (o.drafter_int4 != 0 && o.drafter_int4 != 1) return bad("--drafter-int4 takes 0 or 1");
+  if (!std::isfinite(o.drafter_adaptive_cut) || o.drafter_adaptive_cut < 0.0 || o.drafter_adaptive_cut >= 1.0)
+    return bad("--drafter-adaptive-cut takes a probability in [0, 1)");
+  if (o.release_weight_page_cache != 0 && o.release_weight_page_cache != 1)
+    return bad("--release-weight-page-cache takes 0 or 1");
+  if (o.drafter_sparse_reuse != 0 && o.drafter_sparse_reuse != 1)
+    return bad("--drafter-sparse-reuse takes 0 or 1");
+  if (o.dyn_cache != -1 && o.dyn_cache != 0 && o.dyn_cache != 1)
+    return bad("--dyn-cache takes 0 or 1");
   if (o.dory_loops != 0 && (o.dory_loops < 1 || o.dory_loops > 4)) return bad("--dory-loops takes 1..4");
   if (!o.dory_kv_mode.empty() && o.dory_kv_mode != "last_loop" && o.dory_kv_mode != "per_loop") return bad("--dory-kv-mode takes last_loop or per_loop");
   if (o.dory_loop_draft != -1 && o.dory_loop_draft != 0 && o.dory_loop_draft != 1) return bad("--dory-loop-draft takes 0 or 1");
@@ -642,8 +654,8 @@ int validate(const serve::Options &o) {
         return bad(("--draft-depths: " + std::to_string(i + 1) + " sequences x " + std::to_string(dd[i] + 1) + " rows exceed --step-rows " + std::to_string(step)).c_str());
     }
   }
-  if ((o.tp < 1 || o.tp > 4) || o.card < 0 || (o.tp != 1 && o.card != 0))
-    return bad("--tp takes 1, 2, 3 or 4 (3: hy41; 4: qwen38/hy41), --card a device index (TP1 only; TP2 runs on cards 0-1, TP3 on 0-2, TP4 on 0-3)");
+  if ((o.tp != 1 && o.tp != 2 && o.tp != 3 && o.tp != 4 && o.tp != 6 && o.tp != 8 && o.tp != 12) || o.card < 0 || (o.tp != 1 && o.card != 0))
+    return bad("--tp takes 1, 2, 3, 4, 6, 8 or 12 (3: hy41; 4: qwen38/hy41/ling33; 6/8/12: ling33), --card a device index (TP1 only)");
   if (!util::emu_card_valid(o.emu_card) || o.emu_card == "b70")
     return bad(("--emu-card " + o.emu_card + ": takes off, b65, b60 or b50 (a card smaller than the B70 to run as)").c_str());
   if (!rt::launch_profile_valid(o.launch_profile))
@@ -843,6 +855,34 @@ int parse(int argc, char **argv, serve::Options &o) {
         const double x = std::strtod(v, &end);
         o.drafter_cut = (errno == 0 && end != v && *end == '\0' && std::isfinite(x)) ? x : -1.0;
         o.drafter_cut_explicit = true;
+      }
+    if (!given("--drafter-adaptive-cut"))
+      if (const char *v = std::getenv("XEN_DRAFTER_ADAPTIVE_CUT"); v && v[0] != '\0') {
+        char *end = nullptr;
+        errno = 0;
+        const double x = std::strtod(v, &end);
+        o.drafter_adaptive_cut = (errno == 0 && end != v && *end == '\0' && std::isfinite(x)) ? x : -1.0;
+      }
+    if (!given("--release-weight-page-cache"))
+      if (const char *v = std::getenv("XEN_RELEASE_WEIGHT_PAGE_CACHE"); v && v[0] != '\0') {
+        char *end = nullptr;
+        errno = 0;
+        const long x = std::strtol(v, &end, 10);
+        o.release_weight_page_cache = (errno == 0 && end != v && *end == '\0' && (x == 0 || x == 1)) ? static_cast<int>(x) : -1;
+      }
+    if (!given("--drafter-sparse-reuse"))
+      if (const char *v = std::getenv("XEN_HY41_SPARSE_VERIFY_REUSE"); v && v[0] != '\0') {
+        char *end = nullptr;
+        errno = 0;
+        const long x = std::strtol(v, &end, 10);
+        o.drafter_sparse_reuse = (errno == 0 && end != v && *end == '\0' && (x == 0 || x == 1)) ? static_cast<int>(x) : -1;
+      }
+    if (!given("--dyn-cache"))
+      if (const char *v = std::getenv("XEN_HY41_DYN_CACHE"); v && v[0] != '\0') {
+        char *end = nullptr;
+        errno = 0;
+        const long x = std::strtol(v, &end, 10);
+        o.dyn_cache = (errno == 0 && end != v && *end == '\0' && (x == 0 || x == 1)) ? static_cast<int>(x) : -2;
       }
     if (!given("--sample-threads"))
       if (const char *v = std::getenv("XEN_SAMPLE_THREADS"); v && v[0] != '\0') {

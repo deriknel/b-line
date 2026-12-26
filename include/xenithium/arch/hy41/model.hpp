@@ -40,7 +40,7 @@ struct ModelOptions {
   int max_ctx = 32768;                        // up to 1,048,576
   int slots = 8;                              // 1..16 concurrent slots
   int batch = 512;                            // max prefill chunk (oneDNN XMX!)
-  int kv_mode = 1;                            // 0 = int8, 1 = int4-g32 (3.80 GiB @ 1M!)
+  int kv_mode = 1;                            // 0 = int8, 1 = int4-g32, 2 = int4-swa8 (30 SWA=bf16 >=int8, 12 Global=int4-g32)
   int hot_experts_override = -1;              // -1 = auto-fit per card VRAM; >=0 = explicit per-layer VRAM experts
   double reserve_vram_gib = 0.0;              // extra headroom reserved on every card
   double vision_vram_gib = 0.0;               // vision tower headroom on the last card (drafter is on card 0)
@@ -53,6 +53,10 @@ struct ModelOptions {
   bool drafter_depth_explicit = false;
   int drafter_depth = 5;                      // 1..7 drafted tokens per verify pass
   double drafter_cut = 0.02;                  // confidence probability cutoff (0 = disabled)
+  double drafter_adaptive_cut = 0.0;          // cumulative confidence verify trim (0 = off, default)
+  bool drafter_sparse_reuse = false;          // reuse sparse indexer top-K across single-slot M=2..16 verify block (0 = off)
+  int dyn_cache = -1;                         // W-TinyLFU dynamic VRAM expert cache (-1 = auto ON for TP=1 cold, 0 = off, 1 = on)
+  bool release_weight_page_cache = false;     // release OS page cache for weight shards right after VRAM upload
   bool graphs = true;                         // persistent multi-card SYCL command_graph capture/replay (L0 v2)
   bool copy_lookup = false;                   // lossless context copy-lookup (--copy-lookup 1, 0.00 GiB VRAM)
   bool ze_tree = true;                        // exact T=1.0 16-node adaptive ZE tree (--spec-mode ze|exact)

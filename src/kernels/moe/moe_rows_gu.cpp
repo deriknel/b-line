@@ -1003,7 +1003,7 @@ sycl::event moe_rows_down_blk(sycl::queue &q, const MoeShape &s, int max_blks, c
 bool moe_rows_blk8_shape(const MoeShape &s) {
   const int I = s.inter_local();
   // the blob's k pieces (moe_tp_piece) hold whole 32-k pieces; 160 columns come in 32-k pieces, 320 in 64-k ones
-  return moe_rows_blk_shape(s) && I % kK8 == 0 && blk8_pieces_ok(I / kK8) && moe_tp_piece(I) == (I / kK8 == 5 ? kK8 : 2 * kK8) && !s.rot;
+  return moe_rows_blk_shape(s) && I % kK8 == 0 && blk8_pieces_ok(I / kK8) && moe_tp_piece(I) == (I / kK8 == 5 ? kK8 : 2 * kK8) && !s.rot && s.hadamard_block == 0;
 }
 int moe_rows_blk8_hsegs(const MoeShape &s) { return blk8_segments_of(s.inter_local(), s.card); }
 sycl::event moe_rows_gate_up8_blk(sycl::queue &q, const MoeShape &s, int max_blks, const MoeWeights &w, const MoeRowsScratch &sc) {

@@ -46,9 +46,11 @@ Hy41MatrixFmt detect_one_matrix(const model::Checkpoint &ck, const std::string &
   if (ck.find(base_name + "_iq3_s")) return Hy41MatrixFmt::iq3s;
   if (ck.find(base_name + "_iq2_s")) return Hy41MatrixFmt::iq2s;
   if (ck.find(base_name + "_iq2_xxs")) return Hy41MatrixFmt::iq2xxs;
+  if (ck.find(base_name + "_iq1_m")) return Hy41MatrixFmt::iq1m;
+  if (ck.find(base_name + "_iq1_s")) return Hy41MatrixFmt::iq1s;
   if (ck.find(base_name + "_packed") && ck.find(base_name + "_scale")) return Hy41MatrixFmt::int4;
   throw std::runtime_error("hy41_iq_loader: missing expert tensor for " + base_name +
-                           " (expected _packed+_scale or _iq3_s/_iq2_s/_iq2_xxs)");
+                           " (expected _packed+_scale or _iq3_s/_iq2_s/_iq2_xxs/_iq1_m/_iq1_s)");
 }
 
 std::string iq_tensor_name(const std::string &base_name, Hy41MatrixFmt fmt) {

@@ -15,6 +15,8 @@
 #   ZE_LOADER_DIR=...  optional loader build (default $HOME/ze-loader-1.34.0 if it exists; else the system libze-dev)
 #   JOBS=...           parallel jobs (default: nproc). We built with 16 jobs on a 512 GiB host; if the build runs out
 #                      of memory on a smaller one, lower JOBS.
+#   XEN_SYCL_DEVICE=...  ocloc -device name for the AOT step (default bmg); ptl-h for a Panther Lake iGPU (Arc B390).
+#                      Changing it needs a fresh BUILD folder.
 set -euo pipefail
 NEO_DIR=$(realpath -m "${NEO_DIR:-$HOME/neo-26.44.40734.8}")
 BUILD=$(realpath -m "${BUILD:-build}")
@@ -43,6 +45,8 @@ if [ -n "${ZE_LOADER_DIR:-}" ]; then
   export CPATH="$ZE_LOADER_DIR/include${CPATH:+:$CPATH}" LIBRARY_PATH="$ZE_LOADER_DIR/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
   EXTRA=(-DCMAKE_EXE_LINKER_FLAGS="-L$ZE_LOADER_DIR/lib" -DCMAKE_SHARED_LINKER_FLAGS="-L$ZE_LOADER_DIR/lib")
 fi
+
+[ -z "${XEN_SYCL_DEVICE:-}" ] || EXTRA+=(-DXENITHIUM_SYCL_DEVICE="$XEN_SYCL_DEVICE")
 
 cmake -S . -B "$BUILD" -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release "${EXTRA[@]}"
 cmake --build "$BUILD" -j "$JOBS" --target xenithium-server xenithium-bake xenithium-inspect xenithium-probe \

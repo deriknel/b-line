@@ -1,4 +1,5 @@
 #include "xenithium/arch/hy41/config.hpp"
+#include "xenithium/kernels/hadamard.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -124,6 +125,15 @@ Config Config::parse(const model::ModelConfig &mc) {
   c.dfly_num_layers = int_or(r, "dfly_num_hidden_layers", c.dfly_num_layers);
   c.dfly_block_size = int_or(r, "dfly_block_size", c.dfly_block_size);
   c.dfly_target_kv_layers = int_arr_or(r, "dfly_target_kv_layers", c.dfly_target_kv_layers);
+
+  c.hadamard_block = kernels::parse_hadamard_block_json(r, "hy41");
+  if (c.hadamard_block == 0 && &t != &r) {
+    c.hadamard_block = kernels::parse_hadamard_block_json(t, "hy41");
+  }
+  if (c.hadamard_block > 0) {
+    kernels::validate_hadamard_block(c.hadamard_block, c.moe_hidden, "hy41 moe_hidden");
+    kernels::validate_hadamard_block(c.hadamard_block, c.moe_intermediate, "hy41 moe_intermediate");
+  }
 
   if (const json::Value *vc = r.get_object("vision_config")) {
     c.vision_layers = int_or(*vc, "num_hidden_layers", c.vision_layers);

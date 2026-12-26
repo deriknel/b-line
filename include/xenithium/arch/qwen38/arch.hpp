@@ -91,6 +91,7 @@ struct Config {
   // bake); 16 (absent) = bf16 activations (the GPTQ / AutoRound W4A16 export). Picks the decode MoE numerics by default.
   int act_bits = 16;
   bool w_rotate = false;  // quantization_config.xenithium_rotation == "hadamard-x128-h64" // no quantization_config: a BF16 source (fused BF16 experts), the bake's input
+  int hadamard_block = 0; // bline-quant V3 block-Hadamard pre-rotated weights (0 = off, 128 or 256)
 
   int64_t bos = -1;
   std::vector<int64_t> eos;

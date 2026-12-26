@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstddef>
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -30,8 +31,8 @@ struct Hy41PackSummary {
   int n_moe_layers = 0;
   bool has_any_iq = false;
   std::vector<Hy41LayerFormat> layers;  // [0..n_moe_layers-1] for layer_id = first_k_dense + idx
-  std::array<int, 5> gu_counts{};       // indexed by static_cast<int>(Hy41MatrixFmt)
-  std::array<int, 5> dn_counts{};
+  std::array<int, 6> gu_counts{};       // indexed by static_cast<int>(Hy41MatrixFmt)
+  std::array<int, 6> dn_counts{};
   size_t routed_bytes_all_experts = 0;  // exact weight bytes for all 512 experts across all MoE layers
 };
 
@@ -104,5 +105,47 @@ struct Hy41LayerExpertsDev {
 // Upload host-loaded layer experts to GPU VRAM (hot_experts) + optional pinned Host RAM (cold experts).
 Hy41LayerExpertsDev upload_hy41_layer_experts(sycl::queue &q, const Hy41LayerExpertsHost &host, int hot_experts);
 void free_hy41_layer_experts(sycl::queue &q, Hy41LayerExpertsDev &dev);
+
+
+// TP=1 persistent Level-Zero per-layer SYCL graph residency headroom (GiB).
+// Keeps TP > 1 at 0.0 so 2x B60 pure-VRAM auto-fit stays 100% untouched.
+inline double hy41_tp1_graphs_reserve_gib(int tp, bool use_graphs, bool dfly_gpu) {
+  if (tp != 1 || !use_graphs) return 0.0;
+  return dfly_gpu ? 0.95 : 0.75;
+}
+
+// Pure host IQ hot-expert VRAM budget planner (shared by model.cpp and unit tests).
+inline int hy41_compute_iq_hot_experts(int tp, int e_local, int slots, int max_ctx, int dsa_kv_mode,
+                                       int n_dsa_layers, int n_swa_layers, int max_h,
+                                       int kv_lora_rank, int qk_rope_head_dim, int swa_ring_cap,
+                                       int mr_batch, size_t card_vram_bytes, double extra_reserve_gib,
+                                       size_t dense_est, size_t bytes_per_e_all_layers) {
+  if (tp <= 0 || e_local <= 0 || slots <= 0 || max_ctx <= 0 || n_dsa_layers < 0 || n_swa_layers < 0 ||
+      max_h < 0 || kv_lora_rank < 0 || qk_rope_head_dim < 0 || swa_ring_cap < 0 || bytes_per_e_all_layers == 0) {
+    return 0;
+  }
+  const size_t per_row_scratch = size_t{336} * 1024u + static_cast<size_t>(max_h) * 4352u;
+  const size_t extra_mr_scratch =
+      (mr_batch > 512) ? static_cast<size_t>(mr_batch - 512) * per_row_scratch : 0u;
+  const double kv_bpe = (dsa_kv_mode == 1) ? 0.5625 : 1.0625;
+  const size_t dsa_kv = static_cast<size_t>(n_dsa_layers) * static_cast<size_t>(slots) *
+                        static_cast<size_t>(max_ctx) *
+                        static_cast<size_t>(static_cast<double>(kv_lora_rank + qk_rope_head_dim) * kv_bpe);
+  const size_t idx_kv = static_cast<size_t>(n_dsa_layers) * static_cast<size_t>(slots) *
+                        static_cast<size_t>((max_ctx + 3) / 4) * 128u * 2u + size_t{48} * 1024 * 1024;
+  const size_t swa_kv = static_cast<size_t>(n_swa_layers) * static_cast<size_t>(slots) *
+                        static_cast<size_t>(swa_ring_cap) * 576u * 2u + idx_kv;
+  const size_t extra_res = static_cast<size_t>(std::max(0.0, extra_reserve_gib) * 1073741824.0);
+  const size_t base_res_iq = size_t{550} * 1024 * 1024;
+  const size_t scratch_res = base_res_iq + extra_mr_scratch;
+  const size_t non_exp_est = dense_est + dsa_kv + swa_kv + extra_res + scratch_res;
+  const size_t neo_headroom = (tp == 1) ? (size_t{896} * 1024 * 1024) : (size_t{384} * 1024 * 1024);
+  const size_t usable =
+      (card_vram_bytes > size_t{2} * 1024 * 1024 * 1024) ? (card_vram_bytes - neo_headroom) : card_vram_bytes;
+  if (usable <= non_exp_est || bytes_per_e_all_layers == 0) return 0;
+  const size_t avail_for_exp = usable - non_exp_est;
+  const int fit = static_cast<int>(avail_for_exp / bytes_per_e_all_layers);
+  return std::clamp(fit, 0, e_local);
+}
 
 }  // namespace xenithium::arch::hy41

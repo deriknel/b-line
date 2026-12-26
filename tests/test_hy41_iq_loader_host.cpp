@@ -288,6 +288,58 @@ int main() {
 
   std::error_code ec;
   fs::remove_all(tmpdir, ec);
+    // 4. TP=1 --graphs 1 --drafter 1 NEO residency headroom vs TP=2 2x B60 pure-VRAM preservation
+  {
+    // Exact 2xB60-48GB-IQ2XXS-Mix per-expert bytes across 41 MoE layers (H=1536, I=1536, ~73.60 MiB/expert)
+    const size_t bytes_per_e = 77174784u;
+    const size_t dense_tp1 = static_cast<size_t>(1.30e9 + 6.00e9);
+    const size_t dense_tp2 = static_cast<size_t>(1.30e9 + 3.00e9);
+    const size_t vram_31_3g = static_cast<size_t>(31.3 * 1073741824.0);
+    const size_t vram_30_3g = static_cast<size_t>(30.3 * 1073741824.0);
+    const size_t vram_23_8g = static_cast<size_t>(23.8 * 1073741824.0);
+
+    // 1x B70 31.3 GiB, --graphs 1 --drafter 1 (--drafter-int4 1): must stay <= 295 (below Card-10 305 OOM cliff!)
+    const double g_tp1_d = hy41_tp1_graphs_reserve_gib(1, true, true);
+    check(g_tp1_d >= 0.90 && g_tp1_d <= 1.10, "TP=1 graphs+drafter reserve in [0.90, 1.10] GiB");
+    const int hot_31_gd = hy41_compute_iq_hot_experts(
+        1, 512, 2, 32768, 1, 10, 32, 32, 512, 64, 1024, 1024, vram_31_3g, 0.95 + g_tp1_d, dense_tp1, bytes_per_e);
+    check(hot_31_gd <= 295 && hot_31_gd >= 275, "1x B70 31.3G --graphs 1 --drafter 1 hot_e in [275, 295]");
+
+    // 1x B70 30.3 GiB, --graphs 1 --drafter 1: safe below 282
+    const int hot_30_gd = hy41_compute_iq_hot_experts(
+        1, 512, 2, 32768, 1, 10, 32, 32, 512, 64, 1024, 1024, vram_30_3g, 0.95 + g_tp1_d, dense_tp1, bytes_per_e);
+    check(hot_30_gd <= 282 && hot_30_gd >= 260, "1x B70 30.3G --graphs 1 --drafter 1 hot_e in [260, 282]");
+
+    // 1x B70 31.3 GiB, --graphs 0 --drafter 1: zero graphs reserve penalty
+    check(hy41_tp1_graphs_reserve_gib(1, false, true) == 0.0, "TP=1 --graphs 0 has 0 graphs reserve");
+    const int hot_31_ng = hy41_compute_iq_hot_experts(
+        1, 512, 2, 32768, 1, 10, 32, 32, 512, 64, 1024, 1024, vram_31_3g, 0.95, dense_tp1, bytes_per_e);
+    check(hot_31_ng > hot_31_gd, "--graphs 1 reserves strictly more headroom than --graphs 0 on TP=1");
+
+    // 1x B70 31.3 GiB, --graphs 1 --drafter 0 --prefill-chunk 4096: safe headroom
+    const double g_tp1_nd = hy41_tp1_graphs_reserve_gib(1, true, false);
+    const int hot_31_c4k = hy41_compute_iq_hot_experts(
+        1, 512, 2, 32768, 1, 10, 32, 32, 512, 64, 1024, 4096, vram_31_3g, g_tp1_nd, dense_tp1, bytes_per_e);
+    check(hot_31_c4k <= 295 && hot_31_c4k >= 255, "1x B70 31.3G c4096 --graphs 1 hot_e in [255, 295]");
+
+    // 2x B60 (TP=2, e_local=256): graphs reserve MUST be 0.0 (zero regression vs baseline) and fit 256/256 pure VRAM!
+    check(hy41_tp1_graphs_reserve_gib(2, true, true) == 0.0, "TP=2 graphs reserve must be 0.0 (2x B60 untouched)");
+    check(hy41_tp1_graphs_reserve_gib(2, true, false) == 0.0, "TP=2 graphs reserve without drafter must be 0.0");
+    const size_t vram_24_0g = static_cast<size_t>(24.0 * 1073741824.0);
+    const int hot_2xb60 = hy41_compute_iq_hot_experts(
+        2, 256, 1, 32768, 1, 10, 32, 16, 512, 64, 1024, 512, vram_24_0g, 0.0, dense_tp2, bytes_per_e);
+    check(hot_2xb60 == 256, "2x B60 24.0G TP=2 fits 256/256 pure VRAM untouched");
+    const int hot_2xb60_dg = hy41_compute_iq_hot_experts(
+        2, 256, 2, 32768, 1, 10, 32, 16, 512, 64, 1024, 1024, vram_23_8g,
+        0.95 + hy41_tp1_graphs_reserve_gib(2, true, true), dense_tp2, bytes_per_e);
+    const int hot_2xb60_ng = hy41_compute_iq_hot_experts(
+        2, 256, 2, 32768, 1, 10, 32, 16, 512, 64, 1024, 1024, vram_23_8g,
+        0.95 + hy41_tp1_graphs_reserve_gib(2, false, true), dense_tp2, bytes_per_e);
+    check(hot_2xb60_dg == hot_2xb60_ng, "TP=2 hot_e is 100% invariant to --graphs 1");
+    std::printf("[PASS] TP=1 graphs+drafter headroom verified (31.3G=%d, 30.3G=%d, no_graph=%d, c4k=%d, 2xB60=%d/256)\n",
+                hot_31_gd, hot_30_gd, hot_31_ng, hot_31_c4k, hot_2xb60);
+  }
+
   std::printf("hy41_iq_loader_host: %d passed, %d failed\n", g_pass, g_fail);
   return g_fail == 0 ? 0 : 1;
 }

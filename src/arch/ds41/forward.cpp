@@ -335,6 +335,7 @@ Forward::Forward(sycl::queue &q, DeviceAllocator &a, const d::Config &c, const s
     side_q_on_ = true;
   }
   if (const char *e = std::getenv("XEN_DS41_HOSTPROF"); e && e[0] == '1') hp_on_ = true;  // c757
+  dspark_fused_commit_ = A::dspark_fused_commit_enabled();
   if (const char *e = std::getenv("XEN_DS41_TP4_STAMP_ROWS"); e && std::atoi(e) >= 1 && std::atoi(e) <= 16) stamp_rows_ = std::atoi(e);  // c757
   if (const char *e = std::getenv("XEN_DS41_TP4_STAMP"); e && e[0] == '1') {  // c721: device-clock stamps at the phase marks (TP4 decode)
     stamp_dev_ = sycl::malloc_device<uint64_t>(kStampMax, q_);
@@ -870,6 +871,12 @@ Forward::~Forward() {
   step_graph_states_.clear();
   tp4_graph_states_.clear();  // c785
   if (tp4g_pin_) sycl::free(tp4g_pin_, q_);
+  if (dspark_cache_.kv3_local) sycl::free(dspark_cache_.kv3_local, q_);
+  if (dspark_cache_.kv3_full) sycl::free(dspark_cache_.kv3_full, q_);
+  if (dspark_cache_.rope_tbl) sycl::free(dspark_cache_.rope_tbl, q_);
+  if (dspark_cache_.wkv3_bf16) sycl::free(dspark_cache_.wkv3_bf16, q_);
+  if (dspark_cache_.wkv3_fp8) sycl::free(dspark_cache_.wkv3_fp8, q_);
+  if (dspark_cache_.wkv3_s) sycl::free(dspark_cache_.wkv3_s, q_);
   for (EngramSlot &e : eng_slots_)
     if (e.pin) sycl::free(e.pin, q_);
 }
@@ -3645,6 +3652,86 @@ void Forward::mtp_reset() {
   q_.wait();
 }
 
+bool Forward::prepare_dspark_fused_cache(const MtpWeights &w, int slice, bool need_full) {
+  if (c_.mtp_layers != A::kDsparkStages || w.blocks.size() < static_cast<size_t>(A::kDsparkStages)) return false;
+  if (c_.head_dim != A::kD || slice < 1 || (A::kD % slice) != 0) return false;
+  if (need_full && tp4_ && slice * tp4_->ranks() != A::kD) return false;
+  const int D = c_.hidden;
+  const Fp8Mat *fm[A::kDsparkStages];
+  for (int b = 0; b < A::kDsparkStages; ++b) fm[b] = w.blocks[static_cast<size_t>(b)].fp8_mat("attn.wkv");
+  const bool all_fp8 = fm[0] && fm[1] && fm[2];
+  const bool all_bf16 = !fm[0] && !fm[1] && !fm[2];
+  if (!all_fp8 && !all_bf16) return false;
+  int blk = 0;
+  const void *kw[A::kDsparkStages] = {};
+  const void *ks[A::kDsparkStages] = {};
+  if (all_fp8) {
+    blk = fm[0]->block;
+    if (blk != 32 || (slice % blk) != 0 || (D % blk) != 0) return false;
+    for (int b = 0; b < A::kDsparkStages; ++b) {
+      if (fm[b]->block != blk || !fm[b]->w || !fm[b]->s) return false;
+      kw[b] = fm[b]->w;
+      ks[b] = fm[b]->s;
+    }
+  } else {
+    for (int b = 0; b < A::kDsparkStages; ++b) {
+      if (!w.blocks[static_cast<size_t>(b)].attn.wkv) return false;
+      kw[b] = w.blocks[static_cast<size_t>(b)].attn.wkv;
+    }
+  }
+  auto &dc = dspark_cache_;
+  const size_t kv3_elems = static_cast<size_t>(A::kWindow) * static_cast<size_t>(A::kDsparkStages) * static_cast<size_t>(A::kD);
+  if (!dc.kv3_local) {
+    dc.kv3_local = sycl::malloc_device<uint16_t>(kv3_elems, q_);
+    if (!dc.kv3_local) fail("dspark fused commit: kv3_local allocation failed");
+  }
+  if (need_full && !dc.kv3_full) {
+    dc.kv3_full = sycl::malloc_device<uint16_t>(kv3_elems, q_);
+    if (!dc.kv3_full) fail("dspark fused commit: kv3_full allocation failed");
+  }
+  if (!dc.rope_tbl) {
+    dc.rope_tbl = sycl::malloc_device<float>(static_cast<size_t>(A::kWindow) * static_cast<size_t>(A::kRope), q_);
+    if (!dc.rope_tbl) fail("dspark fused commit: rope_tbl allocation failed");
+  }
+  const bool hit = (dc.key_fp8 == all_fp8 && dc.key_slice == slice && dc.key_D == D && dc.key_block == blk &&
+                    dc.key_w[0] == kw[0] && dc.key_w[1] == kw[1] && dc.key_w[2] == kw[2] &&
+                    dc.key_s[0] == ks[0] && dc.key_s[1] == ks[1] && dc.key_s[2] == ks[2]);
+  if (!hit) {
+    q_.wait();
+    dc.key_slice = 0;
+    dc.key_D = 0;
+    dc.key_block = 0;
+    for (int b = 0; b < A::kDsparkStages; ++b) { dc.key_w[b] = nullptr; dc.key_s[b] = nullptr; }
+    if (dc.wkv3_bf16) { sycl::free(dc.wkv3_bf16, q_); dc.wkv3_bf16 = nullptr; }
+    if (dc.wkv3_fp8) { sycl::free(dc.wkv3_fp8, q_); dc.wkv3_fp8 = nullptr; }
+    if (dc.wkv3_s) { sycl::free(dc.wkv3_s, q_); dc.wkv3_s = nullptr; }
+    if (all_fp8) {
+      const size_t wb = static_cast<size_t>(slice) * static_cast<size_t>(D);
+      const size_t sb = static_cast<size_t>(slice / blk) * static_cast<size_t>(D / blk);
+      dc.wkv3_fp8 = sycl::malloc_device<uint8_t>(static_cast<size_t>(A::kDsparkStages) * wb, q_);
+      dc.wkv3_s = sycl::malloc_device<uint8_t>(static_cast<size_t>(A::kDsparkStages) * sb, q_);
+      if (!dc.wkv3_fp8 || !dc.wkv3_s) fail("dspark fused commit: stacked fp8 wkv allocation failed");
+      for (int b = 0; b < A::kDsparkStages; ++b) {
+        q_.memcpy(dc.wkv3_fp8 + static_cast<size_t>(b) * wb, kw[b], wb);
+        q_.memcpy(dc.wkv3_s + static_cast<size_t>(b) * sb, ks[b], sb);
+      }
+    } else {
+      const size_t we = static_cast<size_t>(slice) * static_cast<size_t>(D);
+      dc.wkv3_bf16 = sycl::malloc_device<uint16_t>(static_cast<size_t>(A::kDsparkStages) * we, q_);
+      if (!dc.wkv3_bf16) fail("dspark fused commit: stacked bf16 wkv allocation failed");
+      for (int b = 0; b < A::kDsparkStages; ++b) {
+        q_.memcpy(dc.wkv3_bf16 + static_cast<size_t>(b) * we, kw[b], we * sizeof(uint16_t));
+      }
+    }
+    dc.key_fp8 = all_fp8;
+    dc.key_slice = slice;
+    dc.key_D = D;
+    dc.key_block = blk;
+    for (int b = 0; b < A::kDsparkStages; ++b) { dc.key_w[b] = kw[b]; dc.key_s[b] = ks[b]; }
+  }
+  return true;
+}
+
 void Forward::mtp_append(const MtpWeights &w, int r0, int m, int64_t pos_first) {
   if (tp4_) return mtp_append_tp4(w, r0, m, pos_first);
   const d::Config &c = c_;
@@ -3662,6 +3749,32 @@ void Forward::mtp_append(const MtpWeights &w, int r0, int m, int64_t pos_first) 
   q_.memcpy(pos, mtp_pv_.data(), mtp_pv_.size() * 8);
   ops::fq_fp8_rows_bf16_to(q_, mx, xq, m, D);
   const float *inv = static_cast<const float *>(inv_.data());  // ratio 0: theta 10000, no YaRN
+  if (dspark_fused_commit_ && prepare_dspark_fused_cache(w, c.head_dim, false)) {
+    int t0 = 0;
+    const int n_active = A::dspark_active_window(m, t0);
+    const uint16_t *xq_act = xq + static_cast<int64_t>(t0) * D;
+    ops::trunk_gemm<uint16_t, uint16_t>(q_, xq_act, dspark_cache_.wkv3_bf16, dspark_cache_.wkv3_fp8, dspark_cache_.wkv3_s,
+                                        n_active, A::kDsparkStages * c.head_dim, D, dspark_cache_.kv3_local);
+    kd::dspark_rope_table_fill(q_, pos, t0, n_active, inv, dspark_cache_.rope_tbl);
+    A::DsparkKvPrep3Args da;
+    da.tokens = n_active;
+    da.stages = A::kDsparkStages;
+    da.tp_ranks = 1;
+    da.x = dspark_cache_.kv3_local;
+    da.x_row_stride = static_cast<int64_t>(A::kDsparkStages) * A::kD;
+    for (int b = 0; b < A::kDsparkStages; ++b) da.norm_w[b] = w.blocks[static_cast<size_t>(b)].attn.kv_norm;
+    da.eps = eps;
+    da.pos = pos + t0;
+    da.inv = inv;
+    da.rope = {dspark_cache_.rope_tbl, 0, A::kRope};
+    da.fq_fp8 = o_.fake_quant;
+    da.ring_base = s_.as<uint16_t>("mtp_ring");
+    da.ring_stage_stride = static_cast<int64_t>(A::kWindow) * A::kD;
+    da.ring_row_stride = A::kD;
+    kd::attn_kv_prep_dspark3(q_, da);
+    q_.wait();
+    return;
+  }
   for (int b = 0; b < c.mtp_layers; ++b) {
     const LayerWeights &lw = w.blocks.at(static_cast<size_t>(b));
     const Fp8Mat *f = lw.fp8_mat("attn.wkv");
@@ -4023,6 +4136,34 @@ void Forward::mtp_append_tp4(const MtpWeights &w, int r0, int m, int64_t pos_fir
   q_.memcpy(pos, mtp_pv_.data(), mtp_pv_.size() * 8);
   ops::fq_fp8_rows_bf16_to(q_, mx, xq, m, D);
   const float *inv = static_cast<const float *>(inv_.data());  // ratio 0: theta 10000, no YaRN
+  if (dspark_fused_commit_ && prepare_dspark_fused_cache(w, g.wkv_slice(), true)) {
+    int t0 = 0;
+    const int n_active = A::dspark_active_window(m, t0);
+    const uint16_t *xq_act = xq + static_cast<int64_t>(t0) * D;
+    ops::trunk_gemm<uint16_t, uint16_t>(q_, xq_act, dspark_cache_.wkv3_bf16, dspark_cache_.wkv3_fp8, dspark_cache_.wkv3_s,
+                                        n_active, A::kDsparkStages * g.wkv_slice(), D, dspark_cache_.kv3_local);
+    ex.gather_rows(rank, dspark_cache_.kv3_local, dspark_cache_.kv3_full, n_active,
+                   A::kDsparkStages * g.wkv_slice(), A::kDsparkStages * c.head_dim, 2);
+    kd::dspark_rope_table_fill(q_, pos, t0, n_active, inv, dspark_cache_.rope_tbl);
+    A::DsparkKvPrep3Args da;
+    da.tokens = n_active;
+    da.stages = A::kDsparkStages;
+    da.tp_ranks = ranks;
+    da.x = dspark_cache_.kv3_full;
+    da.x_row_stride = static_cast<int64_t>(A::kDsparkStages) * A::kD;
+    for (int b = 0; b < A::kDsparkStages; ++b) da.norm_w[b] = w.blocks[static_cast<size_t>(b)].attn.kv_norm;
+    da.eps = eps;
+    da.pos = pos + t0;
+    da.inv = inv;
+    da.rope = {dspark_cache_.rope_tbl, 0, A::kRope};
+    da.fq_fp8 = o_.fake_quant;
+    da.ring_base = s_.as<uint16_t>("mtp_ring");
+    da.ring_stage_stride = static_cast<int64_t>(A::kWindow) * A::kD;
+    da.ring_row_stride = A::kD;
+    kd::attn_kv_prep_dspark3(q_, da);
+    q_.wait();
+    return;
+  }
   for (int b = 0; b < c.mtp_layers; ++b) {
     const LayerWeights &lw = w.blocks.at(static_cast<size_t>(b));
     const Fp8Mat *f = lw.fp8_mat("attn.wkv");

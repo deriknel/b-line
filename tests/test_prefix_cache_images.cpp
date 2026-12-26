@@ -11,7 +11,8 @@
 //      - Text-only prefix caching unchanged.
 //   4. Tier-2 KvSpillIndex ver=1 (text-only backward compat) and ver=2 (media_spans persistence + anti-collision)
 //      + full BatchEngine Tier-2 eviction & reload over an image-bearing prefix.
-//   5. MediaEmbLruCache bounded LRU behavior (ViT skip on cache hit, 1-px miss, LRU eviction, cap=0 disable).
+//   5. MediaEmbLruCache bounded LRU behavior (ViT skip on cache hit, 1-px miss, LRU eviction, cap=0 disable) and its
+//      XEN_VISION_EMB_CACHE_MB size.
 //
 // No GPU, no checkpoint, no network.
 // Copyright 2026 nxtlvltech. Apache-2.0 (see LICENSE, NOTICE).
@@ -818,6 +819,25 @@ void test_media_emb_lru_cache() {
   expect(off.size() == 0 && off.get(k1) == nullptr, "emb cache: max_bytes=0 disables cache cleanly");
 }
 
+// XEN_VISION_EMB_CACHE_MB: a long screenshot session needs more than 4 GiB (13 KiB per image token on Muse), and an LRU
+// smaller than the conversation's images misses on every one of them each turn.
+void test_media_emb_cache_env() {
+  const char *old = std::getenv("XEN_VISION_EMB_CACHE_MB");
+  const std::string saved = old ? old : "";
+  auto bytes_for = [](const char *v) {
+    if (v) ::setenv("XEN_VISION_EMB_CACHE_MB", v, 1);
+    else ::unsetenv("XEN_VISION_EMB_CACHE_MB");
+    return core::media_emb_cache_default_bytes();
+  };
+  constexpr size_t kMiB = 1024ull * 1024ull;
+  expect(bytes_for(nullptr) == 128 * kMiB && bytes_for("") == 128 * kMiB && bytes_for("12x") == 128 * kMiB && bytes_for("-1") == 128 * kMiB,
+         "emb cache env: 128 MiB when unset, empty or not a number");
+  expect(bytes_for("0") == 0, "emb cache env: 0 turns the cache off");
+  expect(bytes_for("4096") == 4096 * kMiB && bytes_for("16384") == 16384 * kMiB, "emb cache env: 4 GiB and 16 GiB are taken as given");
+  expect(bytes_for("99999999") == 65536 * kMiB, "emb cache env: clamped to 64 GiB");
+  bytes_for(old ? saved.c_str() : nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -828,6 +848,7 @@ int main() {
     test_batch_engine_two_images_and_mid_image_clamp();
     test_kv_spill_index_and_engine_reload();
     test_media_emb_lru_cache();
+    test_media_emb_cache_env();
   } catch (const std::exception &ex) {
     std::printf("[FAIL] uncaught exception: %s\n", ex.what());
     ++g_failures;
