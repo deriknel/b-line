@@ -397,6 +397,44 @@ void maybe_run_gpu_parity() {
       std::printf("[GPU PASS] IQ fmt=%d ESIMD k=%d: CPU==GPU max_err=%.2e\n", static_cast<int>(fmt), k, err);
       check(err < 1e-3f, "GPU IQ ESIMD matches CPU host ref (< 1e-3)");
     }
+    // M=32 prefill kernel: one part-filled job, and one expert split over a full and a part-filled job
+    for (int k : {1, 17, 40}) {
+      std::vector<uint16_t> in_h(40u * H);
+      for (auto &v : in_h) v = f32_to_bf16(xd(rng));
+      std::vector<int32_t> pos(k);
+      std::vector<float> wt(k);
+      Hy41IqPrefill32Job jh[2]{};
+      for (int t = 0; t < k; ++t) {
+        pos[t] = 39 - t;  // not in row order
+        wt[t] = 0.125f + 0.01f * static_cast<float>(t);
+        Hy41IqPrefill32Job &jb = jh[t / 32];
+        jb.gu_soa16 = gu_sd;
+        jb.dn_soa16 = dn_sd;
+        jb.tok_pos[jb.n_tok] = pos[t];
+        jb.tok_w[jb.n_tok++] = wt[t];
+      }
+      bf16 *in_d = sycl::malloc_device<bf16>(in_h.size(), q);
+      bf16 *act32_d = sycl::malloc_device<bf16>(64u * I, q);
+      float *part32_d = sycl::malloc_device<float>(64u * H, q);
+      float *out32_d = sycl::malloc_device<float>(40u * H, q);
+      Hy41IqPrefill32Job *j32_d = sycl::malloc_device<Hy41IqPrefill32Job>(2, q);
+      q.memcpy(in_d, in_h.data(), in_h.size() * 2);
+      q.memcpy(j32_d, jh, sizeof(jh)).wait();
+      k_hy41_moe_iq_soa16_prefill32_xmx(q, 40, (k + 31) / 32, H, I, fmt, fmt, tabs, in_d, j32_d, 10.0f, act32_d, part32_d, out32_d);
+      std::vector<float> gpu_out(40u * H), cpu_out(40u * H);
+      q.memcpy(gpu_out.data(), out32_d, gpu_out.size() * 4).wait();
+      Hy41IqHostJob hj{gu_raw.data(), dn_raw.data(), pos.data(), wt.data(), k};
+      hy41_moe_iq_host_ref(40, H, I, 10.0f, fmt, in_h.data(), &hj, 1, cpu_out.data(), true);
+      const float err = max_abs_err(cpu_out, gpu_out);
+      float peak = 0.0f;
+      for (float v : cpu_out) peak = std::max(peak, std::fabs(v));
+      std::printf("[GPU] IQ fmt=%d M=32 prefill k=%d: CPU vs GPU max_err=%.2e of %.1f\n", static_cast<int>(fmt), k, err, peak);
+      // Relative: a few of the 20,480 activations sit on a bf16 rounding edge, and the order of the sums decides which
+      // way they go (the M=8 kernel moves as much on these inputs).
+      check(err < 1e-3f * peak, "GPU IQ M=32 prefill matches CPU host ref (< 1e-3 of the largest output)");
+      for (void *p : {static_cast<void *>(in_d), static_cast<void *>(act32_d), static_cast<void *>(part32_d),
+                      static_cast<void *>(out32_d), static_cast<void *>(j32_d)}) sycl::free(p, q);
+    }
     sycl::free(gu_sd, q);
     sycl::free(dn_sd, q);
   }

@@ -198,6 +198,24 @@ void k_hy41_moe_iq_batched_esimd(sycl::queue &q, int total_rows, int n_jobs, int
                                  float *lat_out_f32, bool zero_out = true, int max_nt_hint = 8);
 
 
+// M=32 IQ prefill: decodes each expert's weights once per 32 tokens instead of once per 8. jobs_dev may hold any number
+// of jobs; the scratch buffers need kHy41IqPrefill32Wave * 32 rows each. q must be in-order. Overwrites lat_out_f32.
+inline constexpr int kHy41IqPrefill32Wave = 256;
+struct Hy41IqPrefill32Job {
+  const uint16_t *gu_soa16;
+  const uint16_t *dn_soa16;
+  int32_t tok_pos[32];
+  float tok_w[32];
+  int32_t n_tok;  // 1..32
+  int32_t pad;
+};
+static_assert(sizeof(Hy41IqPrefill32Job) == 280, "compact M=32 IQ prefill job descriptor");
+
+void k_hy41_moe_iq_soa16_prefill32_xmx(sycl::queue &q, int total_rows, int n_jobs, int moe_hidden, int moe_inter,
+                                       Hy41IqFmt gu_fmt, Hy41IqFmt dn_fmt, const Hy41IqTablesDev &tables,
+                                       const bf16 *lat_in, const Hy41IqPrefill32Job *jobs_dev, float swiglu_limit,
+                                       bf16 *act_scratch, float *part_scratch, float *lat_out_f32);
+
 // ---------------------------------------------------------------------------
 // 3) Unified Mixed-Matrix (gu_fmt, dn_fmt) Wave 1 + Wave 2 Dispatch
 //    Supports every Team 1 Wave 1 & Wave 2 per-layer mix with 0 extra user flags:
