@@ -822,8 +822,99 @@ static void test_iq_s8_sign_pack_and_grids() {
   check(ok, "sign_pack4_s8 zero-carry bit-exact across 6^4 x 16 sign combinations (incl. mag=0,43,127)");
 }
 
+
+static void test_pf64_contracts_and_repack_v2_math() {
+  // 1) Verify M=64 job struct contracts & V2 tile-fused repack geometry (NB=6, NU16 in {33, 41, 55})
+  static_assert(sizeof(Hy41Int4Prefill64Job) <= 600, "compact M=64 INT4 job");
+  static_assert(sizeof(Hy41IqPrefill64Job) <= 600, "compact M=64 IQ job");
+  const Hy41IqFmt fmts[3] = {Hy41IqFmt::iq2xxs, Hy41IqFmt::iq2s, Hy41IqFmt::iq3s};
+  for (Hy41IqFmt fmt : fmts) {
+    const int n_u16 = static_cast<int>(hy41_iq_block_bytes(fmt) / 2u);
+    const int nb = 6;
+    const int row_u32 = (nb * n_u16) / 2;
+    const int tile_u32 = 16 * row_u32;
+    if ((row_u32 & 1) != 1 || (tile_u32 % 16) != 0) {
+      std::fprintf(stderr, "FAIL: V2 repack bank-conflict-free invariant violated for n_u16=%d\n", n_u16);
+      std::exit(1);
+    }
+    // Verify exact software simulation of V2 paired-u32 tile-fused transpose matches repack_hy41_iq_soa16 bit-for-bit!
+    const int n_exp = 2, out_dim = 32, cols = nb * 256;
+    const size_t total_bytes = static_cast<size_t>(n_exp) * static_cast<size_t>(out_dim) *
+                               static_cast<size_t>(nb) * hy41_iq_block_bytes(fmt);
+    std::vector<uint8_t> raw(total_bytes), ref(total_bytes), sim(total_bytes, 0);
+    for (size_t i = 0; i < total_bytes; ++i) raw[i] = static_cast<uint8_t>((i * 131u + 29u + static_cast<size_t>(n_u16)) & 0xFFu);
+    repack_hy41_iq_soa16(raw.data(), ref.data(), n_exp, out_dim, cols, fmt);
+
+    const uint32_t *src_u32 = reinterpret_cast<const uint32_t *>(raw.data());
+    uint16_t *dst_u16 = reinterpret_cast<uint16_t *>(sim.data());
+    const int n_tiles = out_dim / 16;
+    const int kPairs = (n_u16 + 1) / 2;
+    for (int et = 0; et < n_exp * n_tiles; ++et) {
+      const uint32_t *tile_src = src_u32 + static_cast<size_t>(et) * static_cast<size_t>(tile_u32);
+      uint16_t *tile_dst = dst_u16 + static_cast<size_t>(et) * static_cast<size_t>(nb * n_u16 * 16);
+      for (int b = 0; b < nb; ++b) {
+        const int b_u16 = b * n_u16;
+        const bool odd = (b_u16 & 1) != 0;
+        const int b_u32 = b_u16 >> 1;
+        uint16_t *dst_b = tile_dst + static_cast<size_t>(b * n_u16 * 16);
+        for (int p = 0; p < kPairs; ++p) {
+          for (int r = 0; r < 16; ++r) {
+            const uint32_t c0 = tile_src[r * row_u32 + b_u32 + p];
+            uint16_t lo = 0, hi = 0;
+            if (!odd) {
+              lo = static_cast<uint16_t>(c0 & 0xFFFFu);
+              hi = static_cast<uint16_t>(c0 >> 16);
+            } else {
+              lo = static_cast<uint16_t>(c0 >> 16);
+              if (p * 2 + 1 < n_u16) {
+                const uint32_t c1 = tile_src[r * row_u32 + b_u32 + p + 1];
+                hi = static_cast<uint16_t>(c1 & 0xFFFFu);
+              }
+            }
+            dst_b[(p * 2) * 16 + r] = lo;
+            if (p * 2 + 1 < n_u16) dst_b[(p * 2 + 1) * 16 + r] = hi;
+          }
+        }
+      }
+    }
+    if (sim != ref) {
+      std::fprintf(stderr, "FAIL: V2 repack sim != ref for n_u16=%d\n", n_u16);
+      std::exit(1);
+    }
+  }
+  // 2) Verify 2D L2 N-stripe bijection for representative (n_wg_m, n_wg_n, n_stripe) shapes (qkvg, oproj, qb, odd tail)
+  const int cases[4][3] = {{64, 80, 12}, {64, 24, 6}, {64, 64, 12}, {17, 13, 6}};
+  for (const auto &c : cases) {
+    const int n_wg_m = c[0], n_wg_n = c[1], n_stripe = c[2];
+    const int total = n_wg_m * n_wg_n;
+    std::vector<int> seen(static_cast<size_t>(total), 0);
+    const int wgs_per_stripe = n_wg_m * n_stripe;
+    for (int wg_id = 0; wg_id < total; ++wg_id) {
+      const int stripe = wg_id / wgs_per_stripe;
+      const int srem = wg_id - stripe * wgs_per_stripe;
+      const int sn0 = stripe * n_stripe;
+      const int sw = (sn0 + n_stripe <= n_wg_n) ? n_stripe : (n_wg_n - sn0);
+      const int wg_m = srem / sw;
+      const int wg_n = sn0 + (srem - wg_m * sw);
+      if (wg_m < 0 || wg_m >= n_wg_m || wg_n < 0 || wg_n >= n_wg_n) {
+        std::fprintf(stderr, "FAIL: L2 swizzle out of bounds\n");
+        std::exit(1);
+      }
+      seen[static_cast<size_t>(wg_m * n_wg_n + wg_n)] += 1;
+    }
+    for (int v : seen) {
+      if (v != 1) {
+        std::fprintf(stderr, "FAIL: L2 swizzle not a bijection\n");
+        std::exit(1);
+      }
+    }
+  }
+  std::printf("PASS: test_pf64_contracts_and_repack_v2_math (IQ2_XXS/IQ2_S/IQ3_S bit-exact + L2 swizzle bijection)\n");
+}
+
 int main() {
   test_iq_s8_sign_pack_and_grids();
+  test_pf64_contracts_and_repack_v2_math();
   test_cpu_moe_parity_and_async();
   test_hot_ranker();
   test_iq_soa16_and_dequant();

@@ -220,8 +220,12 @@ struct CardScratch {
   Hy41Int4PrefillJob *pf_i4_jobs_host = nullptr;     // [256] pinned host staging
   Hy41Int4Prefill32Job *pf_i4_jobs32_dev = nullptr;  // [256] M=32 cooperative-SLM prefill jobs
   Hy41Int4Prefill32Job *pf_i4_jobs32_host = nullptr; // [256] pinned host staging
-  Hy41IqPrefill32Job *pf_iq_jobs32_dev = nullptr;    // [256] M=32 cooperative-SLM IQ prefill jobs
-  Hy41IqPrefill32Job *pf_iq_jobs32_host = nullptr;   // [256] pinned host staging
+  Hy41IqPrefill32Job *pf_iq_jobs32_dev = nullptr;    // [2048] M=32 cooperative-SLM IQ prefill jobs
+  Hy41IqPrefill32Job *pf_iq_jobs32_host = nullptr;   // [2048] pinned host staging
+  Hy41Int4Prefill64Job *pf_i4_jobs64_dev = nullptr;  // [1024] M=64 32-thread weight-reuse INT4 prefill jobs
+  Hy41Int4Prefill64Job *pf_i4_jobs64_host = nullptr; // [1024] pinned host staging
+  Hy41IqPrefill64Job *pf_iq_jobs64_dev = nullptr;    // [1024] M=64 32-thread weight-reuse IQ prefill jobs
+  Hy41IqPrefill64Job *pf_iq_jobs64_host = nullptr;   // [1024] pinned host staging
   bf16 *mlp_out = nullptr;          // [max_rows, H]
   float *router_lg = nullptr;       // [max_rows, 512]
   int32_t *topk_idx = nullptr;      // [max_rows, 16]
@@ -334,6 +338,16 @@ struct CardScratch {
   Hy41IqBatchedJob *pf_cold_iq_dev[2] = {nullptr, nullptr};
   Hy41IqPrefill32Job *pf_cold_iq32_host[2] = {nullptr, nullptr};
   Hy41IqPrefill32Job *pf_cold_iq32_dev[2] = {nullptr, nullptr};
+  Hy41Int4Prefill64Job *pf_cold_jobs64_host[2] = {nullptr, nullptr};
+  Hy41Int4Prefill64Job *pf_cold_jobs64_dev[2] = {nullptr, nullptr};
+  Hy41IqPrefill64Job *pf_cold_iq64_host[2] = {nullptr, nullptr};
+  Hy41IqPrefill64Job *pf_cold_iq64_dev[2] = {nullptr, nullptr};
+  int pf_hot_interleave_total = 0;
+  int pf_hot_interleave_next = 0;
+  int pf_hot_interleave_slice = 0;
+  bool pf_hot_interleave_active = false;
+  bool pf_hot_interleave_is_iq = false;
+  bool pf_hot_interleave_need_int4 = false;
   Hy41Int4BatchedJob *pf_cold_i4_host[2] = {nullptr, nullptr};
   Hy41Int4BatchedJob *pf_cold_i4_dev[2] = {nullptr, nullptr};
   std::vector<rt::ColdExpertGroup> pf_groups;
@@ -506,9 +520,19 @@ struct Model::Impl {
     bool enabled = false;
     double ihc_ms = 0, qkv_qb_ms = 0, absorb_kv_ms = 0, idx_ms = 0, mla_ms = 0, projv_o_ms = 0;
     double attn_ar_ms = 0, moe_route_ms = 0, moe_exec_ms = 0, moe_post_ms = 0, engram_ms = 0;
+    double sub_qkvg_ms = 0, sub_qa_kv_ms = 0, sub_abs_q_ms = 0, sub_idx_only_ms = 0;
+    double sub_projv_only_ms = 0, sub_oproj_ms = 0;
+    double sub_moe_plan_ms = 0, sub_moe_hot_ms = 0, sub_moe_bcs_wait_ms = 0;
+    double sub_moe_repack_ms = 0, sub_moe_cold_comp_ms = 0;
+    int sub_hot_jobs = 0, sub_cold_jobs = 0, sub_cold_groups = 0;
     void reset() {
       ihc_ms = qkv_qb_ms = absorb_kv_ms = idx_ms = mla_ms = projv_o_ms = 0;
       attn_ar_ms = moe_route_ms = moe_exec_ms = moe_post_ms = engram_ms = 0;
+      sub_qkvg_ms = sub_qa_kv_ms = sub_abs_q_ms = sub_idx_only_ms = 0;
+      sub_projv_only_ms = sub_oproj_ms = 0;
+      sub_moe_plan_ms = sub_moe_hot_ms = sub_moe_bcs_wait_ms = 0;
+      sub_moe_repack_ms = sub_moe_cold_comp_ms = 0;
+      sub_hot_jobs = sub_cold_jobs = sub_cold_groups = 0;
     }
   } pf_prof;
 
@@ -591,6 +615,8 @@ struct Model::Impl {
   std::vector<float> pf_e_wts;
   std::vector<Hy41Int4PrefillJob> pf16_jobs_buf;
   std::vector<Hy41Int4Prefill32Job> pf32_jobs_buf;
+  std::vector<Hy41Int4Prefill64Job> pf64_jobs_buf;
+  std::vector<Hy41IqPrefill64Job> pf_iq64_jobs_buf;
   std::vector<Hy41IqPrefill32Job> pf_iq32_jobs_buf;
   std::vector<int32_t> sp_active_exps;
   std::vector<Hy41CpuExpertJob> pf_cpu_jobs_buf;
@@ -948,6 +974,10 @@ struct Model::Impl {
       s.pf_i4_jobs32_host = s.alloc_host<Hy41Int4Prefill32Job>(2048u);
       s.pf_iq_jobs32_dev = s.alloc_dev<Hy41IqPrefill32Job>(2048u);
       s.pf_iq_jobs32_host = s.alloc_host<Hy41IqPrefill32Job>(2048u);
+      s.pf_i4_jobs64_dev = s.alloc_dev<Hy41Int4Prefill64Job>(1024u);
+      s.pf_i4_jobs64_host = s.alloc_host<Hy41Int4Prefill64Job>(1024u);
+      s.pf_iq_jobs64_dev = s.alloc_dev<Hy41IqPrefill64Job>(1024u);
+      s.pf_iq_jobs64_host = s.alloc_host<Hy41IqPrefill64Job>(1024u);
       s.mlp_out = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.hidden));
       s.router_lg = s.alloc_dev<float>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.n_routed_experts));
       s.topk_idx = s.alloc_dev<int32_t>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.topk));
@@ -1044,6 +1074,10 @@ struct Model::Impl {
             s.pf_cold_iq_dev[b] = s.alloc_dev<Hy41IqBatchedJob>(static_cast<size_t>(kHy41PfColdMaxJobs));
             s.pf_cold_iq32_host[b] = s.alloc_host<Hy41IqPrefill32Job>(static_cast<size_t>(kHy41PfColdMaxJobs));
             s.pf_cold_iq32_dev[b] = s.alloc_dev<Hy41IqPrefill32Job>(static_cast<size_t>(kHy41PfColdMaxJobs));
+            s.pf_cold_jobs64_host[b] = s.alloc_host<Hy41Int4Prefill64Job>(128u);
+            s.pf_cold_jobs64_dev[b] = s.alloc_dev<Hy41Int4Prefill64Job>(128u);
+            s.pf_cold_iq64_host[b] = s.alloc_host<Hy41IqPrefill64Job>(128u);
+            s.pf_cold_iq64_dev[b] = s.alloc_dev<Hy41IqPrefill64Job>(128u);
             s.pf_cold_i4_host[b] = s.alloc_host<Hy41Int4BatchedJob>(static_cast<size_t>(kHy41PfColdMaxJobs));
             s.pf_cold_i4_dev[b] = s.alloc_dev<Hy41Int4BatchedJob>(static_cast<size_t>(kHy41PfColdMaxJobs));
           }
@@ -1522,15 +1556,19 @@ struct Model::Impl {
     static const bool use_moe_pf_onednn_env = env_flag_on("XEN_HY41_MOE_PF_ONEDNN", false);
     const bool use_moe_pf_onednn = use_moe_pf_onednn_env && (cfg.hadamard_block == 0);
     static const bool use_moe_pf_m32 = env_flag_on("XEN_HY41_MOE_PF_M32", true);
+    static const bool use_moe_pf_m64 = env_flag_on("XEN_HY41_MOE_PF_M64", true);
     static const bool use_moe_pf_s8 = env_flag_on("XEN_HY41_MOE_PF_S8", true);
+    static const bool use_interleave_hc = env_flag_on("XEN_HY41_PF_INTERLEAVE_HC", true);
     const bool allow_xmx = use_moe_pf_onednn && (rows >= 32) && (rows <= 512);
     static const bool use_moe_iq_pf32 = env_flag_on("XEN_HY41_MOE_IQ_PF32", true);
     const bool do_pf_m32 = (!allow_xmx && rows > 16 && use_moe_pf_m32 && use_moe_pf_s8 &&
                             ((cfg.moe_intermediate / 16) % 8 == 0) && ((cfg.moe_hidden / 16) % 8 == 0));
+    const bool do_pf_m64 = (do_pf_m32 && use_moe_pf_m64 && rows >= 512);
     const bool do_pf_iq32 = (rows > 8 && use_moe_iq_pf32 &&
                              ((cfg.moe_intermediate / 16) % 8 == 0) && ((cfg.moe_hidden / 16) % 8 == 0) &&
                              (cfg.moe_hidden % 256 == 0) && (cfg.moe_intermediate % 256 == 0));
-    const int job_m_cap = do_pf_m32 ? 32 : 16;
+    const bool do_pf_iq64 = (do_pf_iq32 && use_moe_pf_m64 && rows >= 512);
+    const int job_m_cap = do_pf_m64 ? 64 : (do_pf_m32 ? 32 : 16);
     // Check if ALL ranks can write directly into s.moe_post_in (100% pure-VRAM single-wave INT4 or IQ Pf32 prefill)
     bool all_direct_bf16 = (!allow_xmx && rows > 8 && cpu_jobs.empty());
     if (all_direct_bf16) {
@@ -1542,13 +1580,16 @@ struct Model::Impl {
           all_direct_bf16 = false;
           break;
         }
-        const int cap_r = l_iq ? 32 : job_m_cap;
+        const bool l_iq1 = (lw.gu_fmt == Hy41MatrixFmt::iq1s || lw.gu_fmt == Hy41MatrixFmt::iq1m ||
+                            lw.dn_fmt == Hy41MatrixFmt::iq1s || lw.dn_fmt == Hy41MatrixFmt::iq1m);
+        const int cap_r = l_iq ? ((do_pf_iq64 && !l_iq1) ? 64 : 32) : job_m_cap;
+        const int max_direct_j = (cap_r == 64) ? 128 : 256;
         int nj_est = 0;
         for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
           const int nt = e_cnt[lw.e_begin + loc_e];
           if (nt > 0) nj_est += (nt + cap_r - 1) / cap_r;
         }
-        if (nj_est > 256) {
+        if (nj_est > max_direct_j) {
           all_direct_bf16 = false;
           break;
         }
@@ -1575,6 +1616,11 @@ struct Model::Impl {
       sc.pf_streamer.submit_group(b, sc.pf_group_spans.data() + grp.span_begin, static_cast<size_t>(grp.n_spans));
     };
 
+    const bool moe_pfp = pf_prof.enabled && (rows > 16);
+    auto moe_now = []() {
+      return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    double t_moe0 = moe_pfp ? moe_now() : 0.0;
     // 2a) When BCS cold streaming is active, deterministically plan cold groups and kick Group 0 DMA
     //     BEFORE launching hot VRAM experts so Group 0 streams over PCIe concurrently with hot MoE compute!
     if (use_pf_pcie_stream) {
@@ -1610,16 +1656,25 @@ struct Model::Impl {
         hb.gu_b = gu_iq ? nullptr : reinterpret_cast<const uint8_t *>(lw.gu_scale_host);
         hb.dn_a = dn_iq ? lw.dn_iq_raw_host : reinterpret_cast<const uint8_t *>(lw.dn_packed_host);
         hb.dn_b = dn_iq ? nullptr : reinterpret_cast<const uint8_t *>(lw.dn_scale_host);
-        const int cold_job_m_cap = (gu_iq || dn_iq) ? (do_pf_iq32 ? 32 : 8) : (do_pf_m32 ? 32 : 16);
+        const bool l_iq1 = (lw.gu_fmt == Hy41MatrixFmt::iq1s || lw.gu_fmt == Hy41MatrixFmt::iq1m ||
+                            lw.dn_fmt == Hy41MatrixFmt::iq1s || lw.dn_fmt == Hy41MatrixFmt::iq1m);
+        const int cold_job_m_cap = (gu_iq || dn_iq) ? ((do_pf_iq64 && !l_iq1) ? 64 : (do_pf_iq32 ? 32 : 8))
+                                                    : (do_pf_m64 ? 64 : (do_pf_m32 ? 32 : 16));
+        const int cold_max_jobs = (cold_job_m_cap == 64) ? 128 : kHy41PfColdMaxJobs;
         rt::plan_cold_expert_groups(
             s.pf_cold_cnt_tmp.data(), cold_e, s.pf_layer_layout, hb,
             s.pf_streamer.stage_slab(0), s.pf_streamer.stage_slab(1),
-            cold_job_m_cap, kHy41PfColdMaxJobs,
+            cold_job_m_cap, cold_max_jobs,
             s.pf_groups, s.pf_group_ces, s.pf_group_spans);
         if (!s.pf_groups.empty()) {
           kick_bcs_group(s, 0, s.pf_groups[0]);
         }
       }
+    }
+    if (moe_pfp) {
+      double t1 = moe_now();
+      pf_prof.sub_moe_plan_ms += t1 - t_moe0;
+      t_moe0 = t1;
     }
 
     for (int rank = 0; rank < tp; ++rank) {
@@ -1642,8 +1697,117 @@ struct Model::Impl {
       std::vector<XmxExpertSpan> xmx_spans;
       int pf_flat_n = 0;
       const bool layer_has_iq = hy41_fmt_is_iq(lw.gu_fmt) || hy41_fmt_is_iq(lw.dn_fmt);
+      s.pf_hot_interleave_active = false;
+      s.pf_hot_interleave_total = 0;
+      s.pf_hot_interleave_next = 0;
+      s.pf_hot_interleave_slice = 0;
       if (layer_has_iq) {
         const bool need_int4 = (lw.gu_fmt == Hy41MatrixFmt::int4) || (lw.dn_fmt == Hy41MatrixFmt::int4);
+        const bool layer_has_iq1 = (lw.gu_fmt == Hy41MatrixFmt::iq1s || lw.gu_fmt == Hy41MatrixFmt::iq1m ||
+                                    lw.dn_fmt == Hy41MatrixFmt::iq1s || lw.dn_fmt == Hy41MatrixFmt::iq1m);
+        if (do_pf_iq64 && !layer_has_iq1 && (!need_int4 || lw.int4_is_soa16)) {
+          pf_iq64_jobs_buf.clear();
+          if (need_int4) pf64_jobs_buf.clear();
+          for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
+            const int slot = lw.local_to_slot[static_cast<size_t>(loc_e)];
+            if (slot < 0 || slot >= lw.hot_experts) continue;
+            const int g_e = lw.e_begin + loc_e;
+            const int nt = e_cnt[g_e];
+            if (nt <= 0) continue;
+            const int32_t *toks = e_tok_flat + e_off[g_e];
+            const float *wts = e_wt_flat + e_off[g_e];
+            for (int off = 0; off < nt; off += 64) {
+              const int cnt = std::min(64, nt - off);
+              Hy41IqPrefill64Job qjb{};
+              qjb.gu_soa16 = lw.gu_iq_soa16_dev ? (lw.gu_iq_soa16_dev + static_cast<size_t>(slot) * lw.gu_iq_expert_u16) : nullptr;
+              qjb.dn_soa16 = lw.dn_iq_soa16_dev ? (lw.dn_iq_soa16_dev + static_cast<size_t>(slot) * lw.dn_iq_expert_u16) : nullptr;
+              qjb.n_tok = cnt;
+              for (int j = 0; j < cnt; ++j) {
+                qjb.tok_pos[j] = toks[off + j];
+                qjb.tok_w[j] = wts[off + j];
+              }
+              pf_iq64_jobs_buf.push_back(qjb);
+              if (need_int4) {
+                Hy41Int4Prefill64Job ijb{};
+                ijb.gu_packed = lw.gu_packed_dev ? (lw.gu_packed_dev + static_cast<size_t>(slot) * gu_pk_e) : nullptr;
+                ijb.gu_scale = lw.gu_scale_dev ? (lw.gu_scale_dev + static_cast<size_t>(slot) * gu_sc_e) : nullptr;
+                ijb.dn_packed = lw.dn_packed_dev ? (lw.dn_packed_dev + static_cast<size_t>(slot) * dn_pk_e) : nullptr;
+                ijb.dn_scale = lw.dn_scale_dev ? (lw.dn_scale_dev + static_cast<size_t>(slot) * dn_sc_e) : nullptr;
+                ijb.n_tok = cnt;
+                for (int j = 0; j < cnt; ++j) {
+                  ijb.tok_pos[j] = toks[off + j];
+                  ijb.tok_w[j] = wts[off + j];
+                }
+                pf64_jobs_buf.push_back(ijb);
+              }
+            }
+          }
+          if (moe_pfp && rank == 0) pf_prof.sub_hot_jobs += static_cast<int>(pf_iq64_jobs_buf.size());
+          const int post_stride = cfg.moe_hidden + lw.shared_inter_local;
+          if (all_direct_bf16) {
+            const int nj = static_cast<int>(pf_iq64_jobs_buf.size());
+            if (nj > 0) {
+              std::memcpy(s.pf_iq_jobs64_host, pf_iq64_jobs_buf.data(), static_cast<size_t>(nj) * sizeof(Hy41IqPrefill64Job));
+              q.memcpy(s.pf_iq_jobs64_dev, s.pf_iq_jobs64_host, static_cast<size_t>(nj) * sizeof(Hy41IqPrefill64Job));
+              if (need_int4) {
+                std::memcpy(s.pf_i4_jobs64_host, pf64_jobs_buf.data(), static_cast<size_t>(nj) * sizeof(Hy41Int4Prefill64Job));
+                q.memcpy(s.pf_i4_jobs64_dev, s.pf_i4_jobs64_host, static_cast<size_t>(nj) * sizeof(Hy41Int4Prefill64Job));
+              }
+            }
+            k_hy41_moe_mixed_prefill64_xmx(
+                q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
+                lw.gu_fmt, lw.dn_fmt, &wcard.iq_tables, lat_in_moe,
+                need_int4 ? s.pf_i4_jobs64_dev : nullptr, s.pf_iq_jobs64_dev,
+                cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/false,
+                s.moe_post_in, post_stride, cfg.hadamard_block);
+          } else if (pf_iq64_jobs_buf.empty()) {
+            q.memset(s.lat_out_f32, 0, static_cast<size_t>(rows) * static_cast<size_t>(cfg.moe_hidden) * 4);
+          } else if (use_pf_pcie_stream && use_interleave_hc && !s.pf_groups.empty() && pf_iq64_jobs_buf.size() <= 1024u) {
+            const int H = static_cast<int>(pf_iq64_jobs_buf.size());
+            const int K = static_cast<int>(s.pf_groups.size());
+            std::memcpy(s.pf_iq_jobs64_host, pf_iq64_jobs_buf.data(), static_cast<size_t>(H) * sizeof(Hy41IqPrefill64Job));
+            q.memcpy(s.pf_iq_jobs64_dev, s.pf_iq_jobs64_host, static_cast<size_t>(H) * sizeof(Hy41IqPrefill64Job));
+            if (need_int4) {
+              std::memcpy(s.pf_i4_jobs64_host, pf64_jobs_buf.data(), static_cast<size_t>(H) * sizeof(Hy41Int4Prefill64Job));
+              q.memcpy(s.pf_i4_jobs64_dev, s.pf_i4_jobs64_host, static_cast<size_t>(H) * sizeof(Hy41Int4Prefill64Job));
+            }
+            const int slice = std::clamp((H + K) / (K + 1), 1, 128);
+            const int cnt0 = std::min(slice, H);
+            k_hy41_moe_mixed_prefill64_xmx(
+                q, rows, cnt0, cfg.moe_hidden, cfg.moe_intermediate,
+                lw.gu_fmt, lw.dn_fmt, &wcard.iq_tables, lat_in_moe,
+                need_int4 ? s.pf_i4_jobs64_dev : nullptr, s.pf_iq_jobs64_dev,
+                cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.lat_out_f32,
+                /*zero_out=*/true, nullptr, 0, cfg.hadamard_block);
+            s.pf_hot_interleave_total = H;
+            s.pf_hot_interleave_next = cnt0;
+            s.pf_hot_interleave_slice = slice;
+            s.pf_hot_interleave_active = true;
+            s.pf_hot_interleave_is_iq = true;
+            s.pf_hot_interleave_need_int4 = need_int4;
+          } else {
+            for (size_t b0 = 0; b0 < pf_iq64_jobs_buf.size(); b0 += 1024u) {
+              const size_t bn = std::min<size_t>(1024u, pf_iq64_jobs_buf.size() - b0);
+              std::memcpy(s.pf_iq_jobs64_host, pf_iq64_jobs_buf.data() + b0, bn * sizeof(Hy41IqPrefill64Job));
+              q.memcpy(s.pf_iq_jobs64_dev, s.pf_iq_jobs64_host, bn * sizeof(Hy41IqPrefill64Job));
+              if (need_int4) {
+                std::memcpy(s.pf_i4_jobs64_host, pf64_jobs_buf.data() + b0, bn * sizeof(Hy41Int4Prefill64Job));
+                q.memcpy(s.pf_i4_jobs64_dev, s.pf_i4_jobs64_host, bn * sizeof(Hy41Int4Prefill64Job));
+              }
+              for (size_t w0 = 0; w0 < bn; w0 += 128u) {
+                const int nj = static_cast<int>(std::min<size_t>(128u, bn - w0));
+                k_hy41_moe_mixed_prefill64_xmx(
+                    q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
+                    lw.gu_fmt, lw.dn_fmt, &wcard.iq_tables, lat_in_moe,
+                    need_int4 ? (s.pf_i4_jobs64_dev + w0) : nullptr, s.pf_iq_jobs64_dev + w0,
+                    cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.lat_out_f32,
+                    /*zero_out=*/(b0 == 0 && w0 == 0), nullptr, 0, cfg.hadamard_block);
+              }
+              if (b0 + bn < pf_iq64_jobs_buf.size()) q.wait();
+            }
+          }
+          continue;
+        }
         if (do_pf_iq32 && (!need_int4 || lw.int4_is_soa16)) {
           pf_iq32_jobs_buf.clear();
           if (need_int4) pf32_jobs_buf.clear();
@@ -1797,6 +1961,83 @@ struct Model::Impl {
       }
 
       // Fast M=32 Cooperative-SLM s4x8 Single-Read-Per-Expert Prefill (reads each expert ONCE per 32 tokens!)
+      if (do_pf_m64 && lw.int4_is_soa16 && (cpu_moe || use_pf_pcie_stream || lw.hot_experts == lw.e_local)) {
+        pf64_jobs_buf.clear();
+        for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
+          const int slot = lw.local_to_slot[static_cast<size_t>(loc_e)];
+          if (slot < 0 || slot >= lw.hot_experts) continue;
+          const int g_e = lw.e_begin + loc_e;
+          const int nt = e_cnt[g_e];
+          if (nt <= 0) continue;
+          const int32_t *toks = e_tok_flat + e_off[g_e];
+          const float *wts = e_wt_flat + e_off[g_e];
+          for (int off = 0; off < nt; off += 64) {
+            const int cnt = std::min(64, nt - off);
+            Hy41Int4Prefill64Job jb{};
+            jb.gu_packed = lw.gu_packed_dev + static_cast<size_t>(slot) * gu_pk_e;
+            jb.gu_scale = lw.gu_scale_dev + static_cast<size_t>(slot) * gu_sc_e;
+            jb.dn_packed = lw.dn_packed_dev + static_cast<size_t>(slot) * dn_pk_e;
+            jb.dn_scale = lw.dn_scale_dev + static_cast<size_t>(slot) * dn_sc_e;
+            jb.n_tok = cnt;
+            for (int j = 0; j < cnt; ++j) {
+              jb.tok_pos[j] = toks[off + j];
+              jb.tok_w[j] = wts[off + j];
+            }
+            pf64_jobs_buf.push_back(jb);
+          }
+        }
+        if (moe_pfp && rank == 0) pf_prof.sub_hot_jobs += static_cast<int>(pf64_jobs_buf.size());
+        const int post_stride = cfg.moe_hidden + lw.shared_inter_local;
+        if (all_direct_bf16) {
+          const int nj = static_cast<int>(pf64_jobs_buf.size());
+          if (nj > 0) {
+            std::memcpy(s.pf_i4_jobs64_host, pf64_jobs_buf.data(), static_cast<size_t>(nj) * sizeof(Hy41Int4Prefill64Job));
+            q.memcpy(s.pf_i4_jobs64_dev, s.pf_i4_jobs64_host, static_cast<size_t>(nj) * sizeof(Hy41Int4Prefill64Job));
+          }
+          k_hy41_moe_int4_soa16_prefill64_xmx(
+              q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
+              lat_in_moe, s.pf_i4_jobs64_dev, cfg.swiglu_limit,
+              s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/false,
+              s.moe_post_in, post_stride, cfg.hadamard_block);
+        } else if (pf64_jobs_buf.empty()) {
+          q.memset(s.lat_out_f32, 0, static_cast<size_t>(rows) * static_cast<size_t>(cfg.moe_hidden) * 4);
+        } else if (use_pf_pcie_stream && use_interleave_hc && !s.pf_groups.empty() && pf64_jobs_buf.size() <= 1024u) {
+          const int H = static_cast<int>(pf64_jobs_buf.size());
+          const int K = static_cast<int>(s.pf_groups.size());
+          std::memcpy(s.pf_i4_jobs64_host, pf64_jobs_buf.data(), static_cast<size_t>(H) * sizeof(Hy41Int4Prefill64Job));
+          q.memcpy(s.pf_i4_jobs64_dev, s.pf_i4_jobs64_host, static_cast<size_t>(H) * sizeof(Hy41Int4Prefill64Job));
+          const int slice = std::clamp((H + K) / (K + 1), 1, 128);
+          const int cnt0 = std::min(slice, H);
+          k_hy41_moe_int4_soa16_prefill64_xmx(
+              q, rows, cnt0, cfg.moe_hidden, cfg.moe_intermediate,
+              lat_in_moe, s.pf_i4_jobs64_dev, cfg.swiglu_limit,
+              s.moe_act_batch, s.moe_part_batch, s.lat_out_f32,
+              /*zero_out=*/true, nullptr, 0, cfg.hadamard_block);
+          s.pf_hot_interleave_total = H;
+          s.pf_hot_interleave_next = cnt0;
+          s.pf_hot_interleave_slice = slice;
+          s.pf_hot_interleave_active = true;
+          s.pf_hot_interleave_is_iq = false;
+          s.pf_hot_interleave_need_int4 = true;
+        } else {
+          for (size_t b0 = 0; b0 < pf64_jobs_buf.size(); b0 += 1024u) {
+            const size_t bn = std::min<size_t>(1024u, pf64_jobs_buf.size() - b0);
+            std::memcpy(s.pf_i4_jobs64_host, pf64_jobs_buf.data() + b0, bn * sizeof(Hy41Int4Prefill64Job));
+            q.memcpy(s.pf_i4_jobs64_dev, s.pf_i4_jobs64_host, bn * sizeof(Hy41Int4Prefill64Job));
+            for (size_t w0 = 0; w0 < bn; w0 += 128u) {
+              const int nj = static_cast<int>(std::min<size_t>(128u, bn - w0));
+              k_hy41_moe_int4_soa16_prefill64_xmx(
+                  q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
+                  lat_in_moe, s.pf_i4_jobs64_dev + w0, cfg.swiglu_limit,
+                  s.moe_act_batch, s.moe_part_batch, s.lat_out_f32,
+                  /*zero_out=*/(b0 == 0 && w0 == 0), nullptr, 0, cfg.hadamard_block);
+            }
+            if (b0 + bn < pf64_jobs_buf.size()) q.wait();
+          }
+        }
+        continue;
+      }
+
       if (do_pf_m32 && lw.int4_is_soa16 && (cpu_moe || use_pf_pcie_stream || lw.hot_experts == lw.e_local)) {
         pf32_jobs_buf.clear();
         for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
@@ -2029,6 +2270,16 @@ struct Model::Impl {
       }
     }
 
+    if (moe_pfp) {
+      qs[0]->wait();
+      double t1 = moe_now();
+      pf_prof.sub_moe_hot_ms += t1 - t_moe0;
+      t_moe0 = t1;
+      if (!do_pf_iq64 && !do_pf_m64) {
+        pf_prof.sub_hot_jobs += static_cast<int>(pf_iq32_jobs_buf.size());
+      }
+    }
+
     // 2b) Double-buffered BCS PCIe-streamed GPU cold-expert execution (PORTING-COOKBOOK §B.7 #4):
     //     overlaps BCS Group k+1 DMA with CCS GPU raw->SOA16 repack + MoE compute of Group k!
     if (use_pf_pcie_stream) {
@@ -2047,11 +2298,13 @@ struct Model::Impl {
         const rt::SlabLayout &lay = s.pf_layer_layout;
         uint8_t *work = s.pf_streamer.work_slab();
 
+        if (moe_pfp && rank == 0) pf_prof.sub_cold_groups += K;
         for (int k = 0; k < K; ++k) {
           const int buf = k & 1;
           const int next = (k + 1) & 1;
           const auto &grp = s.pf_groups[static_cast<size_t>(k)];
           uint8_t *stage = s.pf_streamer.stage_slab(buf);
+          double tc0 = (moe_pfp && rank == 0) ? moe_now() : 0.0;
 
           // (a) RAW guard on stage[buf]: wait until Group k DMA has landed in VRAM
           s.pf_streamer.wait_group(buf);
@@ -2065,6 +2318,11 @@ struct Model::Impl {
           // (c) Belt-and-suspenders WAR guard on pf_cold_jobs_*[buf] & repack_ev[buf]
           await_grp_done(s, buf);
           await_repack(s, buf);
+          if (moe_pfp && rank == 0) {
+            double tc1 = moe_now();
+            pf_prof.sub_moe_bcs_wait_ms += tc1 - tc0;
+            tc0 = tc1;
+          }
 
           // (d) Enqueue zero-spill GPU raw->SOA16 repack (stage[buf] -> work) on in-order `q`
           if (gu_iq) {
@@ -2094,10 +2352,122 @@ struct Model::Impl {
                 reinterpret_cast<uint16_t *>(work + lay.dn_b_off));
           }
           s.pf_repack_valid[buf] = true;
+          if (moe_pfp && rank == 0) {
+            q.wait();
+            double tc1 = moe_now();
+            pf_prof.sub_moe_repack_ms += tc1 - tc0;
+            tc0 = tc1;
+          }
 
           // (e) Build Group k job descriptors pointing into `work` (wave-chunking if an isolated
-          //     single expert ever exceeds kHy41PfColdMaxJobs) & launch existing zero-spill MoE!
-          if (layer_has_iq && do_pf_iq32) {
+          //     single expert ever exceeds max_jobs) & launch zero-spill MoE!
+          const bool layer_has_iq1 = (lw.gu_fmt == Hy41MatrixFmt::iq1s || lw.gu_fmt == Hy41MatrixFmt::iq1m ||
+                                      lw.dn_fmt == Hy41MatrixFmt::iq1s || lw.dn_fmt == Hy41MatrixFmt::iq1m);
+          if (layer_has_iq && do_pf_iq64 && !layer_has_iq1) {
+            int nj = 0;
+            auto flush_iq64_wave = [&]() {
+              if (nj <= 0) return;
+              if (nj > 128) throw std::runtime_error("hy41: cold IQ64 job wave overflow");
+              q.memcpy(s.pf_cold_iq64_dev[buf], s.pf_cold_iq64_host[buf], static_cast<size_t>(nj) * sizeof(Hy41IqPrefill64Job));
+              if (need_int4) {
+                q.memcpy(s.pf_cold_jobs64_dev[buf], s.pf_cold_jobs64_host[buf], static_cast<size_t>(nj) * sizeof(Hy41Int4Prefill64Job));
+              }
+              k_hy41_moe_mixed_prefill64_xmx(
+                  q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
+                  lw.gu_fmt, lw.dn_fmt, &wcard.iq_tables, lat_in_moe,
+                  need_int4 ? s.pf_cold_jobs64_dev[buf] : nullptr, s.pf_cold_iq64_dev[buf],
+                  cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.lat_out_f32,
+                  /*zero_out=*/false, nullptr, 0, cfg.hadamard_block);
+              nj = 0;
+            };
+            for (int ls = 0; ls < grp.n_exp; ++ls) {
+              const int ce = s.pf_group_ces[static_cast<size_t>(grp.exp_begin + ls)];
+              const int g_e = s.pf_cold_ge_tmp[static_cast<size_t>(ce)];
+              const int nt = e_cnt[g_e];
+              const int32_t *toks = e_tok_flat + e_off[g_e];
+              const float *wts = e_wt_flat + e_off[g_e];
+              for (int off = 0; off < nt; off += 64) {
+                if (nj == 128) {
+                  flush_iq64_wave();
+                  q.wait();
+                }
+                const int cnt = std::min(64, nt - off);
+                Hy41IqPrefill64Job qjb{};
+                qjb.gu_soa16 = gu_iq ? reinterpret_cast<const uint16_t *>(work + lay.gu_a_off + static_cast<size_t>(ls) * lay.gu_a_e) : nullptr;
+                qjb.dn_soa16 = dn_iq ? reinterpret_cast<const uint16_t *>(work + lay.dn_a_off + static_cast<size_t>(ls) * lay.dn_a_e) : nullptr;
+                qjb.n_tok = cnt;
+                for (int j = 0; j < cnt; ++j) {
+                  qjb.tok_pos[j] = toks[off + j];
+                  qjb.tok_w[j] = wts[off + j];
+                }
+                s.pf_cold_iq64_host[buf][nj] = qjb;
+                if (moe_pfp && rank == 0) pf_prof.sub_cold_jobs += 1;
+                if (need_int4) {
+                  Hy41Int4Prefill64Job ijb{};
+                  ijb.gu_packed = !gu_iq ? reinterpret_cast<const uint32_t *>(work + lay.gu_a_off + static_cast<size_t>(ls) * lay.gu_a_e) : nullptr;
+                  ijb.gu_scale = !gu_iq ? reinterpret_cast<const bf16 *>(work + lay.gu_b_off + static_cast<size_t>(ls) * lay.gu_b_e) : nullptr;
+                  ijb.dn_packed = !dn_iq ? reinterpret_cast<const uint32_t *>(work + lay.dn_a_off + static_cast<size_t>(ls) * lay.dn_a_e) : nullptr;
+                  ijb.dn_scale = !dn_iq ? reinterpret_cast<const bf16 *>(work + lay.dn_b_off + static_cast<size_t>(ls) * lay.dn_b_e) : nullptr;
+                  ijb.n_tok = cnt;
+                  for (int j = 0; j < cnt; ++j) {
+                    ijb.tok_pos[j] = toks[off + j];
+                    ijb.tok_w[j] = wts[off + j];
+                  }
+                  s.pf_cold_jobs64_host[buf][nj] = ijb;
+                }
+                ++nj;
+              }
+            }
+            flush_iq64_wave();
+            if (moe_pfp && rank == 0) {
+              q.wait();
+              pf_prof.sub_moe_cold_comp_ms += moe_now() - tc0;
+            }
+          } else if (!layer_has_iq && do_pf_m64) {
+            int nj = 0;
+            auto flush_m64_wave = [&]() {
+              if (nj <= 0) return;
+              if (nj > 128) throw std::runtime_error("hy41: cold M64 job wave overflow");
+              q.memcpy(s.pf_cold_jobs64_dev[buf], s.pf_cold_jobs64_host[buf], static_cast<size_t>(nj) * sizeof(Hy41Int4Prefill64Job));
+              k_hy41_moe_int4_soa16_prefill64_xmx(
+                  q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
+                  lat_in_moe, s.pf_cold_jobs64_dev[buf], cfg.swiglu_limit,
+                  s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/false,
+                  nullptr, 0, cfg.hadamard_block);
+              nj = 0;
+            };
+            for (int ls = 0; ls < grp.n_exp; ++ls) {
+              const int ce = s.pf_group_ces[static_cast<size_t>(grp.exp_begin + ls)];
+              const int g_e = s.pf_cold_ge_tmp[static_cast<size_t>(ce)];
+              const int nt = e_cnt[g_e];
+              const int32_t *toks = e_tok_flat + e_off[g_e];
+              const float *wts = e_wt_flat + e_off[g_e];
+              for (int off = 0; off < nt; off += 64) {
+                if (nj == 128) {
+                  flush_m64_wave();
+                  q.wait();
+                }
+                const int cnt = std::min(64, nt - off);
+                Hy41Int4Prefill64Job jb{};
+                jb.gu_packed = reinterpret_cast<const uint32_t *>(work + lay.gu_a_off + static_cast<size_t>(ls) * lay.gu_a_e);
+                jb.gu_scale = reinterpret_cast<const bf16 *>(work + lay.gu_b_off + static_cast<size_t>(ls) * lay.gu_b_e);
+                jb.dn_packed = reinterpret_cast<const uint32_t *>(work + lay.dn_a_off + static_cast<size_t>(ls) * lay.dn_a_e);
+                jb.dn_scale = reinterpret_cast<const bf16 *>(work + lay.dn_b_off + static_cast<size_t>(ls) * lay.dn_b_e);
+                jb.n_tok = cnt;
+                for (int j = 0; j < cnt; ++j) {
+                  jb.tok_pos[j] = toks[off + j];
+                  jb.tok_w[j] = wts[off + j];
+                }
+                s.pf_cold_jobs64_host[buf][nj++] = jb;
+                if (moe_pfp && rank == 0) pf_prof.sub_cold_jobs += 1;
+              }
+            }
+            flush_m64_wave();
+            if (moe_pfp && rank == 0) {
+              q.wait();
+              pf_prof.sub_moe_cold_comp_ms += moe_now() - tc0;
+            }
+          } else if (layer_has_iq && do_pf_iq32) {
             int nj = 0;
             auto flush_iq32_wave = [&]() {
               if (nj <= 0) return;
@@ -2135,6 +2505,7 @@ struct Model::Impl {
                   qjb.tok_w[j] = wts[off + j];
                 }
                 s.pf_cold_iq32_host[buf][nj] = qjb;
+                if (moe_pfp && rank == 0) pf_prof.sub_cold_jobs += 1;
                 if (need_int4) {
                   Hy41Int4Prefill32Job ijb{};
                   ijb.gu_packed = !gu_iq ? reinterpret_cast<const uint32_t *>(work + lay.gu_a_off + static_cast<size_t>(ls) * lay.gu_a_e) : nullptr;
@@ -2152,6 +2523,10 @@ struct Model::Impl {
               }
             }
             flush_iq32_wave();
+            if (moe_pfp && rank == 0) {
+              q.wait();
+              pf_prof.sub_moe_cold_comp_ms += moe_now() - tc0;
+            }
           } else if (layer_has_iq) {
             int nj = 0;
             auto flush_iq_wave = [&]() {
@@ -2289,6 +2664,58 @@ struct Model::Impl {
 
           s.pf_grp_done_ev[buf] = q.ext_oneapi_submit_barrier();
           s.pf_grp_done_valid[buf] = true;
+
+          // (f) Interleave Hot Slice k+1 on CCS CONCURRENTLY with Cold Group k+1 BCS DMA!
+          if (s.pf_hot_interleave_active && s.pf_hot_interleave_next < s.pf_hot_interleave_total) {
+            double th0 = (moe_pfp && rank == 0) ? moe_now() : 0.0;
+            const int h_off = s.pf_hot_interleave_next;
+            const int h_cnt = std::min(s.pf_hot_interleave_slice, s.pf_hot_interleave_total - h_off);
+            if (s.pf_hot_interleave_is_iq) {
+              k_hy41_moe_mixed_prefill64_xmx(
+                  q, rows, h_cnt, cfg.moe_hidden, cfg.moe_intermediate,
+                  lw.gu_fmt, lw.dn_fmt, &wcard.iq_tables, lat_in_moe,
+                  s.pf_hot_interleave_need_int4 ? (s.pf_i4_jobs64_dev + h_off) : nullptr,
+                  s.pf_iq_jobs64_dev + h_off,
+                  cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.lat_out_f32,
+                  /*zero_out=*/false, nullptr, 0, cfg.hadamard_block);
+            } else {
+              k_hy41_moe_int4_soa16_prefill64_xmx(
+                  q, rows, h_cnt, cfg.moe_hidden, cfg.moe_intermediate,
+                  lat_in_moe, s.pf_i4_jobs64_dev + h_off, cfg.swiglu_limit,
+                  s.moe_act_batch, s.moe_part_batch, s.lat_out_f32,
+                  /*zero_out=*/false, nullptr, 0, cfg.hadamard_block);
+            }
+            s.pf_hot_interleave_next += h_cnt;
+            if (moe_pfp && rank == 0) {
+              q.wait();
+              pf_prof.sub_moe_hot_ms += moe_now() - th0;
+            }
+          }
+        }
+        while (s.pf_hot_interleave_active && s.pf_hot_interleave_next < s.pf_hot_interleave_total) {
+          double th0 = (moe_pfp && rank == 0) ? moe_now() : 0.0;
+          const int h_off = s.pf_hot_interleave_next;
+          const int h_cnt = std::min(128, s.pf_hot_interleave_total - h_off);
+          if (s.pf_hot_interleave_is_iq) {
+            k_hy41_moe_mixed_prefill64_xmx(
+                q, rows, h_cnt, cfg.moe_hidden, cfg.moe_intermediate,
+                lw.gu_fmt, lw.dn_fmt, &wcard.iq_tables, lat_in_moe,
+                s.pf_hot_interleave_need_int4 ? (s.pf_i4_jobs64_dev + h_off) : nullptr,
+                s.pf_iq_jobs64_dev + h_off,
+                cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.lat_out_f32,
+                /*zero_out=*/false, nullptr, 0, cfg.hadamard_block);
+          } else {
+            k_hy41_moe_int4_soa16_prefill64_xmx(
+                q, rows, h_cnt, cfg.moe_hidden, cfg.moe_intermediate,
+                lat_in_moe, s.pf_i4_jobs64_dev + h_off, cfg.swiglu_limit,
+                s.moe_act_batch, s.moe_part_batch, s.lat_out_f32,
+                /*zero_out=*/false, nullptr, 0, cfg.hadamard_block);
+          }
+          s.pf_hot_interleave_next += h_cnt;
+          if (moe_pfp && rank == 0) {
+            q.wait();
+            pf_prof.sub_moe_hot_ms += moe_now() - th0;
+          }
         }
       };
 
@@ -2681,6 +3108,7 @@ struct Model::Impl {
       } else {
         k_split3_rows_bf16(q, rows, lg_dim, cfg.q_lora_rank, 576, s.qkvg_out, s.gate_raw, s.q_a, s.kv_a);
       }
+      if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.sub_qkvg_ms += t1 - t_p0; pf_prof.absorb_kv_ms += t1 - t_p0; t_p0 = t1; }
 
       // Fused M=1 q_a RMSNorm + q_b_proj Q8_G32 + kv_a store (+ DSA idx_update_groups): -54 launches/tok!
       float *dfly_tap = (rank == 0 && dslot >= 0) ? s.dfly_lat_dev[dslot] : nullptr;
@@ -2724,7 +3152,7 @@ struct Model::Impl {
             (!is_swa && opt.kv_mode != 0) ? s.dsa_kv_i4[static_cast<size_t>(cache_slot)] : nullptr,
             (!is_swa && opt.kv_mode != 0) ? s.dsa_kv_i4_s[static_cast<size_t>(cache_slot)] : nullptr,
             dfly_tap, is_tree ? s.d_rope_pos : nullptr);
-        if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.absorb_kv_ms += t1 - t_p0; t_p0 = t1; }
+        if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.sub_qa_kv_ms += t1 - t_p0; pf_prof.absorb_kv_ms += t1 - t_p0; t_p0 = t1; }
 
         lin(q, s, rows, qb_n, cfg.q_lora_rank, qa_ptr, lw.q_b_proj, nullptr, s.q_full);
         if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.qkv_qb_ms += t1 - t_p0; t_p0 = t1; }
@@ -2736,6 +3164,7 @@ struct Model::Impl {
         k_mla_absorb_q(q, rows, nh, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.kv_lora_rank, cfg.v_head_dim,
                        s.q_full, lw.kv_b_proj, s.q_abs, s.mlp_gate, s.mlp_up, rope_pos_ptr, rope_theta);
       }
+      if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.sub_abs_q_ms += t1 - t_p0; pf_prof.idx_ms += t1 - t_p0; t_p0 = t1; }
 
       const int32_t *sparse_ptr = nullptr;
       int sparse_k = 0;
@@ -2777,7 +3206,7 @@ struct Model::Impl {
         }
       }
 
-      if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.idx_ms += t1 - t_p0; t_p0 = t1; }
+      if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.sub_idx_only_ms += t1 - t_p0; pf_prof.idx_ms += t1 - t_p0; t_p0 = t1; }
       const bool fuse_merge_projv =
           use_fuse_mla_merge && (rows <= 8) && (cfg.kv_lora_rank == 512) && (cfg.qk_rope_head_dim == 64) &&
           (lw.kv_b_uv_i8 != nullptr) && (use_dec_attn_xmx || is_tree) &&
@@ -2809,8 +3238,9 @@ struct Model::Impl {
         k_mla_project_v_and_gate(q, rows, nh, cfg.qk_nope_head_dim, cfg.kv_lora_rank, cfg.v_head_dim,
                                  s.o_lat, lw.kv_b_proj, gate_ptr, s.o_gated, s.mlp_gate, s.mlp_up);
       }
+      if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.sub_projv_only_ms += t1 - t_p0; pf_prof.projv_o_ms += t1 - t_p0; t_p0 = t1; }
       lin(q, s, rows, H, nh * cfg.v_head_dim, s.o_gated, lw.o_proj, nullptr, s.attn_out);
-      if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.projv_o_ms += t1 - t_p0; t_p0 = t1; }
+      if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.sub_oproj_ms += t1 - t_p0; pf_prof.projv_o_ms += t1 - t_p0; t_p0 = t1; }
     }
     if (pfp) pf_sync();
   }
@@ -3804,6 +4234,15 @@ struct Model::Impl {
                    pf_prof.ihc_ms, pf_prof.qkv_qb_ms, pf_prof.absorb_kv_ms, pf_prof.idx_ms,
                    pf_prof.mla_ms, pf_prof.projv_o_ms, pf_prof.attn_ar_ms,
                    pf_prof.moe_route_ms, pf_prof.moe_exec_ms, pf_prof.moe_post_ms);
+      std::fprintf(stderr,
+                   "hy41-pf-sub  (rows=%d): qkvg=%.1f qa_kv=%.1f qb=%.1f abs_q=%.1f idx_only=%.1f mla=%.1f projv=%.1f oproj=%.1f | moe_plan=%.1f moe_hot=%.1f bcs_wait=%.1f repack=%.1f cold_comp=%.1f (hot_j=%d cold_j=%d grps=%d)\n",
+                   rows, pf_prof.sub_qkvg_ms, pf_prof.sub_qa_kv_ms, pf_prof.qkv_qb_ms,
+                   pf_prof.sub_abs_q_ms, pf_prof.sub_idx_only_ms, pf_prof.mla_ms,
+                   pf_prof.sub_projv_only_ms, pf_prof.sub_oproj_ms,
+                   pf_prof.sub_moe_plan_ms, pf_prof.sub_moe_hot_ms,
+                   pf_prof.sub_moe_bcs_wait_ms, pf_prof.sub_moe_repack_ms,
+                   pf_prof.sub_moe_cold_comp_ms,
+                   pf_prof.sub_hot_jobs, pf_prof.sub_cold_jobs, pf_prof.sub_cold_groups);
     }
 
     if (dfly21 && dfly21->stats().cpu_mode) {
