@@ -165,7 +165,8 @@ BatchEngine::BatchEngine(StepModel &m, BatchConfig cfg) : m_(m), cfg_(std::move(
         stats_.spill_bytes = m_.spill_disk_bytes();
       } else if (lres == model::KvSpillIndex::LoadResult::kOk) {
         spill_idx_.prune([&](const model::KvSpillIndex::Entry &e) {
-          return m_.spill_has(e.snap_key) && (e.kv_key == 0 || m_.spill_has(e.kv_key));
+          // no KV record where the model needs one: an index written before spill_kv_record() existed
+          return m_.spill_has(e.snap_key) && (e.kv_key == 0 ? !m_.spill_kv_record() : m_.spill_has(e.kv_key));
         });
         spill_idx_.set_max(cfg_.kv_spill_records > 0 ? static_cast<size_t>(cfg_.kv_spill_records) : 0);
         for (const auto &[kv, sn] : spill_idx_.take_trimmed()) m_.spill_drop(kv, sn);
@@ -2109,8 +2110,9 @@ void BatchEngine::pc_tier2_write(int slot, const std::vector<int32_t> &hist, con
   const auto t_spill = clock::now();
   const uint64_t snap_key = m_.snap_spill(slot, c.snaps.back().id);
   if (snap_key == 0) return;  // nothing written (the store is closed): the cold path, as without the tier
-  const uint64_t kv_key = kv_shared_ ? m_.kv_spill_for(slot, pos, snap_key) : 0;  // paired with its snapshot record
-  if (kv_shared_ && kv_key == 0) {  // the page image did not commit: the pages are about to be released, so an entry would resume nothing
+  const bool kv_rec = m_.spill_kv_record();
+  const uint64_t kv_key = kv_rec ? m_.kv_spill_for(slot, pos, snap_key) : 0;  // paired with its snapshot record
+  if (kv_rec && kv_key == 0) {  // the KV image did not commit: the slot's KV is about to go, so an entry would resume nothing
     m_.spill_drop(0, snap_key);
     return;
   }

@@ -83,7 +83,8 @@ std::vector<int32_t> reference(const std::vector<int32_t> &prompt, int max_token
 
 class SpillModel final : public core::StepModel {
  public:
-  SpillModel(int slots, int64_t cap, int64_t pool) : hist_(static_cast<size_t>(slots)), held_(static_cast<size_t>(slots), 0), cap_(cap), pool_(pool) {}
+  SpillModel(int slots, int64_t cap, int64_t pool, bool slot_kv = false)
+      : hist_(static_cast<size_t>(slots)), held_(static_cast<size_t>(slots), 0), kv_(static_cast<size_t>(slots)), cap_(cap), pool_(pool), slot_kv_(slot_kv) {}
 
   int slots() const override { return static_cast<int>(hist_.size()); }
   int64_t capacity() const override { return cap_; }
@@ -109,6 +110,7 @@ class SpillModel final : public core::StepModel {
     for (int32_t v : rows)
       if (v < 0 || v >= kVocab) ++bad_tokens_;  // a row that is not a prompt token: read from past the prompt
     h.insert(h.end(), rows.begin(), rows.end());
+    write_kv(s);
     pf_slot_ = s;
     ++prefill_calls_;
   }
@@ -126,6 +128,7 @@ class SpillModel final : public core::StepModel {
     for (size_t i = 0; i < sl.size(); ++i) {
       auto &h = hist_.at(static_cast<size_t>(sl[i]));
       h.push_back(t[i]);
+      write_kv(sl[i]);
       if (pool_ > 0 && static_cast<int64_t>(h.size()) > held_.at(static_cast<size_t>(sl[i]))) ++unreserved_writes_;
       picks_.push_back(pick_of(h));
     }
@@ -178,9 +181,9 @@ class SpillModel final : public core::StepModel {
     hist_.at(static_cast<size_t>(s)) = snaps_.at(id);
   }
   void snap_fork(int dst, int src, int id) override {
-    (void)src;
     std::lock_guard<std::mutex> lk(mu_);
     hist_.at(static_cast<size_t>(dst)) = snaps_.at(id);
+    if (dst != src) kv_.at(static_cast<size_t>(dst)) = kv_.at(static_cast<size_t>(src));
   }
   void snap_free(int id) override {
     std::lock_guard<std::mutex> lk(mu_);
@@ -188,7 +191,10 @@ class SpillModel final : public core::StepModel {
   }
 
   // Tier-2: records keyed like the real store; a snapshot record holds the history, a KV record the positions it covers
+  // slot_kv: fixed per-slot KV that the snapshot record does not hold (hy41, dory2); the KV record carries the history
   bool spill_on() const override { return true; }
+  bool spill_kv_record() const override { return pool_ > 0 || (slot_kv_ && kv_record_); }
+  void set_kv_record(bool on) { kv_record_ = on; }  // off: the records an engine without spill_kv_record() wrote
   uint64_t snap_spill(int s, int id) override {
     (void)s;
     std::lock_guard<std::mutex> lk(mu_);
@@ -203,6 +209,8 @@ class SpillModel final : public core::StepModel {
     if (held_.at(static_cast<size_t>(s)) < up(tokens) && pool_ > 0) return 0;
     const uint64_t key = ++next_key_;
     disk_kv_[key] = tokens;
+    const auto &k = kv_.at(static_cast<size_t>(s));
+    disk_img_[key].assign(k.begin(), k.begin() + std::min<int64_t>(tokens, static_cast<int64_t>(k.size())));
     return key;
   }
   bool kv_restore(int s, uint64_t key, int64_t tokens) override {
@@ -210,19 +218,24 @@ class SpillModel final : public core::StepModel {
     const auto it = disk_kv_.find(key);
     if (it == disk_kv_.end() || it->second != tokens) return false;
     if (pool_ > 0 && held_.at(static_cast<size_t>(s)) < up(tokens)) ++unreserved_writes_;  // the caller reserves them first
+    const auto &img = disk_img_.at(key);
+    auto &k = kv_.at(static_cast<size_t>(s));
+    if (k.size() < img.size()) k.resize(img.size());
+    std::copy(img.begin(), img.end(), k.begin());
     return true;
   }
   bool snap_restore_disk(int s, uint64_t key) override {
     std::lock_guard<std::mutex> lk(mu_);
     const auto it = disk_snap_.find(key);
     if (it == disk_snap_.end()) return false;
-    hist_.at(static_cast<size_t>(s)) = it->second;
+    hist_.at(static_cast<size_t>(s)) = slot_kv_ ? read_kv(s, it->second.size()) : it->second;
     ++disk_reloads_;
     return true;
   }
   void spill_drop(uint64_t kv_key, uint64_t snap_key) override {
     std::lock_guard<std::mutex> lk(mu_);
     disk_kv_.erase(kv_key);
+    disk_img_.erase(kv_key);
     disk_snap_.erase(snap_key);
   }
   bool spill_has(uint64_t key) const override {
@@ -244,6 +257,17 @@ class SpillModel final : public core::StepModel {
   }
 
  private:
+  void write_kv(int s) {  // the history's tokens at their positions, over what an earlier sequence left there
+    const auto &h = hist_.at(static_cast<size_t>(s));
+    auto &k = kv_.at(static_cast<size_t>(s));
+    if (k.size() < h.size()) k.resize(h.size());
+    std::copy(h.begin(), h.end(), k.begin());
+  }
+  std::vector<int32_t> read_kv(int s, size_t n) const {
+    std::vector<int32_t> h = kv_.at(static_cast<size_t>(s));
+    h.resize(n);
+    return h;
+  }
   static int64_t up(int64_t t) { return (t + 63) / 64 * 64; }
   int64_t free_locked() const {
     int64_t used = 0;
@@ -263,13 +287,16 @@ class SpillModel final : public core::StepModel {
   mutable std::mutex mu_;
   std::vector<std::vector<int32_t>> hist_;
   std::vector<int64_t> held_;
+  std::vector<std::vector<int32_t>> kv_;  // what each slot's KV memory holds by position; begin() leaves it, as a real slot's
   int64_t cap_, pool_;
+  bool slot_kv_, kv_record_ = true;
   int pf_slot_ = 0;
   std::vector<int32_t> picks_;
   std::map<int, std::vector<int32_t>> snaps_;
   int next_snap_ = 0;
   std::map<uint64_t, std::vector<int32_t>> disk_snap_;
   std::map<uint64_t, int64_t> disk_kv_;
+  std::map<uint64_t, std::vector<int32_t>> disk_img_;
   uint64_t next_key_ = 0;
   int bad_tokens_ = 0, unreserved_writes_ = 0, disk_reloads_ = 0, prefill_calls_ = 0;
 };
@@ -390,6 +417,48 @@ void test_shift(bool b_past_end) {
   expect(s1.spill_saves >= 3, std::string("shift (") + what + "): Tier-2 wrote the evicted sequences (" + std::to_string(s1.spill_saves) + " saves)");
   expect(s1.spill_restores - s0.spill_restores == 1 && g.cached == static_cast<int32_t>(PA.size()),
          std::string("shift (") + what + "): A's record is the one reloaded (it is kept over the records the eviction writes)");
+}
+
+// 1b. Fixed per-slot KV that the snapshot record does not hold (hy41, dory2): A, then B on the one slot, then A again. A's
+// reload must bring A's KV back: over B's KV the snapshot answers from B's prompt. old_index: A's record was written without
+// a KV record by an earlier engine and found again after a restart; it must not be used.
+void test_slot_kv(bool old_index) {
+  const char *what = old_index ? "slot KV, record without KV from an earlier engine" : "slot KV";
+  TmpDir dir;
+  SpillModel fm(1, 4096, 0, true);
+  const int out_n = 20;
+  const auto PA = prompt_of(100, 1, 21), PB = prompt_of(120, 2, 22);
+  std::vector<int32_t> PE = PA;
+  const auto next_turn = [&](const Got &a) {
+    PE.insert(PE.end(), a.toks.begin(), a.toks.end());
+    for (int k = 0; k < 5; ++k) PE.push_back(static_cast<int32_t>(20 + k));
+  };
+  Got g;
+  uint64_t restores = 0;
+  const auto ask_again = [&](core::BatchEngine &e, Collect &sink) {
+    g = run_one(e, sink, 3, PE, out_n);
+    restores = e.stats().spill_restores;
+  };
+  fm.set_kv_record(!old_index);
+  {
+    core::BatchEngine e(fm, cfg(dir.path, 4));
+    Collect sink;
+    e.start(&sink);
+    next_turn(run_one(e, sink, 1, PA, out_n));
+    run_one(e, sink, 2, PB, out_n);
+    if (!old_index) ask_again(e, sink);
+    e.stop();
+  }
+  if (old_index) {
+    fm.set_kv_record(true);
+    core::BatchEngine e(fm, cfg(dir.path, 4));
+    Collect sink;
+    e.start(&sink);
+    ask_again(e, sink);
+    e.stop();
+  }
+  expect(g.toks == reference(PE, out_n), std::string(what) + ": the next turn answers as a cold prefill would (not from the other sequence's KV)");
+  expect(restores == (old_index ? 0u : 1u), std::string(what) + ": " + std::to_string(restores) + " reload(s)");
 }
 
 // 2. A soak: conversations over a common system prefix, several turns each, on 4 slots whose shared pool holds about two
@@ -627,6 +696,8 @@ int main() {
   try {
     test_shift(false);
     test_shift(true);
+    test_slot_kv(false);
+    test_slot_kv(true);
     test_index_offthread();
     test_index_write_failure();
     test_index_slow_shutdown();

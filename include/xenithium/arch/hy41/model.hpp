@@ -127,6 +127,7 @@ class Model final : public core::StepModel {
   uint64_t spill_cap_bytes() const;
   size_t spill_record_bytes(int64_t tokens) const;
   void spill_clear() override;
+  bool spill_kv_record() const override { return true; }  // fixed per-slot KV, not part of the snapshot record
   uint64_t snap_spill(int slot, int id) override;
   uint64_t kv_spill(int slot, int64_t tokens) override;
   bool kv_restore(int slot, uint64_t key, int64_t tokens) override;
