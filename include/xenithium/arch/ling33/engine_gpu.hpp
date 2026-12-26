@@ -288,7 +288,7 @@ class Ling33GpuEngine final : public core::StepModel {
     const int8_t **peer_rx_q8_dev = nullptr;
     const uint16_t **peer_rx_sc_dev = nullptr;
 
-    // Double-buffered Level-Zero BCS PCIe cold-expert prefill streamer (PORTING-COOKBOOK §B.7 #4, direct SOA-16!)
+    // Double-buffered Level-Zero BCS PCIe cold-expert prefill streamer (direct SOA-16).
     rt::BcsColdExpertStreamer pf_streamer;
     sycl::event pf_moe_ev[2];
     bool pf_moe_valid[2] = {false, false};

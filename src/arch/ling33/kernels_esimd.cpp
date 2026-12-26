@@ -2660,7 +2660,7 @@ sycl::event k_ling33_wire_i8_reduce_add_esimd(
 }
 
 // ---------------------------------------------------------------------------
-// Direct SOA-16 BCS-streamed cold-expert slab MoE kernels (PORTING-COOKBOOK §B.7 #4)
+// Direct SOA-16 BCS-streamed cold-expert slab MoE kernels.
 // ---------------------------------------------------------------------------
 
 struct MoeSlabInt4GuArgs {

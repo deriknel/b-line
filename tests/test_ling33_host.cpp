@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -162,10 +163,13 @@ void test_synthetic_ops() {
 }
 
 void test_real_nvme_parity() {
-  const std::string src_dir = "/mnt/kvssd/ling-3.3-flash/src-fp8";
-  const std::string golden_dir = "/mnt/kvssd/bline-ling33-p1/tools_p1/golden_l0_l7";
-  if (!std::filesystem::exists(src_dir + "/config.json") || !std::filesystem::exists(golden_dir + "/meta.json")) {
-    std::printf("ling33-host: skipping real-weight L0..L7 parity (local NVMe fixtures absent)\n");
+  const char *env_src = std::getenv("LING33_TEST_SRC_DIR");
+  const char *env_gold = std::getenv("LING33_GOLDEN_DIR");
+  const std::string src_dir = (env_src && env_src[0]) ? std::string(env_src) : std::string();
+  const std::string golden_dir = (env_gold && env_gold[0]) ? (std::string(env_gold) + "/golden_l0_l7") : std::string();
+  if (src_dir.empty() || golden_dir.empty() || !std::filesystem::exists(src_dir + "/config.json") ||
+      !std::filesystem::exists(golden_dir + "/meta.json")) {
+    std::printf("ling33-host: skipping real-weight L0..L7 parity (set LING33_TEST_SRC_DIR and LING33_GOLDEN_DIR)\n");
     return;
   }
 
@@ -246,10 +250,13 @@ void test_real_nvme_parity() {
 }  // namespace
 
 void test_real_nvme_l64_l71_and_head_parity() {
-  const std::string src_dir = "/mnt/kvssd/ling-3.3-flash/src-fp8";
-  const std::string golden_dir = "/mnt/kvssd/bline-ling33-p1/tools_p1/golden_l64_l71";
-  if (!std::filesystem::exists(src_dir + "/config.json") || !std::filesystem::exists(golden_dir + "/meta.json")) {
-    std::printf("ling33-host: skipping real-weight L64..L71 + lm_head parity (fixtures absent)\n");
+  const char *env_src = std::getenv("LING33_TEST_SRC_DIR");
+  const char *env_gold = std::getenv("LING33_GOLDEN_DIR");
+  const std::string src_dir = (env_src && env_src[0]) ? std::string(env_src) : std::string();
+  const std::string golden_dir = (env_gold && env_gold[0]) ? (std::string(env_gold) + "/golden_l64_l71") : std::string();
+  if (src_dir.empty() || golden_dir.empty() || !std::filesystem::exists(src_dir + "/config.json") ||
+      !std::filesystem::exists(golden_dir + "/meta.json")) {
+    std::printf("ling33-host: skipping real-weight L64..L71 + lm_head parity (set LING33_TEST_SRC_DIR and LING33_GOLDEN_DIR)\n");
     return;
   }
 

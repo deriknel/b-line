@@ -218,7 +218,7 @@ sycl::event k_ling33_wire_i8_reduce_add_esimd(
     const uint16_t *const *peer_sc_ptrs_dev,
     bf16 *hidden_inout);
 
-// Direct SOA-16 BCS-streamed cold-expert slab MoE kernels (PORTING-COOKBOOK §B.7 #4, zero repack!).
+// Direct SOA-16 BCS-streamed cold-expert slab MoE kernels (zero repack).
 // Reads active cold experts directly from VRAM `stage[buf]` via `rk_slab_slot[r * topk + k]` (-1 = skip)
 // and accumulates into `out_f32_accum` (+=), preserving hot-pass output and full hadamard_block support.
 sycl::event k_ling33_moe_slab_int4_esimd(

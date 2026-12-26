@@ -1175,15 +1175,16 @@ const char *brief_of(std::string_view key) {
       {"XEN_HY41_PF_PCIE_STREAM",
        "Hy4.1 hybrid VRAM+RAM prefill (cold_ram > 0, discrete GPUs only): streams cold experts over PCIe via Battlemage BCS copy engines into a VRAM ping-pong slab for GPU XMX/ESIMD prefill. Decode stays on CPU AVX2.\n"
        "\n"
-       "`0`  off (the default)\n"
+       "`empty`  auto: on for discrete TP=1 when cold_ram > 0, off for TP>1 (the default)\n"
+       "`0`  off\n"
        "`1`  on (auto-off when pure VRAM or on integrated GPUs)\n"
        "\n"
        "Gives (1): + 2x-4x hybrid prefill speed.\n"
-       "Takes (1): - ~48 MiB VRAM/card when cold_ram > 0 (0 B when pure VRAM)."},
+       "Takes (1): - ~96 MiB VRAM/card at default 32 MiB slab when cold_ram > 0 (0 B when pure VRAM)."},
       {"XEN_HY41_PF_STREAM_MIN_ROWS",
-       "With XEN_HY41_PF_PCIE_STREAM=1: minimum prefill batch rows before switching cold experts from CPU AVX2 to BCS PCIe streaming. Default `64`."},
+       "With XEN_HY41_PF_PCIE_STREAM active: minimum prefill batch rows before switching cold experts from CPU AVX2 to BCS PCIe streaming. Default `1024`."},
       {"XEN_HY41_PF_STREAM_SLAB_MB",
-       "With XEN_HY41_PF_PCIE_STREAM=1: per-slab VRAM size in MiB (`8`..`64`, default `16`; 3 slabs = 48 MiB when cold_ram > 0)."},
+       "With XEN_HY41_PF_PCIE_STREAM active: per-slab VRAM size in MiB (`8`..`64`, default `32`; 3 slabs = 96 MiB when cold_ram > 0)."},
       {"XEN_LING33_PF_PCIE_STREAM",
        "Ling-3.3 hybrid VRAM+RAM prefill (cold_ram > 0, discrete GPUs only): streams SOA-16 cold experts over PCIe via Battlemage BCS copy engines into a 2-slab VRAM ping-pong buffer (zero repack).\n"
        "\n"
@@ -2884,7 +2885,7 @@ std::vector<Spec> schema() {
     s.choices = {"", "peer", "all", "none"};
     s.names = {{"", "mailboxes (default)"}, {"peer", "mailboxes"}, {"all", "all device memory"}, {"none", "none (driver's choice)"}};
   }
-  {  // BCS PCIe cold-expert prefill streaming (PORTING-COOKBOOK §B.7 #4, opt-in default 0)
+  {  // BCS PCIe cold-expert prefill streaming (auto-ON for discrete TP=1 when cold_ram > 0)
     auto &s = add("XEN_HY41_PF_PCIE_STREAM", "Hy4.1 BCS PCIe prefill stream", dg, Kind::Bool);
     s.diag = true;
     s.allow_empty = true;
@@ -2893,7 +2894,7 @@ std::vector<Spec> schema() {
     auto &s = add("XEN_HY41_PF_STREAM_MIN_ROWS", "Hy4.1 BCS stream min rows", dg, Kind::Int);
     s.lo = 1;
     s.hi = 2048;
-    s.choices = {"32", "64", "128"};
+    s.choices = {"64", "256", "1024"};
     s.diag = true;
     s.allow_empty = true;
   }
@@ -2901,7 +2902,7 @@ std::vector<Spec> schema() {
     auto &s = add("XEN_HY41_PF_STREAM_SLAB_MB", "Hy4.1 BCS stream slab", dg, Kind::Int);
     s.lo = 8;
     s.hi = 64;
-    s.choices = {"8", "16", "32"};
+    s.choices = {"16", "32", "64"};
     s.unit = "MiB";
     s.diag = true;
     s.allow_empty = true;

@@ -1,6 +1,6 @@
 // Copyright 2026 nxtlvltech. B-Line, built on Niluthon's Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 //
-// Dynamic per-layer LRU/frequency-aware VRAM Expert Cache (PORTING-COOKBOOK §B.7 #9).
+// Dynamic per-layer LRU/frequency-aware VRAM Expert Cache.
 // Reusable across hybrid CPU+GPU MoE architectures (Hy4.1-flash, Ling-3.3-flash).
 //
 // Safety invariants:

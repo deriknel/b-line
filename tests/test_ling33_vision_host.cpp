@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -60,7 +61,12 @@ void test_grid_and_rope_math() {
 
 void test_real_weight_pytorch_parity() {
   namespace fs = std::filesystem;
-  const fs::path gdir = "/mnt/kvssd/bline-ling33-p1/tools_p1/golden_vision";
+  const char *env_gold = std::getenv("LING33_GOLDEN_DIR");
+  if (!env_gold || !env_gold[0]) {
+    std::printf("  (skipping real-weight Vision parity: LING33_GOLDEN_DIR not set)\n");
+    return;
+  }
+  const fs::path gdir = fs::path(env_gold) / "golden_vision";
   const fs::path st = gdir / "ling33_vision_bf16.safetensors";
   const fs::path pf = gdir / "patches_4x4.f32";
   const fs::path gf = gdir / "golden_out_4x4.f32";

@@ -1,4 +1,4 @@
-// B-Line · Shared Level-Zero BCS Double-Buffered Cold-Expert PCIe Streamer (PORTING-COOKBOOK §B.7 #4).
+// B-Line · Shared Level-Zero BCS Double-Buffered Cold-Expert PCIe Streamer.
 // Used by Hy4.1 (1x/2x B70 hybrid prefill) and Ling-3.3 (2x/4x B70 hybrid prefill) to stream
 // pinned-host cold experts over PCIe via dedicated Battlemage BCS hardware copy engines while
 // compute queues execute hot VRAM experts + previous cold groups concurrently on CCS/XMX.

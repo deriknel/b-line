@@ -1,6 +1,7 @@
 // B-Line host gate: Ling-3.3-flash (Bailing V3) chat format renderer and streaming tool/reasoning parser.
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <random>
 #include <string>
@@ -138,9 +139,10 @@ int main() {
   json::Value f_off = json::Value::boolean(false); check(!f->thinking(&f_off), "thinking(false) is false");
   check(rendered.ends_with("<role>ASSISTANT</role>\n<think></think>"), "thinking OFF ends with empty think block");
 
-  // Optional live checkpoint template open check on octo NVMe
-  const std::string ck_dir = "/mnt/kvssd/ling-3.3-flash/src-fp8";
-  if (std::filesystem::exists(ck_dir + "/chat_template.jinja")) {
+  // Optional live checkpoint template open check when LING33_TEST_SRC_DIR is set
+  const char *env_src = std::getenv("LING33_TEST_SRC_DIR");
+  const std::string ck_dir = (env_src && env_src[0]) ? std::string(env_src) : std::string();
+  if (!ck_dir.empty() && std::filesystem::exists(ck_dir + "/chat_template.jinja")) {
     std::string note;
     auto jf = text::open_chat_format("ling33", ck_dir, "auto", &note);
     check(jf != nullptr, "open_chat_format(ling33, src-fp8, auto): " + note);

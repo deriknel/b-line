@@ -4036,10 +4036,13 @@ static void launch_mla_merge_proj_v_gated_q8(sycl::queue &q, const Hy41MlaMergeP
             for (int kp = 1; kp < 4; ++kp) {
               acc += esimd::slm_block_load<float, 16>(1024u + static_cast<uint32_t>((kp - 1) * 8 + t_loc) * 64u);
             }
-            const size_t off = rh * 256u + static_cast<size_t>(tile * 16);
-            const esimd::simd<float, 16> gf = esimd::block_load<bf16, 16>(a.gate_raw + off);
+            const size_t r = rh / static_cast<size_t>(a.n_heads);
+            const size_t out_off = rh * 256u + static_cast<size_t>(tile * 16);
+            const size_t g_off = r * static_cast<size_t>(a.gate_stride) +
+                                 static_cast<size_t>(hd) * 256u + static_cast<size_t>(tile * 16);
+            const esimd::simd<float, 16> gf = esimd::block_load<bf16, 16>(a.gate_raw + g_off);
             const esimd::simd<float, 16> sig = 1.0f / (1.0f + esimd::exp(-gf));
-            esimd::block_store<bf16, 16>(a.o_gated + off, esimd::simd<bf16, 16>(acc * sig));
+            esimd::block_store<bf16, 16>(a.o_gated + out_off, esimd::simd<bf16, 16>(acc * sig));
           }
         });
   });

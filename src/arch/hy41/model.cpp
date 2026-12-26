@@ -365,7 +365,7 @@ struct CardScratch {
   ze_event_pool_handle_t bcs_epool = nullptr;
   ze_event_handle_t bcs_ev[2] = {nullptr, nullptr};
 
-  // Dynamic LRU VRAM Expert Cache + double-buffered BCS promoter (PORTING-COOKBOOK §B.7 #9)
+  // Dynamic LRU VRAM Expert Cache + double-buffered BCS promoter
   rt::BcsColdExpertStreamer dyn_streamer;
   uint8_t *dyn_stage_fallback = nullptr;
   size_t dyn_stage_bytes = 0;
@@ -382,7 +382,7 @@ struct CardScratch {
   };
   std::vector<DynSlotOffs> dyn_offs_tmp;
 
-  // Double-buffered Level-Zero BCS PCIe cold-expert prefill streamer (PORTING-COOKBOOK §B.7 #4)
+  // Double-buffered Level-Zero BCS PCIe cold-expert prefill streamer
   rt::BcsColdExpertStreamer pf_streamer;
   sycl::event pf_repack_ev[2];
   bool pf_repack_valid[2] = {false, false};
@@ -2520,7 +2520,7 @@ struct Model::Impl {
       }
     }
 
-    // 2b) Double-buffered BCS PCIe-streamed GPU cold-expert execution (PORTING-COOKBOOK §B.7 #4):
+    // 2b) Double-buffered BCS PCIe-streamed GPU cold-expert execution:
     //     overlaps BCS Group k+1 DMA with CCS GPU raw->SOA16 repack + MoE compute of Group k!
     if (use_pf_pcie_stream) {
       auto run_cold_stream_rank = [&](int rank) {
@@ -2981,7 +2981,7 @@ struct Model::Impl {
       }
     }
 
-    // 2c) Dynamic VRAM Expert Cache (PORTING-COOKBOOK §B.7 #9):
+    // 2c) Dynamic VRAM Expert Cache:
     //     - Decode/Verify (!is_prefill && rows <= 16): W-TinyLFU promotion + 3-way hardware overlap (CCS + BCS + CPU).
     //     - Prefill (is_prefill && dyn_prefill_seed_on): opt-in Prefill-Seeded W-TinyLFU warm-start.
     const bool do_dyn_decode = dyn_cache_active && !use_pf_pcie_stream && !is_prefill && (rows <= 16);

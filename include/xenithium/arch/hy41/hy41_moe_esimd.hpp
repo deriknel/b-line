@@ -364,7 +364,7 @@ void k_hy41_moe_mixed_prefill64_xmx(sycl::queue &q, int total_rows, int n_jobs,
                                     int hadamard_block = 0);
 
 // Zero-spill 128-GRF BMG ESIMD raw -> SOA-16 on-device repack kernels for BCS PCIe cold-expert streaming
-// (PORTING-COOKBOOK §B.7 #4). Bit-identical to repack_hy41_int4_soa16 / repack_hy41_iq_soa16.
+// Bit-identical to repack_hy41_int4_soa16 / repack_hy41_iq_soa16.
 sycl::event k_hy41_repack_int4_raw_to_soa16_esimd(
     sycl::queue &q, int n_exp, int out_dim, int cols,
     const uint32_t *pk_in, const uint16_t *sc_in,

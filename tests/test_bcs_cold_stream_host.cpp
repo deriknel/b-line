@@ -1,4 +1,4 @@
-// B-Line · Host unit tests for PORTING-COOKBOOK §B.7 #4 BCS PCIe-Streamed Cold-Expert Prefill:
+// B-Line · Host unit tests for BCS PCIe-Streamed Cold-Expert Prefill:
 //   1. SlabLayout & align64_bytes across all 9 Hy4.1 + Ling-3.3 formats (incl. mixed layers)
 //   2. Deterministic plan_cold_expert_groups + contiguous-run DMA coalescing + ping-pong slab assignment
 //   3. Exact job-cap splitting (job_m_cap in {8, 16, 32}, M=2048 prefill-chunk stress, single-expert isolation)

@@ -1,4 +1,4 @@
-// B-Line · Shared Level-Zero BCS Double-Buffered Cold-Expert PCIe Streamer (PORTING-COOKBOOK §B.7 #4).
+// B-Line · Shared Level-Zero BCS Double-Buffered Cold-Expert PCIe Streamer.
 // Copyright 2026 nxtlvltech. Apache-2.0 (see LICENSE, NOTICE).
 #include "xenithium/rt/bcs_cold_stream.hpp"
 
