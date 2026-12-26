@@ -30,6 +30,7 @@
 #include "kernels.hpp"
 #include "xenithium/arch/common/gpu_sample.hpp"
 #include "xenithium/arch/hy41/hy41_cpu_moe.hpp"
+#include "xenithium/arch/hy41/cold_fastpath.hpp"
 #include "xenithium/arch/hy41/hy41_dfly21.hpp"
 #include "xenithium/arch/hy41/adaptive_verify.hpp"
 #include "xenithium/arch/hy41/sparse_verify_reuse.hpp"
@@ -305,9 +306,15 @@ struct CardScratch {
   float *moe_part_batch = nullptr;          // [kMaxBatchedJobs * 8, 1536]
 
   // CPU cold-expert overlap buffers (rank 0)
+  static constexpr int kCpuDirectMaxRows = 16;
   uint16_t *cpu_lat_in_host = nullptr;   // [max_rows, 1536] pinned BF16
   float *cpu_lat_out_host = nullptr;     // [max_rows, 1536] pinned F32
   float *cpu_lat_out_dev = nullptr;      // [max_rows, 1536] device F32
+  float *cpu_lat_out_direct[2] = {nullptr, nullptr};  // [16, 1536] ping-pong USM host for zero-memcpy GPU add
+  sycl::event cpu_out_direct_ev[2];
+  bool cpu_out_direct_valid[2] = {false, false};
+  int cpu_out_direct_parity = 0;
+  bool cpu_out_direct_ready = false;
 
   // Legacy single-expert bounce fallback & XMX prefill flat index scratch
   int32_t *e_tok_pos = nullptr;     // [max_rows]
@@ -436,6 +443,7 @@ struct CardScratch {
     q->wait();
     pf_repack_valid[0] = pf_repack_valid[1] = false;
     pf_grp_done_valid[0] = pf_grp_done_valid[1] = false;
+    cpu_out_direct_valid[0] = cpu_out_direct_valid[1] = false;
     for (void *p : dev_allocs) sycl::free(p, *q);
     for (void *p : host_allocs) sycl::free(p, *q);
     dev_allocs.clear();
@@ -561,6 +569,8 @@ struct Model::Impl {
   bool any_cold = false;
   bool graphs_logged = false;
   bool use_cpu_moe = true;
+  bool use_cold_fastpath = true;
+  bool use_cold_direct_add = true;
   bool use_ar_fuse_next = true;
   bool use_fuse_mla_merge = true;
   bool use_dec_attn_xmx = true;
@@ -719,6 +729,8 @@ struct Model::Impl {
     }
     prof.enabled = env_flag_on("XEN_HY41_PROF", false);
     use_cpu_moe = env_flag_on("XEN_HY41_CPU_MOE", true);
+    use_cold_fastpath = hy41_cold_fastpath_enabled();
+    use_cold_direct_add = hy41_cold_direct_add_enabled();
     if (opt.dyn_cache >= 0) {
       dyn_cache_opt = (opt.dyn_cache != 0);
     } else if (const char *v = std::getenv("XEN_HY41_DYN_CACHE"); v && *v) {
@@ -1235,6 +1247,14 @@ struct Model::Impl {
         if (cpu_moe) {
           s.cpu_lat_in_host = s.alloc_host<uint16_t>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.moe_hidden));
           s.cpu_lat_out_host = s.alloc_host<float>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.moe_hidden));
+          if (use_cold_fastpath && use_cold_direct_add &&
+              qs[0]->is_in_order() && qs[0]->get_device().has(sycl::aspect::usm_host_allocations)) {
+            const size_t direct_elems =
+                static_cast<size_t>(CardScratch::kCpuDirectMaxRows) * static_cast<size_t>(cfg.moe_hidden);
+            s.cpu_lat_out_direct[0] = s.alloc_host<float>(direct_elems);
+            s.cpu_lat_out_direct[1] = s.alloc_host<float>(direct_elems);
+            s.cpu_out_direct_ready = true;
+          }
           s.cpu_lat_out_dev = s.slice_arena<float>(plan.cpu_lat_out_dev);
         }
         if (!dfly_path.empty()) {
@@ -3039,12 +3059,38 @@ struct Model::Impl {
     //    while GPU hot experts + async BCS Wave 0 promotions run concurrently (3-way overlap!),
     //    then upload & accumulate [rows, 1536] F32 onto rank 0!
     if (cpu_moe && !cpu_jobs.empty()) {
-      cpu_moe->execute(rows, cfg.moe_hidden, cfg.moe_intermediate, cfg.swiglu_limit,
-                       cs[0].cpu_lat_in_host, cpu_jobs.data(), static_cast<int>(cpu_jobs.size()),
-                       cs[0].cpu_lat_out_host, /*zero_out=*/true, cfg.hadamard_block);
-      const size_t n_lat = static_cast<size_t>(rows) * static_cast<size_t>(cfg.moe_hidden);
-      qs[0]->memcpy(cs[0].cpu_lat_out_dev, cs[0].cpu_lat_out_host, n_lat * 4);
-      k_add_f32_into_f32(*qs[0], static_cast<int>(n_lat), cs[0].cpu_lat_out_dev, cs[0].lat_out_f32);
+      auto &s0 = cs[0];
+      const Hy41RowSpan span = use_cold_fastpath
+          ? compute_hy41_cold_row_span(rows, cpu_jobs.data(), static_cast<int>(cpu_jobs.size()))
+          : Hy41RowSpan{0, rows - 1, rows};
+      if (!span.empty()) {
+        const size_t row_off = static_cast<size_t>(span.min_row) * static_cast<size_t>(cfg.moe_hidden);
+        const size_t span_elems = static_cast<size_t>(span.span_rows()) * static_cast<size_t>(cfg.moe_hidden);
+        const bool do_direct = use_cold_fastpath && use_cold_direct_add &&
+                               s0.cpu_out_direct_ready && (rows <= CardScratch::kCpuDirectMaxRows);
+        if (do_direct) {
+          const int p = s0.cpu_out_direct_parity & 1;
+          if (s0.cpu_out_direct_valid[p]) {
+            s0.cpu_out_direct_ev[p].wait();
+            s0.cpu_out_direct_valid[p] = false;
+          }
+          cpu_moe->execute(rows, cfg.moe_hidden, cfg.moe_intermediate, cfg.swiglu_limit,
+                           s0.cpu_lat_in_host, cpu_jobs.data(), static_cast<int>(cpu_jobs.size()),
+                           s0.cpu_lat_out_direct[p], /*zero_out=*/true, cfg.hadamard_block);
+          s0.cpu_out_direct_ev[p] = k_add_f32_into_f32(
+              *qs[0], static_cast<int>(span_elems),
+              s0.cpu_lat_out_direct[p] + row_off, s0.lat_out_f32 + row_off);
+          s0.cpu_out_direct_valid[p] = true;
+          s0.cpu_out_direct_parity ^= 1;
+        } else {
+          cpu_moe->execute(rows, cfg.moe_hidden, cfg.moe_intermediate, cfg.swiglu_limit,
+                           s0.cpu_lat_in_host, cpu_jobs.data(), static_cast<int>(cpu_jobs.size()),
+                           s0.cpu_lat_out_host, /*zero_out=*/true, cfg.hadamard_block);
+          qs[0]->memcpy(s0.cpu_lat_out_dev + row_off, s0.cpu_lat_out_host + row_off, span_elems * sizeof(float));
+          k_add_f32_into_f32(*qs[0], static_cast<int>(span_elems),
+                             s0.cpu_lat_out_dev + row_off, s0.lat_out_f32 + row_off);
+        }
+      }
     }
 
     // 3b) Finalize Dynamic VRAM Expert Cache promotions (Wave 0 overlapped + any Wave 1..N for prefill seed -> commit!)

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 nxtlvltech. B-Line, built on Niluthon's Xenithium; Apache-2.0 (see LICENSE, NOTICE).
 #include "xenithium/arch/hy41/hy41_cpu_moe.hpp"
+#include "xenithium/arch/hy41/cold_fastpath.hpp"
 #include "xenithium/kernels/hadamard.hpp"
 #include "../nemochonk/iq_grids.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -984,6 +986,7 @@ void hy41_cpu_moe_int4_scalar_ref(int total_rows, int moe_hidden, int moe_inter,
 
 struct Hy41CpuMoePool::Impl {
   static constexpr int kMaxSubK = 4;  // strictly <= 4 tokens/sub-job -> 0 YMM spills on AVX2!
+  static constexpr int kHotTierMaxThreads = 32;
 
   struct SubJob {
     const uint32_t *gu_packed = nullptr;
@@ -999,16 +1002,27 @@ struct Hy41CpuMoePool::Impl {
     int k = 0;  // 1..4
   };
 
+  // Per-worker cache-line-isolated wake/done/sleep state:
+  // Eliminates shared-mutex futex thundering herd AND shared remaining_workers cache-line bouncing,
+  // and allows strict subset dispatch [1 .. active - 1] so idle burst threads stay peacefully asleep!
+  struct alignas(64) WorkerSlot {
+    std::atomic<uint64_t> wake_gen{0};
+    std::atomic<uint64_t> done_gen{0};
+    std::atomic<bool> sleeping{false};
+    std::mutex mu;
+    std::condition_variable cv;
+  };
+
   int n_threads = 1;
+  bool fastpath_on = true;
+  int hot_tier_threads = 1;
+  int64_t hot_spin_ns = 6000000;
+  int64_t burst_spin_ns = 1500000;
+  std::unique_ptr<WorkerSlot[]> slots;
+  std::vector<uint64_t> target_gen;
   std::vector<std::thread> workers;
 
-  // Low-latency atomic work-stealing pool (zero std::function heap allocs, zero straggler tail!)
-  std::mutex pool_mu;
-  std::condition_variable pool_cv;
   std::atomic<bool> stop{false};
-  std::atomic<uint64_t> wave_gen{0};
-  std::atomic<int> sleeping_workers{0};
-  std::atomic<int> remaining_workers{0};
   alignas(64) std::atomic<int> wave_next_task{0};
   int wave_n_tasks = 0;
   int wave_static_end = 0;
@@ -1029,6 +1043,8 @@ struct Hy41CpuMoePool::Impl {
   std::vector<float> x_even_buf;
   std::vector<float> x_odd_buf;
   std::vector<SubJob> sub_jobs;
+  std::vector<uint8_t> row_touched_buf;
+  std::vector<int> touched_rows_buf;
   std::vector<float> x_f32_buf;
   std::vector<int8_t> x_q8_buf;
   std::vector<float> x_q8_sc_buf;
@@ -1041,9 +1057,17 @@ struct Hy41CpuMoePool::Impl {
   std::vector<uint16_t> lat_rot_buf;
   std::vector<float> tmp_had_act;
 
-  explicit Impl(int nt) : n_threads(std::max(1, nt)) {
+  explicit Impl(int nt)
+      : n_threads(std::max(1, nt)),
+        fastpath_on(hy41_cold_fastpath_enabled()),
+        hot_tier_threads(fastpath_on ? std::min(n_threads, kHotTierMaxThreads) : n_threads),
+        hot_spin_ns(hy41_parse_env_i64("XEN_HY41_CPU_HOT_SPIN_US", fastpath_on ? 6000 : 1500, 0, 50000) * 1000LL),
+        burst_spin_ns(hy41_parse_env_i64("XEN_HY41_CPU_BURST_SPIN_US", 1500, 0, 50000) * 1000LL) {
     if (n_threads > 1) {
-      workers.reserve(static_cast<size_t>(n_threads - 1));
+      const size_t nw = static_cast<size_t>(n_threads - 1);
+      slots = std::make_unique<WorkerSlot[]>(nw);
+      target_gen.assign(nw, uint64_t{0});
+      workers.reserve(nw);
       for (int tid = 1; tid < n_threads; ++tid) {
         workers.emplace_back([this, tid]() { worker_loop(tid); });
       }
@@ -1063,12 +1087,14 @@ struct Hy41CpuMoePool::Impl {
     async_cv.notify_one();
     if (async_runner.joinable()) async_runner.join();
 
-    {
-      std::lock_guard<std::mutex> lk(pool_mu);
-      stop.store(true, std::memory_order_release);
-      wave_gen.fetch_add(1, std::memory_order_release);
+    stop.store(true, std::memory_order_seq_cst);
+    for (int tid = 1; tid < n_threads; ++tid) {
+      auto &sl = slots[static_cast<size_t>(tid - 1)];
+      {
+        std::lock_guard<std::mutex> lk(sl.mu);
+      }
+      sl.cv.notify_one();
     }
-    pool_cv.notify_all();
     for (auto &w : workers) {
       if (w.joinable()) w.join();
     }
@@ -1082,10 +1108,11 @@ struct Hy41CpuMoePool::Impl {
     auto fn = wave_fn;
     void *ctx = wave_ctx;
     if (static_end > 0) {
-      const int sb = (static_end * tid) / active;
-      const int se = (static_end * (tid + 1)) / active;
+      const int sb = static_cast<int>((static_cast<int64_t>(static_end) * tid) / active);
+      const int se = static_cast<int>((static_cast<int64_t>(static_end) * (tid + 1)) / active);
       if (sb < se) fn(ctx, sb, se);
     }
+    if (static_end >= n_tasks) return;
     while (true) {
       const int b = wave_next_task.fetch_add(chunk, std::memory_order_relaxed);
       if (b >= n_tasks) break;
@@ -1095,74 +1122,124 @@ struct Hy41CpuMoePool::Impl {
   }
 
   void worker_loop(int tid) {
+    WorkerSlot &sl = slots[static_cast<size_t>(tid - 1)];
+    const int64_t spin_ns = (tid < hot_tier_threads) ? hot_spin_ns : burst_spin_ns;
     uint64_t seen = 0;
     while (true) {
-      uint64_t cur = wave_gen.load(std::memory_order_acquire);
+      uint64_t cur = sl.wake_gen.load(std::memory_order_acquire);
       if (cur == seen) {
-        for (int spin = 0; spin < 250000; ++spin) {
-          cur = wave_gen.load(std::memory_order_acquire);
-          if (cur != seen) break;
+        // Tight pause burst avoids clock_gettime on back-to-back Stage A -> Stage B waves
+        for (int spin = 0; spin < 4096; ++spin) {
+          cur = sl.wake_gen.load(std::memory_order_acquire);
+          if (cur != seen || stop.load(std::memory_order_acquire)) break;
 #if defined(__x86_64__) || defined(_M_X64)
           _mm_pause();
 #endif
         }
-      }
-      if (cur == seen) {
-        sleeping_workers.fetch_add(1, std::memory_order_seq_cst);
-        cur = wave_gen.load(std::memory_order_seq_cst);
-        if (cur == seen && !stop.load(std::memory_order_acquire)) {
-          std::unique_lock<std::mutex> lk(pool_mu);
-          pool_cv.wait(lk, [&]() {
-            return stop.load(std::memory_order_acquire) || wave_gen.load(std::memory_order_acquire) != seen;
-          });
-          cur = wave_gen.load(std::memory_order_acquire);
+        if (cur == seen && !stop.load(std::memory_order_acquire) && spin_ns > 0) {
+          const auto t0 = std::chrono::steady_clock::now();
+          while (cur == seen && !stop.load(std::memory_order_acquire)) {
+            for (int k = 0; k < 512; ++k) {
+              cur = sl.wake_gen.load(std::memory_order_acquire);
+              if (cur != seen || stop.load(std::memory_order_acquire)) break;
+#if defined(__x86_64__) || defined(_M_X64)
+              _mm_pause();
+#endif
+            }
+            if (cur != seen || stop.load(std::memory_order_acquire)) break;
+            const int64_t elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            if (elapsed >= spin_ns) break;
+          }
         }
-        sleeping_workers.fetch_sub(1, std::memory_order_release);
+      }
+      if (cur == seen && !stop.load(std::memory_order_acquire)) {
+        // Classic C++11 seq_cst Dekker handshake with master wake path (zero lost wakeups)
+        sl.sleeping.store(true, std::memory_order_seq_cst);
+        cur = sl.wake_gen.load(std::memory_order_seq_cst);
+        if (cur == seen && !stop.load(std::memory_order_seq_cst)) {
+          std::unique_lock<std::mutex> lk(sl.mu);
+          sl.cv.wait(lk, [&]() {
+            return stop.load(std::memory_order_acquire) ||
+                   sl.wake_gen.load(std::memory_order_acquire) != seen;
+          });
+          cur = sl.wake_gen.load(std::memory_order_acquire);
+        }
+        sl.sleeping.store(false, std::memory_order_release);
       }
       if (stop.load(std::memory_order_acquire)) return;
       seen = cur;
+      // Master strictly joins done_gen == target_gen[tid-1] for every woken worker before returning,
+      // and never bumps wake_gen for tid >= active; keep tid < wave_active_threads as defense-in-depth.
       if (tid < wave_active_threads) {
         drain_steal_queue(tid);
       }
-      remaining_workers.fetch_sub(1, std::memory_order_release);
+      sl.done_gen.store(cur, std::memory_order_release);
     }
   }
 
   template <typename Fn>
-  void parallel_for(int n_tasks, Fn &&task_fn) {
+  void parallel_for_capped(int n_tasks, int max_active, Fn &&task_fn) {
     if (n_tasks <= 0) return;
-    if (n_threads <= 1 || n_tasks == 1) {
+    const int cap = std::min(n_threads, std::max(1, max_active));
+    if (cap <= 1 || n_tasks == 1) {
       for (int i = 0; i < n_tasks; ++i) task_fn(i);
       return;
     }
-    const int active = std::min(n_threads, std::max(1, n_tasks));
+    const int active = std::min(cap, n_tasks);
     wave_n_tasks = n_tasks;
-    // Guided 2-phase schedule: 50% zero-atomic contiguous static + 50% dynamic steal (0 IF storm + 0 tail!)
-    const int static_end = (n_tasks >= active * 4) ? ((n_tasks / 2 / active) * active) : 0;
+    // Zero-atomic contiguous static split for small/uniform hot-tier waves; guided 50% static + 50% steal for bursts
+    const int static_end =
+        (fastpath_on && active <= kHotTierMaxThreads && n_tasks <= active * 6)
+            ? n_tasks
+            : ((n_tasks >= active * 4) ? ((n_tasks / 2 / active) * active) : 0);
     wave_static_end = static_end;
     const int rem_tasks = n_tasks - static_end;
     wave_chunk = (rem_tasks > active * 4) ? 2 : 1;
     wave_active_threads = active;
-    wave_next_task.store(static_end, std::memory_order_relaxed);
+    if (static_end < n_tasks) {
+      wave_next_task.store(static_end, std::memory_order_relaxed);
+    }
     wave_ctx = &task_fn;
     wave_fn = [](void *c, int b, int e) {
       auto &f = *static_cast<std::remove_reference_t<Fn> *>(c);
       for (int i = b; i < e; ++i) f(i);
     };
-    remaining_workers.store(n_threads - 1, std::memory_order_release);
-    wave_gen.fetch_add(1, std::memory_order_seq_cst);
-    if (sleeping_workers.load(std::memory_order_seq_cst) > 0) {
-      {
-        std::lock_guard<std::mutex> lk(pool_mu);
+
+    // Pass 1: publish wake_gen for spinning hot workers immediately (0 locks!)
+    for (int tid = 1; tid < active; ++tid) {
+      const size_t idx = static_cast<size_t>(tid - 1);
+      const uint64_t g = ++target_gen[idx];
+      slots[idx].wake_gen.store(g, std::memory_order_seq_cst);
+    }
+    // Pass 2: notify only workers that actually entered sleep (Dekker seq_cst pair)
+    for (int tid = 1; tid < active; ++tid) {
+      auto &sl = slots[static_cast<size_t>(tid - 1)];
+      if (sl.sleeping.load(std::memory_order_seq_cst)) {
+        {
+          std::lock_guard<std::mutex> lk(sl.mu);
+        }
+        sl.cv.notify_one();
       }
-      pool_cv.notify_all();
     }
+
     drain_steal_queue(0);
-    while (remaining_workers.load(std::memory_order_acquire) > 0) {
+
+    for (int tid = 1; tid < active; ++tid) {
+      const size_t idx = static_cast<size_t>(tid - 1);
+      const uint64_t g = target_gen[idx];
+      auto &sl = slots[idx];
+      while (sl.done_gen.load(std::memory_order_acquire) != g) {
 #if defined(__x86_64__) || defined(_M_X64)
-      _mm_pause();
+        _mm_pause();
 #endif
+      }
     }
+  }
+
+  template <typename Fn>
+  void parallel_for(int n_tasks, Fn &&task_fn) {
+    parallel_for_capped(n_tasks, n_threads, std::forward<Fn>(task_fn));
   }
 
   void async_loop() {
@@ -1213,6 +1290,9 @@ struct Hy41CpuMoePool::Impl {
     if (!jobs || n_jobs <= 0) return;
 
     sub_jobs.clear();
+    row_touched_buf.assign(static_cast<size_t>(total_rows), uint8_t{0});
+    touched_rows_buf.clear();
+    int total_tok_work = 0;
     for (int j = 0; j < n_jobs; ++j) {
       const auto &jb = jobs[j];
       if (jb.n_tok <= 0) continue;
@@ -1228,17 +1308,29 @@ struct Hy41CpuMoePool::Impl {
         sj.dn_fmt = jb.dn_fmt;
         sj.k = std::min(kMaxSubK, jb.n_tok - off);
         for (int t = 0; t < sj.k; ++t) {
-          if (jb.tok_pos[off + t] < 0 || jb.tok_pos[off + t] >= total_rows) {
+          const int r = jb.tok_pos[off + t];
+          if (r < 0 || r >= total_rows) {
             throw std::out_of_range("Hy41CpuMoePool: tok_pos out of range");
           }
-          sj.tok_pos[t] = jb.tok_pos[off + t];
+          sj.tok_pos[t] = r;
           sj.tok_w[t] = jb.tok_w[off + t];
+          if (row_touched_buf[static_cast<size_t>(r)] == 0u) {
+            row_touched_buf[static_cast<size_t>(r)] = 1u;
+            touched_rows_buf.push_back(r);
+          }
         }
+        total_tok_work += sj.k;
         sub_jobs.push_back(sj);
       }
     }
     const int n_sub = static_cast<int>(sub_jobs.size());
     if (n_sub == 0) return;
+    if (!fastpath_on) {
+      touched_rows_buf.resize(static_cast<size_t>(total_rows));
+      std::iota(touched_rows_buf.begin(), touched_rows_buf.end(), 0);
+    }
+    const int n_touched = static_cast<int>(touched_rows_buf.size());
+    const int active_cap = select_hy41_cpu_active_threads(n_threads, n_sub, total_tok_work, fastpath_on);
 
     const int h_half = moe_hidden / 2;
     const int i_half = moe_inter / 2;
@@ -1267,22 +1359,29 @@ struct Hy41CpuMoePool::Impl {
       kernels::validate_hadamard_block(hadamard_block, moe_hidden, "hy41 cpu_moe hidden");
       kernels::validate_hadamard_block(hadamard_block, moe_inter, "hy41 cpu_moe inter");
       lat_rot_buf.resize(static_cast<size_t>(total_rows) * static_cast<size_t>(moe_hidden));
-      if (total_rows >= 8) {
-        parallel_for(total_rows, [&](int r) {
+      const int par_had_thresh = fastpath_on ? 16 : 8;
+      if (n_touched >= par_had_thresh) {
+        parallel_for_capped(n_touched, std::min(active_cap, n_touched), [&](int idx) {
+          const int r = touched_rows_buf[static_cast<size_t>(idx)];
           kernels::hadamard_transform_bf16_host(
               lat_in_bf16 + static_cast<size_t>(r) * static_cast<size_t>(moe_hidden),
               lat_rot_buf.data() + static_cast<size_t>(r) * static_cast<size_t>(moe_hidden),
               1, moe_hidden, hadamard_block);
         });
       } else {
-        kernels::hadamard_transform_bf16_host(lat_in_bf16, lat_rot_buf.data(), total_rows, moe_hidden, hadamard_block);
+        for (int r : touched_rows_buf) {
+          kernels::hadamard_transform_bf16_host(
+              lat_in_bf16 + static_cast<size_t>(r) * static_cast<size_t>(moe_hidden),
+              lat_rot_buf.data() + static_cast<size_t>(r) * static_cast<size_t>(moe_hidden),
+              1, moe_hidden, hadamard_block);
+        }
       }
       lat_in_use = lat_rot_buf.data();
     }
     if (any_gu_int4) {
       x_even_buf.resize(static_cast<size_t>(total_rows) * static_cast<size_t>(h_half));
       x_odd_buf.resize(static_cast<size_t>(total_rows) * static_cast<size_t>(h_half));
-      for (int r = 0; r < total_rows; ++r) {
+      for (int r : touched_rows_buf) {
         split_even_odd_bf16(lat_in_use + static_cast<size_t>(r) * static_cast<size_t>(moe_hidden),
                             moe_hidden,
                             x_even_buf.data() + static_cast<size_t>(r) * static_cast<size_t>(h_half),
@@ -1291,7 +1390,7 @@ struct Hy41CpuMoePool::Impl {
     }
     if (any_gu_iq) {
       x_f32_buf.resize(static_cast<size_t>(total_rows) * static_cast<size_t>(moe_hidden));
-      for (int r = 0; r < total_rows; ++r) {
+      for (int r : touched_rows_buf) {
         const uint16_t *src = lat_in_use + static_cast<size_t>(r) * static_cast<size_t>(moe_hidden);
         float *dst = x_f32_buf.data() + static_cast<size_t>(r) * static_cast<size_t>(moe_hidden);
         int c = 0;
@@ -1308,7 +1407,7 @@ struct Hy41CpuMoePool::Impl {
       if (use_iq_q8) {
         x_q8_buf.resize(static_cast<size_t>(total_rows) * static_cast<size_t>(moe_hidden));
         x_q8_sc_buf.resize(static_cast<size_t>(total_rows) * static_cast<size_t>(h_sc_n));
-        for (int r = 0; r < total_rows; ++r) {
+        for (int r : touched_rows_buf) {
           const float *src = x_f32_buf.data() + static_cast<size_t>(r) * static_cast<size_t>(moe_hidden);
           int8_t *dq = x_q8_buf.data() + static_cast<size_t>(r) * static_cast<size_t>(moe_hidden);
           float *ds = x_q8_sc_buf.data() + static_cast<size_t>(r) * static_cast<size_t>(h_sc_n);
@@ -1331,12 +1430,30 @@ struct Hy41CpuMoePool::Impl {
       }
 #endif
     }
-    dn_part_buf.resize(static_cast<size_t>(n_sub) * kMaxSubK * static_cast<size_t>(moe_hidden));
 
-    // 2. Stage A: gate_up + SwiGLU(limit) + BF16 rounding (tile-major atomic work-stealing!)
-    const int tile_a = (n_sub <= 2 && !any_dn_int4 && (moe_inter % 16) == 0) ? 16 : 32;
+    // Check single-subjob distinct-token direct-write eligibility (skips dn_part_buf write + Step 4 serial reduction!)
+    bool direct_write_out = false;
+    if (fastpath_on && zero_out && n_sub == 1) {
+      const SubJob &sj0 = sub_jobs[0];
+      direct_write_out = true;
+      for (int a = 0; a < sj0.k && direct_write_out; ++a) {
+        for (int b = a + 1; b < sj0.k; ++b) {
+          if (sj0.tok_pos[a] == sj0.tok_pos[b]) {
+            direct_write_out = false;
+            break;
+          }
+        }
+      }
+    }
+    if (!direct_write_out) {
+      dn_part_buf.resize(static_cast<size_t>(n_sub) * kMaxSubK * static_cast<size_t>(moe_hidden));
+    }
+
+    // 2. Stage A: gate_up + SwiGLU(limit) + BF16 rounding
+    const int tile_a = select_hy41_cpu_tile_a(
+        n_sub, moe_inter, any_dn_int4, any_dn_iq, use_iq_q8, iq_q8_per32, hadamard_block, active_cap, fastpath_on);
     const int gu_tiles = (moe_inter + tile_a - 1) / tile_a;
-    parallel_for(n_sub * gu_tiles, [&](int task_id) {
+    parallel_for_capped(n_sub * gu_tiles, active_cap, [&](int task_id) {
       const int sj_idx = task_id / gu_tiles;
       const int tile = task_id % gu_tiles;
       const int r0 = tile * tile_a;
@@ -1419,20 +1536,31 @@ struct Hy41CpuMoePool::Impl {
 #endif
     });
 
+    bool mid_had_did_q8 = false;
     if (hadamard_block > 0) {
+      const bool fuse_mid_q8 = fastpath_on && any_dn_iq && use_iq_q8;
       auto run_mid_had = [&](int sj_idx) {
         const SubJob &sj = sub_jobs[static_cast<size_t>(sj_idx)];
         const bool dn_iq = (0u != sj.dn_fmt);
         std::vector<float> local_tmp;
         if (!dn_iq) local_tmp.resize(static_cast<size_t>(moe_inter));
         for (int t = 0; t < sj.k; ++t) {
+          const size_t base_idx = static_cast<size_t>(sj_idx) * kMaxSubK + static_cast<size_t>(t);
           if (dn_iq) {
-            float *af = act_f32_buf.data() + (static_cast<size_t>(sj_idx) * kMaxSubK + static_cast<size_t>(t)) * static_cast<size_t>(moe_inter);
+            float *af = act_f32_buf.data() + base_idx * static_cast<size_t>(moe_inter);
             kernels::hadamard_transform_f32(af, af, 1, moe_inter, hadamard_block);
             for (int c = 0; c < moe_inter; ++c) af[c] = bf16_bits_to_f32(f32_to_bf16_rne(af[c]));
+#if defined(__AVX2__)
+            if (fuse_mid_q8) {
+              int8_t *dq = act_q8_buf.data() + base_idx * static_cast<size_t>(moe_inter);
+              float *ds = act_q8_sc_buf.data() + base_idx * static_cast<size_t>(i_sc_n);
+              if (iq_q8_per32) quant_f32_to_q8_avx2<32>(af, moe_inter, dq, ds);
+              else quant_f32_to_q8_avx2<256>(af, moe_inter, dq, ds);
+            }
+#endif
           } else {
-            float *ae = act_even_buf.data() + (static_cast<size_t>(sj_idx) * kMaxSubK + static_cast<size_t>(t)) * static_cast<size_t>(i_half);
-            float *ao = act_odd_buf.data() + (static_cast<size_t>(sj_idx) * kMaxSubK + static_cast<size_t>(t)) * static_cast<size_t>(i_half);
+            float *ae = act_even_buf.data() + base_idx * static_cast<size_t>(i_half);
+            float *ao = act_odd_buf.data() + base_idx * static_cast<size_t>(i_half);
             for (int h = 0; h < i_half; ++h) { local_tmp[static_cast<size_t>(2 * h)] = ae[h]; local_tmp[static_cast<size_t>(2 * h + 1)] = ao[h]; }
             kernels::hadamard_transform_f32(local_tmp.data(), local_tmp.data(), 1, moe_inter, hadamard_block);
             for (int h = 0; h < i_half; ++h) {
@@ -1443,15 +1571,17 @@ struct Hy41CpuMoePool::Impl {
         }
       };
       if (n_sub >= 4) {
-        parallel_for(n_sub, run_mid_had);
+        parallel_for_capped(n_sub, active_cap, run_mid_had);
       } else {
         for (int sj_idx = 0; sj_idx < n_sub; ++sj_idx) run_mid_had(sj_idx);
       }
+#if defined(__AVX2__)
+      mid_had_did_q8 = fuse_mid_q8;
+#endif
     }
 
 #if defined(__AVX2__)
-    if (any_dn_iq && use_iq_q8 && (!iq_q8_per32 || hadamard_block > 0 || tile_a != 32)) {
-      // Inline quantization (~48 KiB in L1/L2 = ~1.5 us) avoids a 3rd 64-thread barrier per layer!
+    if (!mid_had_did_q8 && any_dn_iq && use_iq_q8 && (!iq_q8_per32 || hadamard_block > 0 || tile_a != 32)) {
       for (int sj_idx = 0; sj_idx < n_sub; ++sj_idx) {
         const SubJob &sj = sub_jobs[static_cast<size_t>(sj_idx)];
         if (0u == sj.dn_fmt) continue;
@@ -1467,10 +1597,10 @@ struct Hy41CpuMoePool::Impl {
     }
 #endif
 
-    // 3. Stage B: down_proj * tok_w -> per-subjob partial buffers (tile-major atomic work-stealing!)
-    const int tile_b = (n_sub <= 2 && (moe_hidden % 16) == 0) ? 16 : 32;
+    // 3. Stage B: down_proj * tok_w -> direct-write (n_sub == 1 distinct tokens) or per-subjob partial buffers
+    const int tile_b = select_hy41_cpu_tile_b(n_sub, moe_hidden, fastpath_on);
     const int dn_tiles = (moe_hidden + tile_b - 1) / tile_b;
-    parallel_for(n_sub * dn_tiles, [&](int task_id) {
+    parallel_for_capped(n_sub * dn_tiles, active_cap, [&](int task_id) {
       const int sj_idx = task_id / dn_tiles;
       const int tile = task_id % dn_tiles;
       const int r0 = tile * tile_b;
@@ -1504,7 +1634,9 @@ struct Hy41CpuMoePool::Impl {
       }
       auto iq_blk_b = [](uint8_t f) -> size_t { return f == 4 ? 110u : (f == 3 ? 82u : (f == 1 ? 66u : (f == 5 ? 56u : 50u))); };
       const size_t dn_iq_rb = dn_iq ? (static_cast<size_t>(moe_inter / 256) * iq_blk_b(sj.dn_fmt)) : 0u;
-      float *p_base = dn_part_buf.data() + static_cast<size_t>(sj_idx) * kMaxSubK * static_cast<size_t>(moe_hidden);
+      float *p_base = direct_write_out
+          ? nullptr
+          : (dn_part_buf.data() + static_cast<size_t>(sj_idx) * kMaxSubK * static_cast<size_t>(moe_hidden));
 
       for (int o = r0; o < r1; ++o) {
         float d_out[kMaxSubK];
@@ -1522,29 +1654,39 @@ struct Hy41CpuMoePool::Impl {
           const uint16_t *d_sc = sj.dn_scale + static_cast<size_t>(o) * static_cast<size_t>(i_grp);
           dot_int4_g128_row_dyn(k, d_pk, d_sc, i_grp, ae, ao, d_out);
         }
-        for (int t = 0; t < k; ++t) {
-          p_base[static_cast<size_t>(t) * static_cast<size_t>(moe_hidden) + static_cast<size_t>(o)] =
-              d_out[t] * sj.tok_w[t];
+        if (direct_write_out) {
+          for (int t = 0; t < k; ++t) {
+            float *dst = lat_out_f32 + static_cast<size_t>(sj.tok_pos[t]) * static_cast<size_t>(moe_hidden) + static_cast<size_t>(o);
+            const float val = d_out[t] * sj.tok_w[t];
+            *dst = (val == 0.0f) ? 0.0f : val;
+          }
+        } else {
+          for (int t = 0; t < k; ++t) {
+            p_base[static_cast<size_t>(t) * static_cast<size_t>(moe_hidden) + static_cast<size_t>(o)] =
+                d_out[t] * sj.tok_w[t];
+          }
         }
       }
     });
 
     // 4. Deterministic AVX2 reduction into lat_out_f32 [total_rows, moe_hidden]
-    for (int sj_idx = 0; sj_idx < n_sub; ++sj_idx) {
-      const SubJob &sj = sub_jobs[static_cast<size_t>(sj_idx)];
-      const float *p_base = dn_part_buf.data() + static_cast<size_t>(sj_idx) * kMaxSubK * static_cast<size_t>(moe_hidden);
-      for (int t = 0; t < sj.k; ++t) {
-        float *dst = lat_out_f32 + static_cast<size_t>(sj.tok_pos[t]) * static_cast<size_t>(moe_hidden);
-        const float *src = p_base + static_cast<size_t>(t) * static_cast<size_t>(moe_hidden);
-        int o = 0;
+    if (!direct_write_out) {
+      for (int sj_idx = 0; sj_idx < n_sub; ++sj_idx) {
+        const SubJob &sj = sub_jobs[static_cast<size_t>(sj_idx)];
+        const float *p_base = dn_part_buf.data() + static_cast<size_t>(sj_idx) * kMaxSubK * static_cast<size_t>(moe_hidden);
+        for (int t = 0; t < sj.k; ++t) {
+          float *dst = lat_out_f32 + static_cast<size_t>(sj.tok_pos[t]) * static_cast<size_t>(moe_hidden);
+          const float *src = p_base + static_cast<size_t>(t) * static_cast<size_t>(moe_hidden);
+          int o = 0;
 #if defined(__AVX2__)
-        for (; o + 8 <= moe_hidden; o += 8) {
-          const __m256 a = _mm256_loadu_ps(dst + o);
-          const __m256 b = _mm256_loadu_ps(src + o);
-          _mm256_storeu_ps(dst + o, _mm256_add_ps(a, b));
-        }
+          for (; o + 8 <= moe_hidden; o += 8) {
+            const __m256 a = _mm256_loadu_ps(dst + o);
+            const __m256 b = _mm256_loadu_ps(src + o);
+            _mm256_storeu_ps(dst + o, _mm256_add_ps(a, b));
+          }
 #endif
-        for (; o < moe_hidden; ++o) dst[o] += src[o];
+          for (; o < moe_hidden; ++o) dst[o] += src[o];
+        }
       }
     }
   }

@@ -8929,11 +8929,11 @@ void k_add_bf16(sycl::queue &q, int n, const bf16 *a, const bf16 *b, bf16 *out) 
   });
 }
 
-void k_add_f32_into_f32(sycl::queue &q, int n, const float *src, float *dst) {
-  if (n <= 0) return;
+sycl::event k_add_f32_into_f32(sycl::queue &q, int n, const float *src, float *dst) {
+  if (n <= 0) return {};
   constexpr size_t kWg = 256;
   const size_t grid = ((static_cast<size_t>(n) + kWg - 1) / kWg) * kWg;
-  q.submit([&](sycl::handler &h) {
+  return q.submit([&](sycl::handler &h) {
     h.parallel_for(sycl::nd_range<1>(sycl::range<1>(grid), sycl::range<1>(kWg)), [=](sycl::nd_item<1> it) {
       const size_t i = it.get_global_id(0);
       if (i >= static_cast<size_t>(n)) return;

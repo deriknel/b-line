@@ -366,7 +366,7 @@ void k_hy41_moe_int4_prefill_xmx(sycl::queue &q, int n_tok, int moe_hidden, int 
 // 14) Shared / Dense MLP helpers & Combine Norm:
 void k_silu_mul_bf16(sycl::queue &q, int n, const bf16 *gate, const bf16 *up, bf16 *out);
 void k_add_bf16(sycl::queue &q, int n, const bf16 *a, const bf16 *b, bf16 *out);
-void k_add_f32_into_f32(sycl::queue &q, int n, const float *src, float *dst);
+sycl::event k_add_f32_into_f32(sycl::queue &q, int n, const float *src, float *dst);
 void k_f32_to_bf16(sycl::queue &q, int n, const float *in, bf16 *out);
 void k_f32_to_bf16_strided(sycl::queue &q, int rows, int cols, const float *in, bf16 *out, int out_stride);
 void k_bf16_to_f32(sycl::queue &q, int n, const bf16 *in, float *out);
