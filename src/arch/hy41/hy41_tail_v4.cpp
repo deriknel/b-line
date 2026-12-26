@@ -128,11 +128,13 @@ decltype(auto) tail_dispatch_stream(const sycl::queue &q, Fn &&fn) {
   return fn(std::false_type{});
 }
 
+// Xe2 BMG-G31 `.st.ca` (L1::streaming, L2::cached): avoids L1D thrashing while keeping <=18 MiB V4 tail weights 100% L2-hot across steps k=0..4!
 template <typename T, int N, bool StreamL2>
 SYCL_ESIMD_FUNCTION inline esimd::simd<T, N> tail_load(const T *ptr) {
   if constexpr (StreamL2) {
     return esimd::block_load<T, N>(ptr, esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::streaming>,
-                                                          esimd::cache_hint_L2<esimd::cache_hint::uncached>});
+                                                          esimd::cache_hint_L2<esimd::cache_hint::cached>,
+                                                          esimd::alignment<16>});
   } else {
     return esimd::block_load<T, N>(ptr);
   }
@@ -391,13 +393,13 @@ static_assert(sizeof(TailPfxODeltaL2Args) <= 160);
 static_assert(sizeof(TailGatherAddArgs) <= 160);
 
 struct Hy41TailTripleNorm16K;
-struct Hy41TailGateUpSwiGluL2K;
-struct Hy41TailDownDeltaL2K;
+template <bool StreamL2> struct Hy41TailGateUpSwiGluL2K;
+template <bool StreamL2> struct Hy41TailDownDeltaL2K;
 struct Hy41TailPfxNorm16K;
-struct Hy41TailPfxQkvL2K;
+template <bool StreamL2> struct Hy41TailPfxQkvL2K;
 struct Hy41TailPfxAttn1WgK;
-struct Hy41TailPfxODeltaL2K;
-struct Hy41TailGatherAdd16K;
+template <bool StreamL2> struct Hy41TailPfxODeltaL2K;
+template <bool StreamL2> struct Hy41TailGatherAdd16K;
 struct Hy41TailVocabTopK2K;
 struct Hy41TailTripleNormK;
 template <bool StreamL2> struct Hy41TailInt4GateUpSwiGluK;
@@ -1275,10 +1277,17 @@ void Hy41CausalTailV4::forward_gpu(
               const int32_t tid = a_gs.cand_ids[k];
               const int32_t safe_id = (tid >= 0 && tid < a_gs.vocab_size) ? tid : 0;
               const bf16 *row = a_gs.lm_tbl + static_cast<size_t>(safe_id) * static_cast<size_t>(a_gs.H);
-              esimd::simd<float, 16> acc = 0.0f;
-              for (int i = 0; i < a_gs.H; i += 16) {
+              esimd::simd<float, 32> acc32 = 0.0f;
+              int i = 0;
+              for (; i + 32 <= a_gs.H; i += 32) {
+                const esimd::simd<float, 32> hv = esimd::convert<float>(esimd::block_load<bf16, 32>(a_gs.h_final + i));
+                const esimd::simd<float, 32> wv = esimd::convert<float>(tail_load<bf16, 32, StreamL2>(row + i));
+                acc32 += hv * wv;
+              }
+              esimd::simd<float, 16> acc = acc32.select<16, 1>(0) + acc32.select<16, 1>(16);
+              if (i < a_gs.H) {
                 const esimd::simd<float, 16> hv = esimd::convert<float>(esimd::block_load<bf16, 16>(a_gs.h_final + i));
-                const esimd::simd<float, 16> wv = esimd::convert<float>(tail_load<bf16, 16, StreamL2>(row + i));
+                const esimd::simd<float, 16> wv = esimd::convert<float>(esimd::block_load<bf16, 16>(row + i));
                 acc += hv * wv;
               }
               a_gs.scores_out[k] = esimd::reduce<float>(acc, std::plus<>{});
@@ -1423,12 +1432,20 @@ SYCL_ESIMD_FUNCTION inline float tail_lm_dot_row(const Hy41TailLmHeadView &lm, i
   if (lm.kind == TailLmKind::kBf16) {
     const bf16 *row = reinterpret_cast<const bf16 *>(lm.w) + static_cast<size_t>(safe_id) * static_cast<size_t>(H);
     const bf16 *hp = h_final;
-    for (int i = 0; i < H; i += 16) {
+    esimd::simd<float, 32> acc32 = 0.0f;
+    int i = 0;
+    for (; i + 32 <= H; i += 32) {
+      const esimd::simd<float, 32> hv = esimd::convert<float>(esimd::block_load<bf16, 32>(hp));
+      const esimd::simd<float, 32> wv = esimd::convert<float>(tail_load<bf16, 32, StreamL2>(row));
+      acc32 += hv * wv;
+      hp += 32;
+      row += 32;
+    }
+    acc = acc32.select<16, 1>(0) + acc32.select<16, 1>(16);
+    if (i < H) {
       const esimd::simd<float, 16> hv = esimd::convert<float>(esimd::block_load<bf16, 16>(hp));
-      const esimd::simd<float, 16> wv = esimd::convert<float>(tail_load<bf16, 16, StreamL2>(row));
+      const esimd::simd<float, 16> wv = esimd::convert<float>(esimd::block_load<bf16, 16>(row));
       acc += hv * wv;
-      hp += 16;
-      row += 16;
     }
   } else if (lm.kind == TailLmKind::kInt4Soa16) {
     const int tile = safe_id >> 4;
@@ -1516,16 +1533,24 @@ namespace {
 void submit_tail_pick_top4_graph(sycl::queue &q, const TailPickTop4GraphArgs &a_pk) {
   q.submit([&](sycl::handler &h) {
     h.parallel_for<Hy41TailPickTop4GraphK>(
-        sycl::nd_range<1>(sycl::range<1>(1), sycl::range<1>(1)),
-        [=](sycl::nd_item<1>) SYCL_ESIMD_KERNEL {
+        sycl::nd_range<1>(sycl::range<1>(16u), sycl::range<1>(16u)),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          // SLM layout (16 threads):
+          // [0..63]:     16 floats max_l (64 B)
+          // [64..127]:   16 floats sum_e (64 B)
+          // [128..383]:  64 floats top4 val (256 B)
+          // [384..639]:  64 int32  top4 id  (256 B)
+          // [640..895]:  64 floats top4 raw_logit (256 B)
+          esimd::slm_init<1024>();
+          const int lane = static_cast<int>(it.get_local_id(0));
           const uint64_t gkey = a_pk.in_ptr->key;
           const uint64_t gpos = a_pk.in_ptr->pos0 + static_cast<uint64_t>(a_pk.step);
           const float inv_t = a_pk.in_ptr->inv_t;
           int32_t t_id[4] = {-1, -1, -1, -1};
           float t_val[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
-          float picked_raw_l = -1e30f;
+          float t_raw[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
           float max_l = -1e30f;
-          for (int k = 0; k < a_pk.k_cand; ++k) {
+          for (int k = lane; k < a_pk.k_cand; k += 16) {
             const int32_t tid = a_pk.cand_ids[k];
             const float logit = a_pk.scores_in[k];
             if (logit > max_l) max_l = logit;
@@ -1537,24 +1562,72 @@ void submit_tail_pick_top4_graph(sycl::queue &q, const TailPickTop4GraphArgs &a_
                 for (int m = 3; m > t; --m) {
                   t_val[m] = t_val[m - 1];
                   t_id[m] = t_id[m - 1];
+                  t_raw[m] = t_raw[m - 1];
                 }
                 t_val[t] = rv;
                 t_id[t] = tid;
-                if (t == 0) picked_raw_l = logit;
+                t_raw[t] = logit;
                 break;
               }
             }
           }
-          float sum_e = 0.0f;
-          for (int k = 0; k < a_pk.k_cand; ++k) sum_e += sycl::exp(a_pk.scores_in[k] - max_l);
-          const float cprob = (sum_e > 0.0f) ? (sycl::exp(picked_raw_l - max_l) / sum_e) : 0.0f;
-          a_pk.cur_tok[0] = t_id[0];
-          a_pk.out_ptr->tokens[a_pk.step] = t_id[0];
-          a_pk.out_ptr->cprobs[a_pk.step] = cprob;
-          const int base4 = a_pk.step * 4;
-          for (int t = 0; t < 4; ++t) {
-            a_pk.out_ptr->top4_ids[base4 + t] = t_id[t];
-            a_pk.out_ptr->top4_vals[base4 + t] = t_val[t];
+          esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(static_cast<uint32_t>(lane * 4)),
+                                       esimd::simd<float, 1>(max_l));
+          esimd::simd<float, 4> sv(t_val);
+          esimd::simd<int32_t, 4> si(t_id);
+          esimd::simd<float, 4> sr(t_raw);
+          esimd::slm_block_store<float, 4>(static_cast<uint32_t>(128 + lane * 16), sv);
+          esimd::slm_block_store<int32_t, 4>(static_cast<uint32_t>(384 + lane * 16), si);
+          esimd::slm_block_store<float, 4>(static_cast<uint32_t>(640 + lane * 16), sr);
+          esimd::barrier();
+
+          const esimd::simd<float, 16> all_max = esimd::slm_block_load<float, 16>(0u);
+          const float gmax_l = esimd::hmax<float>(all_max);
+          float psum_e = 0.0f;
+          for (int k = lane; k < a_pk.k_cand; k += 16) {
+            psum_e += sycl::exp(a_pk.scores_in[k] - gmax_l);
+          }
+          esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(static_cast<uint32_t>(64 + lane * 4)),
+                                       esimd::simd<float, 1>(psum_e));
+          esimd::barrier();
+
+          if (lane == 0) {
+            const float sum_e = esimd::reduce<float>(esimd::slm_block_load<float, 16>(64u), std::plus<>{});
+            int32_t g_id[4] = {-1, -1, -1, -1};
+            float g_val[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+            float picked_raw_l = -1e30f;
+            for (int p = 0; p < 16; ++p) {
+              const esimd::simd<float, 4> pv = esimd::slm_block_load<float, 4>(static_cast<uint32_t>(128 + p * 16));
+              const esimd::simd<int32_t, 4> pi = esimd::slm_block_load<int32_t, 4>(static_cast<uint32_t>(384 + p * 16));
+              const esimd::simd<float, 4> pr = esimd::slm_block_load<float, 4>(static_cast<uint32_t>(640 + p * 16));
+              for (int c = 0; c < 4; ++c) {
+                const int32_t tid = pi[c];
+                if (tid < 0) continue;
+                const float rv = pv[c];
+                const float rl = pr[c];
+                for (int t = 0; t < 4; ++t) {
+                  if (rv > g_val[t] || (rv == g_val[t] && (g_id[t] < 0 || tid < g_id[t]))) {
+                    for (int m = 3; m > t; --m) {
+                      g_val[m] = g_val[m - 1];
+                      g_id[m] = g_id[m - 1];
+                    }
+                    g_val[t] = rv;
+                    g_id[t] = tid;
+                    if (t == 0) picked_raw_l = rl;
+                    break;
+                  }
+                }
+              }
+            }
+            const float cprob = (sum_e > 0.0f) ? (sycl::exp(picked_raw_l - gmax_l) / sum_e) : 0.0f;
+            a_pk.cur_tok[0] = g_id[0];
+            a_pk.out_ptr->tokens[a_pk.step] = g_id[0];
+            a_pk.out_ptr->cprobs[a_pk.step] = cprob;
+            const int base4 = a_pk.step * 4;
+            for (int t = 0; t < 4; ++t) {
+              a_pk.out_ptr->top4_ids[base4 + t] = g_id[t];
+              a_pk.out_ptr->top4_vals[base4 + t] = g_val[t];
+            }
           }
         });
   });
@@ -1827,6 +1900,27 @@ SYCL_ESIMD_FUNCTION inline float tail_l2_int4_dot_group(const esimd::simd<uint32
   return esimd::reduce<float>(psum, std::plus<>{}) * s;
 }
 
+SYCL_ESIMD_FUNCTION inline void tail_l2_int4_dot_group_pair(const esimd::simd<uint32_t, 16> &pw_g,
+                                                            const esimd::simd<uint32_t, 16> &pw_u,
+                                                            const float *ap, float sg, float su,
+                                                            float &gacc, float &uacc) {
+  esimd::simd<float, 64> a_lo = esimd::block_load<float, 64>(ap);
+  esimd::simd<float, 64> a_hi = esimd::block_load<float, 64>(ap + 64);
+  esimd::simd<float, 16> pg = 0.0f, pu = 0.0f;
+  #pragma unroll
+  for (int bi = 0; bi < 8; ++bi) {
+    esimd::simd<float, 16> av;
+    av.select<8, 1>(0) = a_lo.select<8, 8>(bi).read();
+    av.select<8, 1>(8) = a_hi.select<8, 8>(bi).read();
+    const esimd::simd<int32_t, 16> qg = esimd::simd<int32_t, 16>((pw_g >> (4 * bi)) & 0xFu) - 8;
+    const esimd::simd<int32_t, 16> qu = esimd::simd<int32_t, 16>((pw_u >> (4 * bi)) & 0xFu) - 8;
+    pg += av * esimd::convert<float>(qg);
+    pu += av * esimd::convert<float>(qu);
+  }
+  gacc += esimd::reduce<float>(pg, std::plus<>{}) * sg;
+  uacc += esimd::reduce<float>(pu, std::plus<>{}) * su;
+}
+
 // Fast 2-byte uint16_t decode for kQ8Vnni (cuts Q8 scalar loads 2x vs 1-byte loads, zero in-loop 64b mul!)
 SYCL_ESIMD_FUNCTION inline esimd::simd<float, 16> tail_load_q8_half16(const uint16_t *hp16, float sc) {
   esimd::simd<int32_t, 16> qv;
@@ -1842,6 +1936,7 @@ SYCL_ESIMD_FUNCTION inline esimd::simd<float, 16> tail_load_q8_half16(const uint
 }
 
 // Coalesced partial dot over group slice [g_begin, g_end) of lm_head row safe_id (16 threads/cand!)
+template <bool StreamL2>
 SYCL_ESIMD_FUNCTION inline float tail_lm_dot_slice(const Hy41TailLmHeadView &lm, int32_t safe_id,
                                                    const bf16 *h_final, int H, int part, int parts) {
   esimd::simd<float, 16> acc = 0.0f;
@@ -1851,10 +1946,16 @@ SYCL_ESIMD_FUNCTION inline float tail_lm_dot_slice(const Hy41TailLmHeadView &lm,
     const int i1 = ((part + 1) * n16) / parts;
     const bf16 *row = reinterpret_cast<const bf16 *>(lm.w) + static_cast<size_t>(safe_id) * static_cast<size_t>(H) + static_cast<size_t>(i0) * 16u;
     const bf16 *hp = h_final + static_cast<size_t>(i0) * 16u;
-    for (int i = i0; i < i1; ++i) {
+    esimd::simd<float, 32> acc32 = 0.0f;
+    int i = i0;
+    for (; i + 1 < i1; i += 2) {
+      acc32 += esimd::convert<float>(esimd::block_load<bf16, 32>(hp)) * esimd::convert<float>(tail_load<bf16, 32, StreamL2>(row));
+      hp += 32;
+      row += 32;
+    }
+    acc = acc32.select<16, 1>(0) + acc32.select<16, 1>(16);
+    if (i < i1) {
       acc += esimd::convert<float>(esimd::block_load<bf16, 16>(hp)) * esimd::convert<float>(esimd::block_load<bf16, 16>(row));
-      hp += 16;
-      row += 16;
     }
   } else if (lm.kind == TailLmKind::kInt4Soa16) {
     const int tile = safe_id >> 4;
@@ -2078,8 +2179,10 @@ void Hy41CausalTailV4::forward_step_additive_gpu(
   // 2. L2-Cached Packed 16-Row x 2-Split-K Gate+Up SwiGLU (64 WGs x 32T = 2048 threads = 100% BMG-G31 occupancy!)
   const TailGateUpL2Args a_gu{impl_->d_cat, impl_->d_gate.pk, impl_->d_gate.sc,
                               impl_->d_up.pk, impl_->d_up.sc, impl_->d_mid, It, (3 * H) >> 7, (3 * H) >> 3};
-  q.submit([&](sycl::handler &h) {
-    h.parallel_for<Hy41TailGateUpSwiGluL2K>(
+  tail_dispatch_stream(q, [&](auto st_tag) {
+    constexpr bool StreamL2 = decltype(st_tag)::value;
+    return q.submit([&](sycl::handler &h) {
+      h.parallel_for<Hy41TailGateUpSwiGluL2K<StreamL2>>(
         sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(It) * 2u), sycl::range<1>(32u)),
         [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
           esimd::slm_init<64 * sizeof(float)>();
@@ -2098,10 +2201,9 @@ void Hy41CausalTailV4::forward_step_additive_gpu(
           const float *ap = a_gu.cat_in + static_cast<size_t>(g0) * 128u;
           float gacc = 0.0f, uacc = 0.0f;
           for (int g = g0; g < g1; ++g) {
-            const esimd::simd<uint32_t, 16> pw_g = esimd::block_load<uint32_t, 16>(gp);
-            const esimd::simd<uint32_t, 16> pw_u = esimd::block_load<uint32_t, 16>(up);
-            gacc += tail_l2_int4_dot_group(pw_g, ap, static_cast<float>(*gs));
-            uacc += tail_l2_int4_dot_group(pw_u, ap, static_cast<float>(*us));
+            const esimd::simd<uint32_t, 16> pw_g = tail_load<uint32_t, 16, StreamL2>(gp);
+            const esimd::simd<uint32_t, 16> pw_u = tail_load<uint32_t, 16, StreamL2>(up);
+            tail_l2_int4_dot_group_pair(pw_g, pw_u, ap, static_cast<float>(*gs), static_cast<float>(*us), gacc, uacc);
             gp += 16u; gs += 1u; up += 16u; us += 1u; ap += 128u;
           }
           esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(static_cast<uint32_t>((row_in_wg * 4 + part) * 4)),
@@ -2116,13 +2218,16 @@ void Hy41CausalTailV4::forward_step_additive_gpu(
             a_gu.mid_out[r] = (gv / (1.0f + sycl::exp(-gv))) * uv;
           }
         });
+    });
   });
 
   // 3. L2-Cached Zero-SLM Zero-Barrier Down Proj (96 WGs x 32T = 3072 threads, 1 row/thread, 100% occupancy!)
   const TailDownDeltaL2Args a_dn{impl_->d_mid, impl_->d_down.pk, impl_->d_down.sc, d_h_raw_step_f32,
                                  impl_->d_down_delta, impl_->d_m, H, It >> 7, It >> 3};
-  q.submit([&](sycl::handler &h) {
-    h.parallel_for<Hy41TailDownDeltaL2K>(
+  tail_dispatch_stream(q, [&](auto st_tag) {
+    constexpr bool StreamL2 = decltype(st_tag)::value;
+    return q.submit([&](sycl::handler &h) {
+      h.parallel_for<Hy41TailDownDeltaL2K<StreamL2>>(
         sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(H)), sycl::range<1>(32u)),
         [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
           const int r = static_cast<int>(it.get_global_id(0));
@@ -2131,12 +2236,13 @@ void Hy41CausalTailV4::forward_step_additive_gpu(
           const float *ap = a_dn.mid_in;
           float d = 0.0f;
           for (int g = 0; g < a_dn.ng; ++g) {
-            d += tail_l2_int4_dot_group(esimd::block_load<uint32_t, 16>(dp), ap, static_cast<float>(*ds));
+            d += tail_l2_int4_dot_group(tail_load<uint32_t, 16, StreamL2>(dp), ap, static_cast<float>(*ds));
             dp += 16u; ds += 1u; ap += 128u;
           }
           a_dn.down_delta_out[r] = d;
           a_dn.m_out[r] = static_cast<float>(static_cast<bf16>(a_dn.h_base_f32[r])) + d;
         });
+    });
   });
 
   // 4. Parallel 16-thread PfxNorm (replaces 1-thread serial norm!)
@@ -2173,8 +2279,10 @@ void Hy41CausalTailV4::forward_step_additive_gpu(
   const TailPfxQkvL2Args a_qkv{impl_->d_pfx_in, impl_->d_pfx_q.pk, impl_->d_pfx_q.sc,
                                impl_->d_pfx_k.pk, impl_->d_pfx_k.sc, impl_->d_pfx_v.pk, impl_->d_pfx_v.sc,
                                impl_->d_q, impl_->d_k_ring, impl_->d_v_ring, Dp, H >> 7, H >> 3, step};
-  q.submit([&](sycl::handler &h) {
-    h.parallel_for<Hy41TailPfxQkvL2K>(
+  tail_dispatch_stream(q, [&](auto st_tag) {
+    constexpr bool StreamL2 = decltype(st_tag)::value;
+    return q.submit([&](sycl::handler &h) {
+      h.parallel_for<Hy41TailPfxQkvL2K<StreamL2>>(
         sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(Dp) * 3u), sycl::range<1>(32u)),
         [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
           const int idx = static_cast<int>(it.get_global_id(0));
@@ -2187,7 +2295,7 @@ void Hy41CausalTailV4::forward_step_additive_gpu(
           const float *ap = a_qkv.pfx_in;
           float acc = 0.0f;
           for (int g = 0; g < a_qkv.ng; ++g) {
-            acc += tail_l2_int4_dot_group(esimd::block_load<uint32_t, 16>(wp), ap, static_cast<float>(*ws));
+            acc += tail_l2_int4_dot_group(tail_load<uint32_t, 16, StreamL2>(wp), ap, static_cast<float>(*ws));
             wp += 16u; ws += 1u; ap += 128u;
           }
           if (mat == 0) {
@@ -2198,6 +2306,7 @@ void Hy41CausalTailV4::forward_step_additive_gpu(
             else a_qkv.v_ring[off] = acc;
           }
         });
+    });
   });
 
   // 6. Hoisted 1-WG 8-Head ALiBi Attention (computed ONCE instead of 3,072x redundantly!)
@@ -2242,8 +2351,10 @@ void Hy41CausalTailV4::forward_step_additive_gpu(
   // 7. L2-Cached Zero-SLM Zero-Barrier Pfx Out (96 WGs x 32T = 3072 threads, 1 row/thread, 100% occupancy!)
   const TailPfxODeltaL2Args a_po{impl_->d_attn_tmp, impl_->d_pfx_o.pk, impl_->d_pfx_o.sc,
                                  impl_->d_down_delta, impl_->d_h_fin, H, Dp >> 7, Dp >> 3};
-  q.submit([&](sycl::handler &h) {
-    h.parallel_for<Hy41TailPfxODeltaL2K>(
+  tail_dispatch_stream(q, [&](auto st_tag) {
+    constexpr bool StreamL2 = decltype(st_tag)::value;
+    return q.submit([&](sycl::handler &h) {
+      h.parallel_for<Hy41TailPfxODeltaL2K<StreamL2>>(
         sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(H)), sycl::range<1>(32u)),
         [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
           const int r = static_cast<int>(it.get_global_id(0));
@@ -2252,17 +2363,20 @@ void Hy41CausalTailV4::forward_step_additive_gpu(
           const float *ap = a_po.attn_in;
           float acc = 0.0f;
           for (int g = 0; g < a_po.ng; ++g) {
-            acc += tail_l2_int4_dot_group(esimd::block_load<uint32_t, 16>(op), ap, static_cast<float>(*os));
+            acc += tail_l2_int4_dot_group(tail_load<uint32_t, 16, StreamL2>(op), ap, static_cast<float>(*os));
             op += 16u; os += 1u; ap += 128u;
           }
           a_po.delta_h_out[r] = static_cast<bf16>(a_po.down_delta_in[r] + acc);
         });
+    });
   });
 
   // 8. 16-Way Parallel Candidate Gather-Dot-Add (256 WGs x 16T = 4096 threads, uint16_t Q8 / uint32_t INT4!)
   const TailGatherAddArgs a_ga{impl_->d_h_fin, lm_view, d_cand_ids_step, d_v3_cand_logits_step, impl_->d_scores, H, K};
-  q.submit([&](sycl::handler &h) {
-    h.parallel_for<Hy41TailGatherAdd16K>(
+  tail_dispatch_stream(q, [&](auto st_tag) {
+    constexpr bool StreamL2 = decltype(st_tag)::value;
+    return q.submit([&](sycl::handler &h) {
+      h.parallel_for<Hy41TailGatherAdd16K<StreamL2>>(
         sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(K) * 16u), sycl::range<1>(16u)),
         [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
           esimd::slm_init<16 * sizeof(float)>();
@@ -2270,7 +2384,7 @@ void Hy41CausalTailV4::forward_step_additive_gpu(
           const int part = static_cast<int>(it.get_local_id(0));
           const int32_t tid = a_ga.cand_ids[k];
           const int32_t safe_id = (tid >= 0 && tid < a_ga.lm.vocab_size) ? tid : 0;
-          const float ps = tail_lm_dot_slice(a_ga.lm, safe_id, a_ga.delta_h, a_ga.H, part, 16);
+          const float ps = tail_lm_dot_slice<StreamL2>(a_ga.lm, safe_id, a_ga.delta_h, a_ga.H, part, 16);
           esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(static_cast<uint32_t>(part * 4)), esimd::simd<float, 1>(ps));
           esimd::barrier();
           if (part == 0) {
@@ -2278,6 +2392,7 @@ void Hy41CausalTailV4::forward_step_additive_gpu(
             a_ga.scores_out[k] = a_ga.v3_logits[k] + delta;
           }
         });
+    });
   });
 
   // 9. Coupled Gumbel-Max / Greedy Top-4 + Top-256 Calibrated Softmax cprob
