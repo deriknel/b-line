@@ -3587,6 +3587,134 @@ static void launch_mla_merge_proj_v_gated_q8(sycl::queue &q, const Hy41MlaMergeP
   });
 }
 
+template <int kM, int CacheMode>
+class Hy41MlaMergeProjVGatedMultiK;
+
+// Multi-row (kM = 4 or 8) Fused Split-K Softmax Merge + Single-Read XMX Q8_G32 V-Projection + Sigmoid Gate!
+// Reads kv_b_uv_i8 ONCE across all kM rows (up to 8x less DRAM traffic vs per-row launch_mla_merge_proj_v_gated_q8:
+// 3.00 GB -> 374 MB on TP=1 64-head M=8 verify!) using 16 threads/WG (8 tiles x Split-K=2), <= 12 KiB SLM, 0 spills.
+template <int kM, int CacheMode>
+static void launch_mla_merge_proj_v_gated_q8_multi(sycl::queue &q, const Hy41MlaMergeProjVArgs &a) {
+  constexpr uint32_t kSlmOBytes = static_cast<uint32_t>(kM) * 512u * sizeof(bf16);
+  constexpr uint32_t kSlmPartBytes = 8u * static_cast<uint32_t>(kM) * 16u * sizeof(float);
+  constexpr int kAcc = kM * 16;
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41MlaMergeProjVGatedMultiK<kM, CacheMode>>(
+        sycl::nd_range<1>(static_cast<size_t>(a.n_heads) * 2u * 16u, 16u),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          esimd::slm_init<kSlmOBytes + kSlmPartBytes>();
+          const size_t wg = it.get_group(0);
+          const int hd = static_cast<int>(wg >> 1);
+          const int half = static_cast<int>(wg & 1u);
+          const int lid = static_cast<int>(it.get_local_id(0));  // 0..15
+
+          // 1. Collaboratively merge all active rows' Split-K latent outputs (32 dims/thread) -> SLM o_lat[rows][512] BF16
+          const float sink_hd = a.sinks[hd];
+          for (int r = 0; r < a.rows; ++r) {
+            const size_t rh = static_cast<size_t>(r) * static_cast<size_t>(a.n_heads) + static_cast<size_t>(hd);
+            const size_t ml_base = rh * static_cast<size_t>(a.split_stride);
+            const float *src_p = a.split_acc + ml_base * 512u + static_cast<size_t>(lid) * 32u;
+            float m_tot = sink_hd;
+            float l_tot = 1.0f;
+            esimd::simd<float, 16> o0(0.0f);
+            esimd::simd<float, 16> o1(0.0f);
+            for (int sp = 0; sp < a.n_splits; ++sp) {
+              const size_t ml_off = (ml_base + static_cast<size_t>(sp)) * 2u;
+              const float l_s = a.split_ml[ml_off + 1];
+              if (l_s > 0.0f) {
+                const float m_s = a.split_ml[ml_off + 0];
+                const float m_new = (m_tot > m_s) ? m_tot : m_s;
+                const float a_tot = esimd::exp(esimd::simd<float, 1>(m_tot - m_new))[0];
+                const float a_s = esimd::exp(esimd::simd<float, 1>(m_s - m_new))[0];
+                l_tot = l_tot * a_tot + l_s * a_s;
+                o0 = o0 * a_tot + esimd::block_load<float, 16>(src_p) * a_s;
+                o1 = o1 * a_tot + esimd::block_load<float, 16>(src_p + 16) * a_s;
+                m_tot = m_new;
+              }
+              src_p += 512u;
+            }
+            const float inv_l = 1.0f / l_tot;
+            const uint32_t slm_dst = static_cast<uint32_t>(r) * 1024u + static_cast<uint32_t>(lid) * 64u;
+            esimd::slm_block_store<bf16, 16>(slm_dst, esimd::simd<bf16, 16>(o0 * inv_l));
+            esimd::slm_block_store<bf16, 16>(slm_dst + 32u, esimd::simd<bf16, 16>(o1 * inv_l));
+          }
+          esimd::barrier();
+
+          // 2. Single-read Q8_G32 kv_b_uv_i8 across ALL kM rows via Xe2 XMX DPAS (8 tiles x Split-K=2 -> 8 groups/thread)
+          const int t_loc = lid & 7;
+          const int k_part = lid >> 3;  // 0..1
+          const int tile = half * 8 + t_loc;
+          const int g_begin = k_part * 8;
+          const size_t blk0 = static_cast<size_t>(tile) * 16u + static_cast<size_t>(g_begin);
+          const int8_t *wp = a.wdata + static_cast<size_t>(hd) * (16u * 16u * 512u) + blk0 * 512u;
+          const bf16 *scp = a.wscale + static_cast<size_t>(hd) * (16u * 16u * 16u) + blk0 * 16u;
+
+          esimd::simd<float, kAcc> acc(0.0f);
+          for (int g = 0; g < 8; ++g) {
+            const uint32_t g_off = static_cast<uint32_t>(g_begin + g) * 64u;
+            esimd::simd<float, kAcc> gsum(0.0f);
+            {
+              esimd::simd<bf16, kM * 16> a0;
+#pragma unroll
+              for (int r = 0; r < kM; ++r) {
+                const uint32_t rs = static_cast<uint32_t>((r < a.rows) ? r : (a.rows - 1));
+                a0.template select<16, 1>(r * 16) = esimd::slm_block_load<bf16, 16>(rs * 1024u + g_off);
+              }
+              esimd::simd<int8_t, 256> q0;
+              if constexpr (CacheMode == 2) q0 = esimd::block_load<int8_t, 256>(wp, kStreamStUc);
+              else if constexpr (CacheMode == 1) q0 = esimd::block_load<int8_t, 256>(wp, kPastL2);
+              else q0 = esimd::block_load<int8_t, 256>(wp);
+              esimd::simd<bf16, 256> b0 = esimd::simd<float, 256>(q0);
+              gsum = xmx::dpas<8, kM, float, float, bf16, bf16>(gsum, b0, a0);
+            }
+            {
+              esimd::simd<bf16, kM * 16> a1;
+#pragma unroll
+              for (int r = 0; r < kM; ++r) {
+                const uint32_t rs = static_cast<uint32_t>((r < a.rows) ? r : (a.rows - 1));
+                a1.template select<16, 1>(r * 16) = esimd::slm_block_load<bf16, 16>(rs * 1024u + g_off + 32u);
+              }
+              esimd::simd<int8_t, 256> q1;
+              if constexpr (CacheMode == 2) q1 = esimd::block_load<int8_t, 256>(wp + 256, kStreamStUc);
+              else if constexpr (CacheMode == 1) q1 = esimd::block_load<int8_t, 256>(wp + 256, kPastL2);
+              else q1 = esimd::block_load<int8_t, 256>(wp + 256);
+              esimd::simd<bf16, 256> b1 = esimd::simd<float, 256>(q1);
+              gsum = xmx::dpas<8, kM, float, float, bf16, bf16>(gsum, b1, a1);
+            }
+            const esimd::simd<float, 16> sc = esimd::block_load<bf16, 16>(scp);
+#pragma unroll
+            for (int r = 0; r < kM; ++r) {
+              acc.template select<16, 1>(r * 16) += gsum.template select<16, 1>(r * 16) * sc;
+            }
+            wp += 512u;
+            scp += 16u;
+          }
+
+          // 3. Split-K=2 SLM reduce + fused sigmoid(gate_raw) * o_v -> store o_gated[r, hd, tile*16..tile*16+15]
+          if (k_part == 1) {
+#pragma unroll
+            for (int r = 0; r < kM; ++r) {
+              esimd::slm_block_store<float, 16>(
+                  kSlmOBytes + static_cast<uint32_t>(t_loc * kM + r) * 64u,
+                  acc.template select<16, 1>(r * 16));
+            }
+          }
+          esimd::barrier();
+          if (k_part == 0) {
+            for (int r = 0; r < a.rows; ++r) {
+              esimd::simd<float, 16> v = acc.template select<16, 1>(r * 16) +
+                  esimd::slm_block_load<float, 16>(kSlmOBytes + static_cast<uint32_t>(t_loc * kM + r) * 64u);
+              const size_t rh = static_cast<size_t>(r) * static_cast<size_t>(a.n_heads) + static_cast<size_t>(hd);
+              const size_t off = rh * 256u + static_cast<size_t>(tile * 16);
+              const esimd::simd<float, 16> gf = esimd::block_load<bf16, 16>(a.gate_raw + off);
+              const esimd::simd<float, 16> sig = 1.0f / (1.0f + esimd::exp(-gf));
+              esimd::block_store<bf16, 16>(a.o_gated + off, esimd::simd<bf16, 16>(v * sig));
+            }
+          }
+        });
+  });
+}
+
 void k_mla_project_v_and_gate_q8(sycl::queue &q, int rows, int n_heads,
                                  const bf16 *o_latent_512, const int8_t *kv_b_uv_i8, const bf16 *kv_b_uv_sc,
                                  const bf16 *gate_raw, bf16 *o_gated,
@@ -3598,6 +3726,19 @@ void k_mla_project_v_and_gate_q8(sycl::queue &q, int rows, int n_heads,
     const Hy41MlaMergeProjVArgs ma{split_acc, split_ml, sinks_local, kv_b_uv_i8, kv_b_uv_sc, gate_raw, o_gated,
                                    rows, n_heads, n_splits, split_stride};
     const int cm = hy41_q8_cache_mode(stream);
+    static const bool use_multi = env_flag_on("XEN_HY41_MLA_MERGE_MULTI", true);
+    if (use_multi && rows >= 2 && rows <= 4) {
+      if (cm == 2) launch_mla_merge_proj_v_gated_q8_multi<4, 2>(q, ma);
+      else if (cm == 1) launch_mla_merge_proj_v_gated_q8_multi<4, 1>(q, ma);
+      else launch_mla_merge_proj_v_gated_q8_multi<4, 0>(q, ma);
+      return;
+    }
+    if (use_multi && rows >= 5 && rows <= 8) {
+      if (cm == 2) launch_mla_merge_proj_v_gated_q8_multi<8, 2>(q, ma);
+      else if (cm == 1) launch_mla_merge_proj_v_gated_q8_multi<8, 1>(q, ma);
+      else launch_mla_merge_proj_v_gated_q8_multi<8, 0>(q, ma);
+      return;
+    }
     if (cm == 2) launch_mla_merge_proj_v_gated_q8<2>(q, ma);
     else if (cm == 1) launch_mla_merge_proj_v_gated_q8<1>(q, ma);
     else launch_mla_merge_proj_v_gated_q8<0>(q, ma);

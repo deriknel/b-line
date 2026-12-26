@@ -448,11 +448,19 @@ struct Model::Impl {
 
   // Per-layer persistent graphs for hybrid TP=1/2 tiers (graphs 95% of every layer around CPU cold MoE!)
   struct HybridRowGraphs {
+    bool fused = false;
+    bool fuse_last = false;
     std::vector<ExecGraph> l0;                  // [tp]
-    std::vector<std::vector<ExecGraph>> pre;    // [layers][tp] (L1..L41)
-    std::vector<std::vector<ExecGraph>> post;   // [layers][tp] (L1..L41)
-    std::vector<ExecGraph> head_last;           // [1] rank 0 only
-    std::vector<ExecGraph> head_all;            // [1] rank 0 only
+    std::vector<ExecGraph> pre1;                // [tp] L1 Engram+attn+moe_pre+D2H
+    std::vector<ExecGraph> post10;              // [tp] L10 moe_post (stops before flush_rest)
+    std::vector<ExecGraph> pre11;               // [tp] L11 Engram+attn+moe_pre+D2H
+    std::vector<std::vector<ExecGraph>> step;   // [layers][tp] moe_post(lid) + NextIhcSpec + pre(lid+1) + D2H
+    std::vector<ExecGraph> last_last;           // [tp] moe_post(L_last) + head_last
+    std::vector<ExecGraph> last_all;            // [tp] moe_post(L_last) + head_all
+    std::vector<std::vector<ExecGraph>> pre;    // [layers][tp] unfused fallback
+    std::vector<std::vector<ExecGraph>> post;   // [layers][tp] unfused fallback & L_last when !fuse_last
+    std::vector<ExecGraph> head_last;           // [1 or tp]
+    std::vector<ExecGraph> head_all;            // [1 or tp]
   };
 
   ModelOptions opt;
@@ -583,6 +591,7 @@ struct Model::Impl {
   std::vector<Hy41Int4PrefillJob> pf16_jobs_buf;
   std::vector<Hy41Int4Prefill32Job> pf32_jobs_buf;
   std::vector<Hy41IqPrefill32Job> pf_iq32_jobs_buf;
+  std::vector<int32_t> sp_active_exps;
   std::vector<Hy41CpuExpertJob> pf_cpu_jobs_buf;
   std::vector<Hy41IqBatchedJob> pf_iq_jobs_buf;
   std::vector<Hy41Int4BatchedJob> pf_i4_jobs_buf;
@@ -1433,47 +1442,59 @@ struct Model::Impl {
   bool run_moe_experts(int lid, int rows,
                        const int32_t *e_off, const int32_t *e_cnt,
                        const int32_t *e_tok_flat, const float *e_wt_flat,
-                       bool lat_in_pre_copied = false) {
+                       bool lat_in_pre_copied = false,
+                       const std::vector<int32_t> *active_exps = nullptr) {
     const size_t gu_pk_e = static_cast<size_t>(2 * cfg.moe_intermediate) * static_cast<size_t>(cfg.moe_hidden / 8);
     const size_t gu_sc_e = static_cast<size_t>(2 * cfg.moe_intermediate) * static_cast<size_t>(cfg.moe_hidden / 128);
     const size_t dn_pk_e = static_cast<size_t>(cfg.moe_hidden) * static_cast<size_t>(cfg.moe_intermediate / 8);
     const size_t dn_sc_e = static_cast<size_t>(cfg.moe_hidden) * static_cast<size_t>(cfg.moe_intermediate / 128);
 
     const bool use_pf_pcie_stream = pf_pcie_stream_active && (rows >= pf_stream_min_rows);
-    // 1) Collect ALL cold-expert CPU jobs across all ranks (zero per-layer heap allocs!)
+    // 1) Collect ALL cold-expert CPU jobs across all ranks (zero per-layer heap allocs, O(rows*8) sparse when active_exps != nullptr!)
     auto &cpu_jobs = pf_cpu_jobs_buf;
     cpu_jobs.clear();
     if (cpu_moe && !use_pf_pcie_stream) {
+      if (cpu_jobs.capacity() < 64u) cpu_jobs.reserve(64u);
+      auto push_cold = [&](const LayerWeights &lw, int loc_e, int g_e) {
+        const int slot = lw.local_to_slot[static_cast<size_t>(loc_e)];
+        if (slot >= 0 && slot < lw.hot_experts) return;
+        const int nt = e_cnt[g_e];
+        if (nt <= 0) return;
+        const int32_t *toks = e_tok_flat + e_off[g_e];
+        const float *wts = e_wt_flat + e_off[g_e];
+        const int ce = lw.host_all_experts ? loc_e : (slot - lw.hot_experts);
+        Hy41CpuExpertJob job;
+        job.gu_fmt = static_cast<uint8_t>(lw.gu_fmt);
+        job.dn_fmt = static_cast<uint8_t>(lw.dn_fmt);
+        if (hy41_fmt_is_iq(lw.gu_fmt)) {
+          job.gu_iq_raw = lw.gu_iq_raw_host + static_cast<size_t>(ce) * lw.gu_iq_expert_bytes;
+        } else {
+          job.gu_packed = lw.gu_packed_host + static_cast<size_t>(ce) * gu_pk_e;
+          job.gu_scale_bf16 = reinterpret_cast<const uint16_t *>(lw.gu_scale_host + static_cast<size_t>(ce) * gu_sc_e);
+        }
+        if (hy41_fmt_is_iq(lw.dn_fmt)) {
+          job.dn_iq_raw = lw.dn_iq_raw_host + static_cast<size_t>(ce) * lw.dn_iq_expert_bytes;
+        } else {
+          job.dn_packed = lw.dn_packed_host + static_cast<size_t>(ce) * dn_pk_e;
+          job.dn_scale_bf16 = reinterpret_cast<const uint16_t *>(lw.dn_scale_host + static_cast<size_t>(ce) * dn_sc_e);
+        }
+        job.tok_pos = toks;
+        job.tok_w = wts;
+        job.n_tok = nt;
+        cpu_jobs.push_back(job);
+      };
       for (int rank = 0; rank < tp; ++rank) {
         const auto &lw = cw[static_cast<size_t>(rank)].layers[static_cast<size_t>(lid)];
-        for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
-          const int slot = lw.local_to_slot[static_cast<size_t>(loc_e)];
-          if (slot >= 0 && slot < lw.hot_experts) continue;
-          const int g_e = lw.e_begin + loc_e;
-          const int nt = e_cnt[g_e];
-          if (nt <= 0) continue;
-          const int32_t *toks = e_tok_flat + e_off[g_e];
-          const float *wts = e_wt_flat + e_off[g_e];
-          const int ce = lw.host_all_experts ? loc_e : (slot - lw.hot_experts);
-          Hy41CpuExpertJob job;
-          job.gu_fmt = static_cast<uint8_t>(lw.gu_fmt);
-          job.dn_fmt = static_cast<uint8_t>(lw.dn_fmt);
-          if (hy41_fmt_is_iq(lw.gu_fmt)) {
-            job.gu_iq_raw = lw.gu_iq_raw_host + static_cast<size_t>(ce) * lw.gu_iq_expert_bytes;
-          } else {
-            job.gu_packed = lw.gu_packed_host + static_cast<size_t>(ce) * gu_pk_e;
-            job.gu_scale_bf16 = reinterpret_cast<const uint16_t *>(lw.gu_scale_host + static_cast<size_t>(ce) * gu_sc_e);
+        if (active_exps != nullptr) {
+          for (int g_e : *active_exps) {
+            if (g_e >= lw.e_begin && g_e < lw.e_begin + lw.e_local) {
+              push_cold(lw, g_e - lw.e_begin, g_e);
+            }
           }
-          if (hy41_fmt_is_iq(lw.dn_fmt)) {
-            job.dn_iq_raw = lw.dn_iq_raw_host + static_cast<size_t>(ce) * lw.dn_iq_expert_bytes;
-          } else {
-            job.dn_packed = lw.dn_packed_host + static_cast<size_t>(ce) * dn_pk_e;
-            job.dn_scale_bf16 = reinterpret_cast<const uint16_t *>(lw.dn_scale_host + static_cast<size_t>(ce) * dn_sc_e);
+        } else {
+          for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
+            push_cold(lw, loc_e, lw.e_begin + loc_e);
           }
-          job.tok_pos = toks;
-          job.tok_w = wts;
-          job.n_tok = nt;
-          cpu_jobs.push_back(job);
         }
       }
       if (!cpu_jobs.empty() && !lat_in_pre_copied) {
@@ -1692,13 +1713,14 @@ struct Model::Impl {
         auto &iq_jobs = pf_iq_jobs_buf;
         auto &i4_jobs = pf_i4_jobs_buf;
         iq_jobs.clear();
-        if (need_int4) i4_jobs.clear();
-        for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
+        i4_jobs.clear();
+        if (iq_jobs.capacity() < 64u) iq_jobs.reserve(64u);
+        if (need_int4 && i4_jobs.capacity() < 64u) i4_jobs.reserve(64u);
+        auto push_iq_hot = [&](int loc_e, int g_e) {
           const int slot = lw.local_to_slot[static_cast<size_t>(loc_e)];
-          if (slot < 0 || slot >= lw.hot_experts) continue;
-          const int g_e = lw.e_begin + loc_e;
+          if (slot < 0 || slot >= lw.hot_experts) return;
           const int nt = e_cnt[g_e];
-          if (nt <= 0) continue;
+          if (nt <= 0) return;
           const int32_t *toks = e_tok_flat + e_off[g_e];
           const float *wts = e_wt_flat + e_off[g_e];
           for (int off = 0; off < nt; off += 8) {
@@ -1725,6 +1747,17 @@ struct Model::Impl {
               }
               i4_jobs.push_back(ijb);
             }
+          }
+        };
+        if (active_exps != nullptr) {
+          for (int g_e : *active_exps) {
+            if (g_e >= lw.e_begin && g_e < lw.e_begin + lw.e_local) {
+              push_iq_hot(g_e - lw.e_begin, g_e);
+            }
+          }
+        } else {
+          for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
+            push_iq_hot(loc_e, lw.e_begin + loc_e);
           }
         }
         if (iq_jobs.empty()) {
@@ -1865,15 +1898,14 @@ struct Model::Impl {
         continue;
       }
 
-      std::vector<Hy41Int4BatchedJob> gpu_jobs;
-      gpu_jobs.reserve(32);
-
-      for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
+      auto &gpu_jobs = pf_i4_jobs_buf;
+      gpu_jobs.clear();
+      if (gpu_jobs.capacity() < 64u) gpu_jobs.reserve(64u);
+      auto push_i4_hot = [&](int loc_e, int g_e) {
         const int slot = lw.local_to_slot[static_cast<size_t>(loc_e)];
-        if (slot < 0 || slot >= lw.hot_experts) continue;
-        const int g_e = lw.e_begin + loc_e;
+        if (slot < 0 || slot >= lw.hot_experts) return;
         const int nt = e_cnt[g_e];
-        if (nt <= 0) continue;
+        if (nt <= 0) return;
         const int32_t *toks = e_tok_flat + e_off[g_e];
         const float *wts = e_wt_flat + e_off[g_e];
         if (allow_xmx && nt >= 8 && nt <= 512 && pf_flat_n + nt <= rows * cfg.topk) {
@@ -1881,7 +1913,7 @@ struct Model::Impl {
           std::memcpy(s.pf_tok_w_h + pf_flat_n, wts, static_cast<size_t>(nt) * 4);
           xmx_spans.push_back({slot, pf_flat_n, nt});
           pf_flat_n += nt;
-          continue;
+          return;
         }
         for (int off = 0; off < nt; off += 8) {
           const int cnt = std::min(8, nt - off);
@@ -1896,6 +1928,17 @@ struct Model::Impl {
             jb.tok_w[j] = wts[off + j];
           }
           gpu_jobs.push_back(jb);
+        }
+      };
+      if (active_exps != nullptr) {
+        for (int g_e : *active_exps) {
+          if (g_e >= lw.e_begin && g_e < lw.e_begin + lw.e_local) {
+            push_i4_hot(g_e - lw.e_begin, g_e);
+          }
+        }
+      } else {
+        for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
+          push_i4_hot(loc_e, lw.e_begin + loc_e);
         }
       }
 
@@ -2272,11 +2315,23 @@ struct Model::Impl {
         if (!s.dyn_cache.layer_active(lid)) continue;
         s.dyn_act_e_tmp.clear();
         s.dyn_act_nt_tmp.clear();
-        for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
-          const int nt = e_cnt[lw.e_begin + loc_e];
-          if (nt > 0) {
-            s.dyn_act_e_tmp.push_back(loc_e);
-            s.dyn_act_nt_tmp.push_back(nt);
+        if (active_exps != nullptr) {
+          for (int g_e : *active_exps) {
+            if (g_e >= lw.e_begin && g_e < lw.e_begin + lw.e_local) {
+              const int nt = e_cnt[g_e];
+              if (nt > 0) {
+                s.dyn_act_e_tmp.push_back(g_e - lw.e_begin);
+                s.dyn_act_nt_tmp.push_back(nt);
+              }
+            }
+          }
+        } else {
+          for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
+            const int nt = e_cnt[lw.e_begin + loc_e];
+            if (nt > 0) {
+              s.dyn_act_e_tmp.push_back(loc_e);
+              s.dyn_act_nt_tmp.push_back(nt);
+            }
           }
         }
         s.dyn_cache.plan_layer(lid, lw.local_to_slot.data(),
@@ -3049,6 +3104,17 @@ struct Model::Impl {
       }
     };
 
+    static const bool use_fused_hg = env_flag_on("XEN_HY41_HYBRID_FUSED_GRAPH", true);
+    const bool copy_lat_d2h = (cpu_moe != nullptr && cs[0].cpu_lat_in_host != nullptr);
+    auto rec_d2h_r0 = [&]() {
+      auto &q0 = *qs[0];
+      auto &s0 = cs[0];
+      q0.memcpy(s0.idx_host, s0.topk_idx, static_cast<size_t>(rows * cfg.topk) * 4u);
+      q0.memcpy(s0.w_host, s0.topk_w, static_cast<size_t>(rows * cfg.topk) * 4u);
+      if (copy_lat_d2h) {
+        q0.memcpy(s0.cpu_lat_in_host, s0.lat_in, static_cast<size_t>(rows) * static_cast<size_t>(cfg.moe_hidden) * 2u);
+      }
+    };
     try {
       hg.l0 = rec_all([&]() {
         enqueue_attn_compute(0, rows, skip_idx_select, is_tree, false, reuse_idx);
@@ -3056,28 +3122,91 @@ struct Model::Impl {
         const bool mlp_done = enqueue_attn_ar_res(0, rows, &mlp_next);
         enqueue_l0_dense(rows, mlp_done, nullptr);
       });
-      for (int lid = 1; lid < cfg.layers; ++lid) {
-        const int eslot = cfg.engram_slot(lid);
-        hg.pre[static_cast<size_t>(lid)] = rec_all([&]() {
+      if (use_fused_hg && cfg.layers >= 12) {
+        hg.fused = true;
+        hg.fuse_last = (tp == 1 || cw[0].lm_head_sharded);
+        hg.step.resize(static_cast<size_t>(cfg.layers));
+        // L1 pre + in-graph D2H (runs right after flush_l1_and_prefetch_rest)
+        hg.pre1 = rec_all([&]() {
+          const int eslot = cfg.engram_slot(1);
           bool eng_ihc_done = false;
-          if (eslot >= 0) eng_ihc_done = enqueue_engram_gpu(lid, eslot, rows);
-          enqueue_attn_compute(lid, rows, skip_idx_select, is_tree, eng_ihc_done, reuse_idx);
-          const NextIhcSpec mlp_next{lid, /*is_mlp=*/true};
-          const bool mlp_done = enqueue_attn_ar_res(lid, rows, &mlp_next);
-          enqueue_moe_pre(lid, rows, /*route_all_ranks=*/false, /*copy_route_d2h=*/false, mlp_done);
+          if (eslot >= 0) eng_ihc_done = enqueue_engram_gpu(1, eslot, rows);
+          enqueue_attn_compute(1, rows, skip_idx_select, is_tree, eng_ihc_done, reuse_idx);
+          const NextIhcSpec mlp_next{1, /*is_mlp=*/true};
+          const bool mlp_done = enqueue_attn_ar_res(1, rows, &mlp_next);
+          enqueue_moe_pre(1, rows, /*route_all_ranks=*/false, /*copy_route_d2h=*/false, mlp_done);
+          rec_d2h_r0();
         });
-        hg.post[static_cast<size_t>(lid)] = rec_all([&]() {
-          enqueue_moe_post(lid, rows);
-        });
+        // L1..L40 fused step[lid]: moe_post(lid) + NextIhcSpec + pre(lid+1) + in-graph D2H (split at L10->L11 for flush_rest)
+        for (int lid = 1; lid + 1 < cfg.layers; ++lid) {
+          if (lid == 10) {
+            hg.post10 = rec_all([&]() { enqueue_moe_post(10, rows); });
+            hg.pre11 = rec_all([&]() {
+              const int eslot = cfg.engram_slot(11);
+              bool eng_ihc_done = false;
+              if (eslot >= 0) eng_ihc_done = enqueue_engram_gpu(11, eslot, rows);
+              enqueue_attn_compute(11, rows, skip_idx_select, is_tree, eng_ihc_done, reuse_idx);
+              const NextIhcSpec mlp_next{11, /*is_mlp=*/true};
+              const bool mlp_done = enqueue_attn_ar_res(11, rows, &mlp_next);
+              enqueue_moe_pre(11, rows, /*route_all_ranks=*/false, /*copy_route_d2h=*/false, mlp_done);
+              rec_d2h_r0();
+            });
+          } else {
+            const int next_l = lid + 1;
+            const int next_eslot = cfg.engram_slot(next_l);
+            const bool can_fuse_next_attn = (next_eslot < 0);
+            const NextIhcSpec attn_next{next_l, /*is_mlp=*/false};
+            hg.step[static_cast<size_t>(lid)] = rec_all([&]() {
+              bool next_pre_done = enqueue_moe_post(lid, rows, /*lat_already_in_post=*/false,
+                                                    can_fuse_next_attn ? &attn_next : nullptr);
+              if (next_eslot >= 0) next_pre_done = enqueue_engram_gpu(next_l, next_eslot, rows);
+              enqueue_attn_compute(next_l, rows, skip_idx_select, is_tree, next_pre_done, reuse_idx);
+              const NextIhcSpec mlp_next{next_l, /*is_mlp=*/true};
+              const bool mlp_done = enqueue_attn_ar_res(next_l, rows, &mlp_next);
+              enqueue_moe_pre(next_l, rows, /*route_all_ranks=*/false, /*copy_route_d2h=*/false, mlp_done);
+              rec_d2h_r0();
+            });
+          }
+        }
+        const int last_l = cfg.layers - 1;
+        if (hg.fuse_last) {
+          hg.last_last = rec_all([&]() {
+            enqueue_moe_post(last_l, rows);
+            enqueue_final_head(rows, false);
+          });
+          hg.last_all = rec_all([&]() {
+            enqueue_moe_post(last_l, rows);
+            enqueue_final_head(rows, true);
+          });
+        } else {
+          hg.post[static_cast<size_t>(last_l)] = rec_all([&]() { enqueue_moe_post(last_l, rows); });
+          hg.head_last = rec_r0([&]() { enqueue_final_head(rows, false); });
+          hg.head_all = rec_r0([&]() { enqueue_final_head(rows, true); });
+        }
+      } else {
+        for (int lid = 1; lid < cfg.layers; ++lid) {
+          const int eslot = cfg.engram_slot(lid);
+          hg.pre[static_cast<size_t>(lid)] = rec_all([&]() {
+            bool eng_ihc_done = false;
+            if (eslot >= 0) eng_ihc_done = enqueue_engram_gpu(lid, eslot, rows);
+            enqueue_attn_compute(lid, rows, skip_idx_select, is_tree, eng_ihc_done, reuse_idx);
+            const NextIhcSpec mlp_next{lid, /*is_mlp=*/true};
+            const bool mlp_done = enqueue_attn_ar_res(lid, rows, &mlp_next);
+            enqueue_moe_pre(lid, rows, /*route_all_ranks=*/false, /*copy_route_d2h=*/false, mlp_done);
+          });
+          hg.post[static_cast<size_t>(lid)] = rec_all([&]() {
+            enqueue_moe_post(lid, rows);
+          });
+        }
+        hg.head_last = cw[0].lm_head_sharded ? rec_all([&]() { enqueue_final_head(rows, false); })
+                                             : rec_r0([&]() { enqueue_final_head(rows, false); });
+        hg.head_all = cw[0].lm_head_sharded ? rec_all([&]() { enqueue_final_head(rows, true); })
+                                            : rec_r0([&]() { enqueue_final_head(rows, true); });
       }
-      hg.head_last = cw[0].lm_head_sharded ? rec_all([&]() { enqueue_final_head(rows, false); })
-                                           : rec_r0([&]() { enqueue_final_head(rows, false); });
-      hg.head_all = cw[0].lm_head_sharded ? rec_all([&]() { enqueue_final_head(rows, true); })
-                                          : rec_r0([&]() { enqueue_final_head(rows, true); });
       if (!graphs_logged) {
         graphs_logged = true;
-        std::fprintf(stderr, "hy41: recorded persistent L0 per-layer hybrid SYCL graphs (TP=%d, rows=%d, tree=%d, wire=%s)\n",
-                     tp, rows, is_tree ? 1 : 0, use_wire_i8 ? "WIRE_I8" : "BF16");
+        std::fprintf(stderr, "hy41: recorded persistent L0 %s hybrid SYCL graphs (TP=%d, rows=%d, tree=%d, wire=%s)\n",
+                     hg.fused ? "fused-step" : "per-layer", tp, rows, is_tree ? 1 : 0, use_wire_i8 ? "WIRE_I8" : "BF16");
       }
       auto [ins_it, _] = hybrid_graphs.emplace(gkey, std::move(hg));
       return &ins_it->second;
@@ -3322,42 +3451,38 @@ struct Model::Impl {
       }
     }
 
-    // Fast Path B: Hybrid (TP=1/2 with CPU cold experts) PER-LAYER PERSISTENT SYCL GRAPHS (incl. ZE-8 tree!)
+    // Fast Path B: Hybrid (TP=1/2 with CPU cold experts) FUSED PERSISTENT SYCL GRAPHS + O(rows*8) sparse binning!
+    // Note: run_moe_experts (incl. W-TinyLFU dynamic slot swaps & 1-slot repacks) runs STRICTLY OUTSIDE all recorded graphs.
     if (!ran_full_graph && use_graphs && !do_prof && dump_taps_path.empty() && rows <= 16) {
       if (HybridRowGraphs *hg = ensure_hybrid_graphs(rows, skip_idx_sel, is_tree, reuse_idx)) {
-        for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(hg->l0[static_cast<size_t>(r)]);
-        flush_l1_and_prefetch_rest();
+        const int n_exp = cfg.n_routed_experts;
+        const int total_pairs = rows * cfg.topk;
         const bool copy_lat_d2h = (cpu_moe != nullptr && s0.cpu_lat_in_host != nullptr);
-        for (int lid = 1; lid < cfg.layers; ++lid) {
-          if (lid == 11) flush_rest();
-          for (int r = 0; r < tp; ++r) {
-            qs[static_cast<size_t>(r)]->ext_oneapi_graph(hg->pre[static_cast<size_t>(lid)][static_cast<size_t>(r)]);
-          }
-          q0.memcpy(s0.idx_host, s0.topk_idx, static_cast<size_t>(rows * cfg.topk) * 4);
-          q0.memcpy(s0.w_host, s0.topk_w, static_cast<size_t>(rows * cfg.topk) * 4);
-          if (copy_lat_d2h) {
-            q0.memcpy(s0.cpu_lat_in_host, s0.lat_in, static_cast<size_t>(rows) * static_cast<size_t>(cfg.moe_hidden) * 2u);
-          }
+        pf_e_cnt.assign(static_cast<size_t>(n_exp), 0);
+        if (static_cast<int>(pf_e_off.size()) < n_exp + 1) pf_e_off.resize(static_cast<size_t>(n_exp + 1));
+        if (static_cast<int>(pf_e_cur.size()) < n_exp) pf_e_cur.resize(static_cast<size_t>(n_exp));
+        if (static_cast<int>(pf_e_toks.size()) < total_pairs) {
+          pf_e_toks.resize(static_cast<size_t>(total_pairs));
+          pf_e_wts.resize(static_cast<size_t>(total_pairs));
+        }
+        if (sp_active_exps.capacity() < 128u) sp_active_exps.reserve(128u);
+
+        auto bin_and_run_moe = [&](int lid) {
           q0.wait();
-          const int n_exp = cfg.n_routed_experts;
-          const int total_pairs = rows * cfg.topk;
-          pf_e_cnt.assign(static_cast<size_t>(n_exp), 0);
+          sp_active_exps.clear();
           for (int i = 0; i < total_pairs; ++i) {
             const int e = s0.idx_host[i];
-            if (e >= 0 && e < n_exp) ++pf_e_cnt[static_cast<size_t>(e)];
+            if (e >= 0 && e < n_exp) {
+              if (pf_e_cnt[static_cast<size_t>(e)] == 0) sp_active_exps.push_back(e);
+              ++pf_e_cnt[static_cast<size_t>(e)];
+            }
           }
-          pf_e_off.resize(static_cast<size_t>(n_exp + 1));
-          pf_e_cur.resize(static_cast<size_t>(n_exp));
+          std::sort(sp_active_exps.begin(), sp_active_exps.end());
           int acc_off = 0;
-          for (int e = 0; e < n_exp; ++e) {
+          for (int e : sp_active_exps) {
             pf_e_off[static_cast<size_t>(e)] = acc_off;
             pf_e_cur[static_cast<size_t>(e)] = acc_off;
             acc_off += pf_e_cnt[static_cast<size_t>(e)];
-          }
-          pf_e_off[static_cast<size_t>(n_exp)] = acc_off;
-          if (static_cast<int>(pf_e_toks.size()) < acc_off) {
-            pf_e_toks.resize(static_cast<size_t>(acc_off));
-            pf_e_wts.resize(static_cast<size_t>(acc_off));
           }
           for (int r = 0; r < rows; ++r) {
             for (int k = 0; k < cfg.topk; ++k) {
@@ -3370,14 +3495,61 @@ struct Model::Impl {
               }
             }
           }
-          run_moe_experts(lid, rows, pf_e_off.data(), pf_e_cnt.data(), pf_e_toks.data(), pf_e_wts.data(), copy_lat_d2h);
-          for (int r = 0; r < tp; ++r) {
-            qs[static_cast<size_t>(r)]->ext_oneapi_graph(hg->post[static_cast<size_t>(lid)][static_cast<size_t>(r)]);
+          struct CntResetGuard {
+            std::vector<int32_t> &cnt;
+            const std::vector<int32_t> &act;
+            ~CntResetGuard() { for (int e : act) cnt[static_cast<size_t>(e)] = 0; }
+          } reset_guard{pf_e_cnt, sp_active_exps};
+          run_moe_experts(lid, rows, pf_e_off.data(), pf_e_cnt.data(), pf_e_toks.data(), pf_e_wts.data(),
+                          copy_lat_d2h, &sp_active_exps);
+        };
+
+        for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(hg->l0[static_cast<size_t>(r)]);
+        flush_l1_and_prefetch_rest();
+        if (hg->fused) {
+          for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(hg->pre1[static_cast<size_t>(r)]);
+          for (int lid = 1; lid < cfg.layers; ++lid) {
+            bin_and_run_moe(lid);
+            if (lid == 10) {
+              for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(hg->post10[static_cast<size_t>(r)]);
+              flush_rest();
+              for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(hg->pre11[static_cast<size_t>(r)]);
+            } else if (lid + 1 < cfg.layers) {
+              for (int r = 0; r < tp; ++r) {
+                qs[static_cast<size_t>(r)]->ext_oneapi_graph(hg->step[static_cast<size_t>(lid)][static_cast<size_t>(r)]);
+              }
+            } else if (hg->fuse_last) {
+              const auto &hg_last = compute_logits_all ? hg->last_all : hg->last_last;
+              for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->ext_oneapi_graph(hg_last[static_cast<size_t>(r)]);
+            } else {
+              for (int r = 0; r < tp; ++r) {
+                qs[static_cast<size_t>(r)]->ext_oneapi_graph(hg->post[static_cast<size_t>(lid)][static_cast<size_t>(r)]);
+              }
+              const auto &hg_head = compute_logits_all ? hg->head_all : hg->head_last;
+              for (size_t r = 0; r < hg_head.size(); ++r) qs[r]->ext_oneapi_graph(hg_head[r]);
+            }
           }
+          flush_rest();
+        } else {
+          for (int lid = 1; lid < cfg.layers; ++lid) {
+            if (lid == 11) flush_rest();
+            for (int r = 0; r < tp; ++r) {
+              qs[static_cast<size_t>(r)]->ext_oneapi_graph(hg->pre[static_cast<size_t>(lid)][static_cast<size_t>(r)]);
+            }
+            q0.memcpy(s0.idx_host, s0.topk_idx, static_cast<size_t>(rows * cfg.topk) * 4);
+            q0.memcpy(s0.w_host, s0.topk_w, static_cast<size_t>(rows * cfg.topk) * 4);
+            if (copy_lat_d2h) {
+              q0.memcpy(s0.cpu_lat_in_host, s0.lat_in, static_cast<size_t>(rows) * static_cast<size_t>(cfg.moe_hidden) * 2u);
+            }
+            bin_and_run_moe(lid);
+            for (int r = 0; r < tp; ++r) {
+              qs[static_cast<size_t>(r)]->ext_oneapi_graph(hg->post[static_cast<size_t>(lid)][static_cast<size_t>(r)]);
+            }
+          }
+          flush_rest();
+          const auto &hg_head = compute_logits_all ? hg->head_all : hg->head_last;
+          for (size_t r = 0; r < hg_head.size(); ++r) qs[r]->ext_oneapi_graph(hg_head[r]);
         }
-        flush_rest();
-        const auto &hg_head = compute_logits_all ? hg->head_all : hg->head_last;
-        for (size_t r = 0; r < hg_head.size(); ++r) qs[r]->ext_oneapi_graph(hg_head[r]);
         ran_full_graph = true;
       }
     }
