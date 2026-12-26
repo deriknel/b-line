@@ -206,6 +206,8 @@ struct CardScratch {
   Hy41Int4BatchedJob *jobs_host = nullptr;  // [kMaxBatchedJobs] pinned
   Hy41IqBatchedJob *iq_jobs_dev = nullptr;  // [kMaxBatchedJobs]
   Hy41IqBatchedJob *iq_jobs_host = nullptr; // [kMaxBatchedJobs] pinned
+  Hy41IqPrefill32Job *pf_iq_jobs32_dev = nullptr;   // M=32 IQ prefill: room for every job of one layer
+  Hy41IqPrefill32Job *pf_iq_jobs32_host = nullptr;  // pinned host staging
   int32_t *n_jobs_dev = nullptr;            // [1] active job count for early-exit in static graphs!
   bf16 *moe_act_batch = nullptr;            // [kMaxBatchedJobs * 8, 1536]
   float *moe_part_batch = nullptr;          // [kMaxBatchedJobs * 8, 1536]
@@ -756,6 +758,11 @@ struct Model::Impl {
       s.jobs_host = s.alloc_host<Hy41Int4BatchedJob>(kMaxBatchedJobs);
       s.iq_jobs_dev = s.alloc_dev<Hy41IqBatchedJob>(kMaxBatchedJobs);
       s.iq_jobs_host = s.alloc_host<Hy41IqBatchedJob>(kMaxBatchedJobs);
+      // At most one part-filled job per expert, plus the full ones.
+      const size_t pf_iq_cap = static_cast<size_t>(cfg.n_routed_experts) +
+                               static_cast<size_t>(mr) * static_cast<size_t>(cfg.topk) / 32u;
+      s.pf_iq_jobs32_dev = s.alloc_dev<Hy41IqPrefill32Job>(pf_iq_cap);
+      s.pf_iq_jobs32_host = s.alloc_host<Hy41IqPrefill32Job>(pf_iq_cap);
       s.n_jobs_dev = s.alloc_dev<int32_t>(1);
       // Size batch scratch for 256 x M=32 single-wave prefill jobs (24 MiB act + 48 MiB part)
       const size_t pf_slot_rows = std::max<size_t>(static_cast<size_t>(kMaxBatchedJobs) * 8u, 256u * 32u);
@@ -1201,6 +1208,7 @@ struct Model::Impl {
     static const bool use_moe_pf_onednn = env_flag_on("XEN_HY41_MOE_PF_ONEDNN", false);
     static const bool use_moe_pf_m32 = env_flag_on("XEN_HY41_MOE_PF_M32", true);
     static const bool use_moe_pf_s8 = env_flag_on("XEN_HY41_MOE_PF_S8", true);
+    static const bool use_moe_pf_iq32 = env_flag_on("XEN_HY41_MOE_PF_IQ32", true);
     const bool allow_xmx = use_moe_pf_onednn && (rows >= 32) && (rows <= 512);
     const bool do_pf_m32 = (!allow_xmx && rows > 16 && use_moe_pf_m32 && use_moe_pf_s8 &&
                             ((cfg.moe_intermediate / 16) % 8 == 0) && ((cfg.moe_hidden / 16) % 8 == 0));
@@ -1241,6 +1249,30 @@ struct Model::Impl {
       const bool layer_has_iq = hy41_fmt_is_iq(lw.gu_fmt) || hy41_fmt_is_iq(lw.dn_fmt);
       if (layer_has_iq) {
         const bool need_int4 = (lw.gu_fmt == Hy41MatrixFmt::int4) || (lw.dn_fmt == Hy41MatrixFmt::int4);
+        // Long prompts: decode each expert's weights once per 32 tokens. Layers that mix IQ with INT4 stay on M=8.
+        if (use_moe_pf_iq32 && rows > 16 && !need_int4) {
+          int nj = 0;
+          for (int loc_e = 0; loc_e < lw.e_local; ++loc_e) {
+            const int slot = lw.local_to_slot[static_cast<size_t>(loc_e)];
+            if (slot >= lw.hot_experts) continue;
+            const int g_e = lw.e_begin + loc_e;
+            const int nt = e_cnt[g_e];
+            for (int off = 0; off < nt; off += 32) {
+              Hy41IqPrefill32Job &jb = s.pf_iq_jobs32_host[nj++];
+              jb.gu_soa16 = lw.gu_iq_soa16_dev + static_cast<size_t>(slot) * lw.gu_iq_expert_u16;
+              jb.dn_soa16 = lw.dn_iq_soa16_dev + static_cast<size_t>(slot) * lw.dn_iq_expert_u16;
+              jb.n_tok = std::min(32, nt - off);
+              std::copy_n(e_tok_flat + e_off[g_e] + off, jb.n_tok, jb.tok_pos);
+              std::copy_n(e_wt_flat + e_off[g_e] + off, jb.n_tok, jb.tok_w);
+            }
+          }
+          if (nj > 0) q.memcpy(s.pf_iq_jobs32_dev, s.pf_iq_jobs32_host, static_cast<size_t>(nj) * sizeof(Hy41IqPrefill32Job));
+          k_hy41_moe_iq_soa16_prefill32_xmx(q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
+                                            static_cast<Hy41IqFmt>(lw.gu_fmt), static_cast<Hy41IqFmt>(lw.dn_fmt),
+                                            wcard.iq_tables, s.lat_in, s.pf_iq_jobs32_dev, cfg.swiglu_limit,
+                                            s.moe_act_batch, s.moe_part_batch, s.lat_out_f32);
+          continue;
+        }
         std::vector<Hy41IqBatchedJob> iq_jobs;
         std::vector<Hy41Int4BatchedJob> i4_jobs;
         iq_jobs.reserve(64);
