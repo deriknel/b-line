@@ -1137,7 +1137,7 @@ struct Model::Impl {
       s.streams = s.alloc_dev<bf16>(static_cast<size_t>(mr) * 4u * static_cast<size_t>(cfg.hidden));
       s.h_norm = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.hidden));
       s.hc_post = s.alloc_dev<float>(static_cast<size_t>(mr) * 4u);
-      s.qkvg_m1 = s.alloc_dev<bf16>(static_cast<size_t>(max_h * cfg.v_head_dim + cfg.q_lora_rank + 576 + 128));
+      s.qkvg_m1 = s.alloc_dev<bf16>(8u * static_cast<size_t>(max_h * cfg.v_head_dim + cfg.q_lora_rank + 576 + 128));
       s.d_slots = s.alloc_dev<int32_t>(static_cast<size_t>(mr));
       s.d_pos = s.alloc_dev<int32_t>(static_cast<size_t>(mr));
       s.d_rope_pos = s.alloc_dev<int32_t>(16u);
@@ -3388,12 +3388,20 @@ struct Model::Impl {
         float *dfly_tap = (rank == 0 && dslot >= 0) ? (s.dfly_lat_dev[dslot] + static_cast<size_t>(r0) * 576u) : nullptr;
 
         // Fused [linear_gate ; q_a_proj ; kv_a_proj (; idx_wk on DSA)] -> 1 launch instead of 4!
-        // M=1 uses persistent qkvg_m1 (~36 KiB) so gate_ptr stays valid without colliding with arena q_abs/o_gated!
-        bf16 *qkvg_buf = (tr == 1) ? s.qkvg_m1 : s.qkvg_out;
+        // tr<=8 uses persistent 8-row qkvg_m1 (~284 KiB) so gate_ptr stays valid without colliding with arena q_abs/o_gated,
+        // eliminating 42 k_split3/4 launches + 21 MiB scalar DRAM copies per verify step!
+        static const bool use_zero_split_dec = env_flag_on("XEN_HY41_ZERO_SPLIT_DEC", true);
+        const bool zero_split_dec = use_zero_split_dec && (tr >= 2) && (tr <= 8) && (lw.kv_b_uv_i8 != nullptr) &&
+                                    (cfg.q_lora_rank == 1024) && (cfg.kv_lora_rank == 512) && (cfg.qk_rope_head_dim == 64);
+        bf16 *qkvg_buf = (tr == 1 || zero_split_dec) ? s.qkvg_m1 : s.qkvg_out;
         lin(q, s, tr, n_qkvg, H, h_norm_tile, lw.qkvg_proj, nullptr, qkvg_buf);
         bf16 *gate_ptr = s.gate_raw;
+        int gate_stride = lg_dim;
         bf16 *qa_ptr = s.q_a;
         bf16 *kva_ptr = s.kv_a;
+        const bf16 *qa_in_strided = nullptr;
+        const bf16 *idx_in_strided = nullptr;
+        int qkvg_in_stride = 0;
         bf16 *idx_ktok_ptr = has_idx ? (is_tree ? s.idx_k_tok_tree[static_cast<size_t>(cache_slot)] : s.idx_k_tok) : nullptr;
         if (tr == 1) {
           gate_ptr = qkvg_buf;
@@ -3406,6 +3414,15 @@ struct Model::Impl {
             } else {
               idx_ktok_ptr = fused_ktok;
             }
+          }
+        } else if (zero_split_dec) {
+          gate_ptr = qkvg_buf;
+          gate_stride = n_qkvg;
+          qa_in_strided = qkvg_buf + lg_dim;
+          kva_ptr = qkvg_buf + lg_dim + cfg.q_lora_rank;
+          qkvg_in_stride = n_qkvg;
+          if (lw.qkvg_has_idx_wk && has_idx) {
+            idx_in_strided = qkvg_buf + lg_dim + cfg.q_lora_rank + 576;
           }
         } else if (lw.qkvg_has_idx_wk) {
           k_split4_rows_bf16(q, tr, lg_dim, cfg.q_lora_rank, 576, 128,
@@ -3455,7 +3472,8 @@ struct Model::Impl {
               (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_s_f32[static_cast<size_t>(cache_slot)] : nullptr,
               (!is_swa && opt.kv_mode != 0) ? s.dsa_kv_i4[static_cast<size_t>(cache_slot)] : nullptr,
               (!is_swa && opt.kv_mode != 0) ? s.dsa_kv_i4_s[static_cast<size_t>(cache_slot)] : nullptr,
-              dfly_tap, is_tree ? s.d_rope_pos : nullptr);
+              dfly_tap, is_tree ? s.d_rope_pos : nullptr,
+              qa_in_strided, qkvg_in_stride, idx_in_strided, idx_in_strided ? idx_ktok_ptr : nullptr);
           if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.sub_qa_kv_ms += t1 - t_p0; pf_prof.absorb_kv_ms += t1 - t_p0; t_p0 = t1; }
 
           lin(q, s, tr, qb_n, cfg.q_lora_rank, qa_ptr, lw.q_b_proj, nullptr, s.q_full);
@@ -3535,9 +3553,10 @@ struct Model::Impl {
         if (lw.kv_b_uv_i8) {
           if (fuse_merge_projv) {
             k_mla_project_v_and_gate_q8(q, tr, nh, s.o_lat, lw.kv_b_uv_i8, lw.kv_b_uv_sc, gate_ptr, s.o_gated,
-                                        s.mla_split_acc, s.mla_split_ml, lw.sinks, mla_n_splits, 16);
+                                        s.mla_split_acc, s.mla_split_ml, lw.sinks, mla_n_splits, 16, gate_stride);
           } else {
-            k_mla_project_v_and_gate_q8(q, tr, nh, s.o_lat, lw.kv_b_uv_i8, lw.kv_b_uv_sc, gate_ptr, s.o_gated);
+            k_mla_project_v_and_gate_q8(q, tr, nh, s.o_lat, lw.kv_b_uv_i8, lw.kv_b_uv_sc, gate_ptr, s.o_gated,
+                                        nullptr, nullptr, nullptr, 0, 16, gate_stride);
           }
         } else {
           k_mla_project_v_and_gate(q, tr, nh, cfg.qk_nope_head_dim, cfg.kv_lora_rank, cfg.v_head_dim,

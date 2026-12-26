@@ -140,7 +140,11 @@ void k_mla_qa_norm_and_kv_store(sycl::queue &q, int rows, int q_lora_rank, int k
                                 int8_t *dsa_kv_i8, float *dsa_kv_s_f32,
                                 uint8_t *dsa_kv_i4, uint16_t *dsa_kv_i4_s,
                                 float *dfly_latent_out = nullptr,
-                                const int32_t *rope_positions = nullptr);
+                                const int32_t *rope_positions = nullptr,
+                                const bf16 *qa_in_strided = nullptr,
+                                int in_row_stride = 0,
+                                const bf16 *idx_k_in_strided = nullptr,
+                                bf16 *idx_k_out = nullptr);
 
 // 9b) Fused M=1 q_a RMSNorm (register-resident, separate qa_in/qa_norm_out -> zero race!) + q_b_proj Q8_G32 + kv_a store (+ optional DSA idx_update_groups)!
 //     Eliminates 54 sequential launches/tok (42 qa_norm+kv_store + 12 DSA idx_update_groups)!
@@ -247,7 +251,8 @@ void k_mla_project_v_and_gate_q8(sycl::queue &q, int rows, int n_heads,
                                  const bf16 *o_latent_512, const int8_t *kv_b_uv_i8, const bf16 *kv_b_uv_sc,
                                  const bf16 *gate_raw, bf16 *o_gated,
                                  const float *split_acc = nullptr, const float *split_ml = nullptr,
-                                 const float *sinks_local = nullptr, int n_splits = 0, int split_stride = 16);
+                                 const float *sinks_local = nullptr, int n_splits = 0, int split_stride = 16,
+                                 int gate_stride = 0);
 
 // 11) Compressed Indexer (DSA layers when pos >= index_topk = 2048):
 //     Updates token_key tail & pooled FP32 group keys (every 4 tokens) and selects top-512 groups -> 2048 token indices!
