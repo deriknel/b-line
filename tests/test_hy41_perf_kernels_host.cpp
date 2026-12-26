@@ -962,7 +962,56 @@ static void test_pf64_contracts_and_repack_v2_math() {
   std::printf("PASS: test_pf64_contracts_and_repack_v2_math (IQ2_XXS/IQ2_S/IQ3_S bit-exact + L2 swizzle bijection)\n");
 }
 
+static void test_host_ar_vs_sycl_bf16() {
+  using bf16 = sycl::ext::oneapi::bfloat16;
+  static_assert(sizeof(bf16) == sizeof(uint16_t), "bf16 size");
+  const size_t n = 4097u;
+  for (int tp : {2, 3, 4}) {
+    std::vector<std::vector<bf16>> sycl_b(static_cast<size_t>(tp), std::vector<bf16>(n));
+    std::vector<std::vector<uint16_t>> fast_b(static_cast<size_t>(tp), std::vector<uint16_t>(n));
+    uint32_t rng = 0x55AA1234u + static_cast<uint32_t>(tp * 31);
+    for (int r = 0; r < tp; ++r) {
+      for (size_t i = 0; i < n; ++i) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        uint16_t bits = static_cast<uint16_t>(rng & 0xFFFFu);
+        if (i == 0) bits = 0x0000u;
+        else if (i == 1) bits = 0x8000u;
+        else if (i == 2) bits = 0x3F80u;
+        else if (i == 3) bits = 0x3B80u;
+        else if (i == 4) bits = 0x7F7Fu;
+        else if (i == 5) bits = 0x7F80u;
+        else if (i == 6) bits = 0xFF80u;
+        else if (i == 7) bits = 0x7FC0u;
+        bf16 v{};
+        std::memcpy(&v, &bits, sizeof(bits));
+        sycl_b[static_cast<size_t>(r)][i] = v;
+        fast_b[static_cast<size_t>(r)][i] = bits;
+      }
+    }
+    for (size_t i = 0; i < n; ++i) {
+      float acc = static_cast<float>(sycl_b[0][i]);
+      for (int r = 1; r < tp; ++r) acc += static_cast<float>(sycl_b[static_cast<size_t>(r)][i]);
+      sycl_b[0][i] = bf16(acc);
+    }
+    std::vector<uint16_t *> ptrs(static_cast<size_t>(tp));
+    for (int r = 0; r < tp; ++r) ptrs[static_cast<size_t>(r)] = fast_b[static_cast<size_t>(r)].data();
+    hy41_host_allreduce_bf16_range(ptrs.data(), tp, 0u, n);
+    for (size_t i = 0; i < n; ++i) {
+      uint16_t sbits = 0;
+      std::memcpy(&sbits, &sycl_b[0][i], sizeof(sbits));
+      const bool s_nan = ((sbits & 0x7F80u) == 0x7F80u) && ((sbits & 0x007Fu) != 0u);
+      const bool f_nan = ((fast_b[0][i] & 0x7F80u) == 0x7F80u) && ((fast_b[0][i] & 0x007Fu) != 0u);
+      if (s_nan && f_nan) continue;
+      if (sbits != fast_b[0][i]) {
+        std::fprintf(stderr, "SYCL bf16 mismatch tp=%d i=%zu sycl=0x%04x fast=0x%04x\n", tp, i, sbits, fast_b[0][i]);
+        std::exit(1);
+      }
+    }
+  }
+}
+
 int main() {
+  test_host_ar_vs_sycl_bf16();
   test_iq_s8_sign_pack_and_grids();
   test_pf64_contracts_and_repack_v2_math();
   test_cpu_moe_parity_and_async();

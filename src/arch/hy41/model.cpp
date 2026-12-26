@@ -653,6 +653,8 @@ struct Model::Impl {
   Hy41HotRanker hot_ranker;
   std::unique_ptr<TpGpuSampler> gpu_sampler;
   std::unique_ptr<Hy41CpuMoePool> cpu_moe;
+  bool use_host_ar_fast = true;
+  std::unique_ptr<Hy41HostAllReducePool> host_ar_pool;
   std::unique_ptr<Hy41Dfly21Drafter> dfly21;
   VisionHook *vision_hook = nullptr;
   StageProfile prof;
@@ -957,6 +959,12 @@ struct Model::Impl {
     const char *p2p_mode_env = std::getenv("XEN_P2P_MODE");
     const bool p2p_forced_host = (p2p_mode_env != nullptr && std::string_view(p2p_mode_env) == "host");
     use_p2p_ar = (tp > 1) && !p2p_forced_host && fab->all_direct_peer() && env_flag_on("XEN_HY41_P2P_AR", true);
+    use_host_ar_fast = hy41_host_allreduce_fast_enabled();
+    if (tp > 1 && !use_p2p_ar && use_host_ar_fast) {
+      host_ar_pool = std::make_unique<Hy41HostAllReducePool>(0);
+      std::fprintf(stderr, "hy41: host AllReduce pool enabled (%s, %d threads)\n",
+                   host_ar_pool->using_avx2() ? "AVX2+FMA" : "scalar", host_ar_pool->num_threads());
+    }
     p2p_max_rows = std::max(kMaxP2pRows, opt.batch);
     if (use_p2p_ar) {
       p2p_slot_words = static_cast<uint32_t>((p2p_max_rows * cfg.hidden) / 2);
@@ -1638,10 +1646,35 @@ struct Model::Impl {
     }
     for (int r = 0; r < tp; ++r) qs[static_cast<size_t>(r)]->wait();
     bf16 *dst = cs[0].ar_host;
-    for (size_t i = 0; i < n; ++i) {
-      float acc = static_cast<float>(dst[i]);
-      for (int r = 1; r < tp; ++r) acc += static_cast<float>(cs[static_cast<size_t>(r)].ar_host[i]);
-      dst[i] = bf16(acc);
+    if (use_host_ar_fast) {
+      static_assert(sizeof(bf16) == sizeof(uint16_t), "hy41: bf16 must be 16 bits");
+      if (tp <= 8) {
+        uint16_t *ptrs[8] = {};
+        for (int r = 0; r < tp; ++r) {
+          ptrs[r] = reinterpret_cast<uint16_t *>(cs[static_cast<size_t>(r)].ar_host);
+        }
+        if (host_ar_pool) {
+          host_ar_pool->reduce_sum_bf16(ptrs, tp, n);
+        } else {
+          hy41_host_allreduce_bf16_range(ptrs, tp, 0u, n);
+        }
+      } else {
+        std::vector<uint16_t *> vptrs(static_cast<size_t>(tp));
+        for (int r = 0; r < tp; ++r) {
+          vptrs[static_cast<size_t>(r)] = reinterpret_cast<uint16_t *>(cs[static_cast<size_t>(r)].ar_host);
+        }
+        if (host_ar_pool) {
+          host_ar_pool->reduce_sum_bf16(vptrs.data(), tp, n);
+        } else {
+          hy41_host_allreduce_bf16_range(vptrs.data(), tp, 0u, n);
+        }
+      }
+    } else {
+      for (size_t i = 0; i < n; ++i) {
+        float acc = static_cast<float>(dst[i]);
+        for (int r = 1; r < tp; ++r) acc += static_cast<float>(cs[static_cast<size_t>(r)].ar_host[i]);
+        dst[i] = bf16(acc);
+      }
     }
     for (int r = 0; r < tp; ++r) {
       qs[static_cast<size_t>(r)]->memcpy(cs[static_cast<size_t>(r)].*field, dst, n * 2);

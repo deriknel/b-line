@@ -1883,4 +1883,346 @@ std::string Hy41HotRanker::resolve_path(const std::string &model_dir) {
   return {};
 }
 
+// ---------------------------------------------------------------------------
+// Host-Staged BF16 AllReduce (AVX2+FMA + Multi-Threaded Persistent Pool)
+// ---------------------------------------------------------------------------
+#if defined(__clang__) || defined(__INTEL_LLVM_COMPILER)
+#pragma float_control(precise, on, push)
+#endif
+namespace {
+
+inline uint16_t host_ar_f32_to_bf16_rne(float f) {
+  uint32_t u = 0;
+  std::memcpy(&u, &f, sizeof(u));
+  if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;  // canonical quiet NaN
+  const uint32_t lsb = (u >> 16) & 1u;
+  return static_cast<uint16_t>((u + (0x7FFFu + lsb)) >> 16);
+}
+
+inline void host_ar_scalar_range(uint16_t *const *bufs, int tp, size_t begin, size_t end) {
+  uint16_t *dst = bufs[0];
+  for (size_t i = begin; i < end; ++i) {
+    float acc = bf16_bits_to_f32(dst[i]);
+    for (int r = 1; r < tp; ++r) {
+      acc += bf16_bits_to_f32(bufs[r][i]);
+    }
+    dst[i] = host_ar_f32_to_bf16_rne(acc);
+  }
+}
+
+#if defined(__AVX2__)
+inline __m256 load_bf16x8_to_f32_avx2(const uint16_t *p) {
+  const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i *>(p));
+  return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(raw), 16));
+}
+
+inline __m256i f32x8_to_bf16_rne_u32_avx2(__m256 v) {
+  const __m256i u = _mm256_castps_si256(v);
+  const __m256i exp_mask = _mm256_set1_epi32(0x7F800000);
+  const __m256i mant_mask = _mm256_set1_epi32(0x007FFFFF);
+  const __m256i is_inf_nan = _mm256_cmpeq_epi32(_mm256_and_si256(u, exp_mask), exp_mask);
+  const __m256i has_mant = _mm256_cmpgt_epi32(_mm256_and_si256(u, mant_mask), _mm256_setzero_si256());
+  const __m256i is_nan = _mm256_and_si256(is_inf_nan, has_mant);
+  const __m256i hi16 = _mm256_srli_epi32(u, 16);
+  const __m256i lsb = _mm256_and_si256(hi16, _mm256_set1_epi32(1));
+  const __m256i rne = _mm256_add_epi32(u, _mm256_add_epi32(_mm256_set1_epi32(0x7FFF), lsb));
+  const __m256i fin_b16 = _mm256_srli_epi32(rne, 16);
+  // Canonical quiet NaN 0x7FC0 for all NaN results (strict bit-exact parity across ISAs
+  // regardless of IEEE-754 NaN+NaN operand commutation); exact hi16 for +-Inf.
+  const __m256i inf_or_fin = _mm256_blendv_epi8(fin_b16, hi16, is_inf_nan);
+  return _mm256_blendv_epi8(inf_or_fin, _mm256_set1_epi32(0x7FC0), is_nan);
+}
+
+inline void store_f32x16_to_bf16_avx2(uint16_t *dst, __m256 v0, __m256 v1) {
+  const __m256i r0 = f32x8_to_bf16_rne_u32_avx2(v0);
+  const __m256i r1 = f32x8_to_bf16_rne_u32_avx2(v1);
+  const __m256i packed = _mm256_permute4x64_epi64(_mm256_packus_epi32(r0, r1), 0xD8);
+  _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst), packed);
+}
+
+template <int kTp>
+inline void host_ar_avx2_fixed_tp(uint16_t *const *bufs, size_t begin, size_t end) {
+  uint16_t *b0 = bufs[0];
+  const uint16_t *b1 = bufs[1];
+  const uint16_t *b2 = (kTp >= 3) ? bufs[2] : nullptr;
+  const uint16_t *b3 = (kTp >= 4) ? bufs[3] : nullptr;
+  size_t i = begin;
+  for (; i + 16u <= end; i += 16u) {
+    __m256 a0 = _mm256_add_ps(load_bf16x8_to_f32_avx2(b0 + i), load_bf16x8_to_f32_avx2(b1 + i));
+    __m256 a1 = _mm256_add_ps(load_bf16x8_to_f32_avx2(b0 + i + 8u), load_bf16x8_to_f32_avx2(b1 + i + 8u));
+    if constexpr (kTp >= 3) {
+      a0 = _mm256_add_ps(a0, load_bf16x8_to_f32_avx2(b2 + i));
+      a1 = _mm256_add_ps(a1, load_bf16x8_to_f32_avx2(b2 + i + 8u));
+    }
+    if constexpr (kTp >= 4) {
+      a0 = _mm256_add_ps(a0, load_bf16x8_to_f32_avx2(b3 + i));
+      a1 = _mm256_add_ps(a1, load_bf16x8_to_f32_avx2(b3 + i + 8u));
+    }
+    store_f32x16_to_bf16_avx2(b0 + i, a0, a1);
+  }
+  if (i < end) host_ar_scalar_range(bufs, kTp, i, end);
+}
+#endif
+
+}  // namespace
+
+void hy41_host_allreduce_bf16_scalar_ref(uint16_t *const *bufs, int tp, size_t n) {
+  if (!bufs || tp <= 1 || n == 0u || !bufs[0]) return;
+  host_ar_scalar_range(bufs, tp, 0u, n);
+}
+
+void hy41_host_allreduce_bf16_range(uint16_t *const *bufs, int tp, size_t begin, size_t end) {
+  if (!bufs || tp <= 1 || begin >= end || !bufs[0]) return;
+#if defined(__AVX2__)
+  if (tp == 2) {
+    host_ar_avx2_fixed_tp<2>(bufs, begin, end);
+    return;
+  }
+  if (tp == 3) {
+    host_ar_avx2_fixed_tp<3>(bufs, begin, end);
+    return;
+  }
+  if (tp == 4) {
+    host_ar_avx2_fixed_tp<4>(bufs, begin, end);
+    return;
+  }
+  uint16_t *b0 = bufs[0];
+  size_t i = begin;
+  for (; i + 16u <= end; i += 16u) {
+    __m256 a0 = load_bf16x8_to_f32_avx2(b0 + i);
+    __m256 a1 = load_bf16x8_to_f32_avx2(b0 + i + 8u);
+    for (int r = 1; r < tp; ++r) {
+      a0 = _mm256_add_ps(a0, load_bf16x8_to_f32_avx2(bufs[r] + i));
+      a1 = _mm256_add_ps(a1, load_bf16x8_to_f32_avx2(bufs[r] + i + 8u));
+    }
+    store_f32x16_to_bf16_avx2(b0 + i, a0, a1);
+  }
+  if (i < end) host_ar_scalar_range(bufs, tp, i, end);
+#else
+  host_ar_scalar_range(bufs, tp, begin, end);
+#endif
+}
+
+void hy41_host_allreduce_compute_splits(const uint16_t *dst, size_t n, int active, size_t *starts_out) {
+  if (!starts_out || active <= 0) return;
+  starts_out[0] = 0u;
+  if (active == 1 || n == 0u) {
+    for (int t = 1; t <= active; ++t) starts_out[t] = n;
+    return;
+  }
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(dst);
+  const size_t rem_bytes = static_cast<size_t>(addr & 63u);
+  // Distance in uint16_t elements from `dst` to the next 64-byte physical cache-line boundary (0..31).
+  const size_t lead = ((rem_bytes & 1u) == 0u && rem_bytes != 0u) ? ((64u - rem_bytes) >> 1) : 0u;
+  if (n <= lead) {
+    // Entire range sits within one 64-byte cache line: keep exclusively on worker 0.
+    for (int t = 1; t <= active; ++t) starts_out[t] = n;
+    return;
+  }
+  const size_t tail = n - lead;
+  // Number of 64-byte (32-element) cache lines covering `tail`, strictly overflow-free up to SIZE_MAX.
+  const size_t n_blocks = (tail / 32u) + ((tail % 32u) != 0u ? 1u : 0u);
+  const size_t u_active = static_cast<size_t>(active);
+  const size_t q = n_blocks / u_active;
+  const size_t r = n_blocks % u_active;
+
+  size_t cur = 0u;
+  for (int t = 0; t < active; ++t) {
+    const size_t cnt = q + (static_cast<size_t>(t) < r ? 1u : 0u);
+    if (t == active - 1) {
+      cur = n;
+    } else if (t == 0) {
+      // Worker 0 absorbs the `lead` prefix elements plus `cnt` full 64-byte cache lines.
+      cur = (cnt <= tail / 32u) ? (lead + cnt * 32u) : n;
+    } else {
+      const size_t avail = n - cur;
+      cur += (cnt <= avail / 32u) ? (cnt * 32u) : avail;
+    }
+    starts_out[t + 1] = cur;
+  }
+}
+
+bool hy41_host_allreduce_fast_enabled() {
+  const char *e = std::getenv("XEN_HY41_HOST_AR_FAST");
+  if (!e || !*e) return true;
+  return !(e[0] == '0' && e[1] == '\0');
+}
+
+struct Hy41HostAllReducePool::Impl {
+  static constexpr int kMaxThreads = 64;
+  static constexpr size_t kParallelMinElems = 65536u;   // 128 KiB: stay 1T for decode
+  static constexpr size_t kMinElemsPerThread = 32768u;  // 64 KiB per worker
+  static constexpr int kSpinIters = 8192;               // ~50 us brief spin, then CV park (0% idle CPU)
+
+  // Dedicated 64-byte cache-line-aligned per-worker slot.
+  // Because each worker has its own private `gen` and job descriptor, waves with
+  // `active < n_threads` NEVER wake or race with inactive workers `tid >= active`,
+  // and every activated worker's previous wave strictly happens-before main writes
+  // the worker's next job (via remaining_workers fetch_sub(release) -> load(acquire)).
+  struct alignas(64) WorkerSlot {
+    std::atomic<uint64_t> gen{0};
+    std::atomic<uint32_t> sleeping{0};
+    uint16_t *const *bufs = nullptr;
+    int tp = 0;
+    size_t begin = 0;
+    size_t end = 0;
+  };
+
+  int n_threads = 1;
+  std::unique_ptr<WorkerSlot[]> slots;
+  std::vector<std::thread> workers;
+
+  std::mutex pool_mu;
+  std::condition_variable pool_cv;
+  std::atomic<bool> stop{false};
+  alignas(64) std::atomic<int> remaining_workers{0};
+
+  explicit Impl(int nt) : n_threads(nt) {
+    if (n_threads > 1) {
+      slots = std::make_unique<WorkerSlot[]>(static_cast<size_t>(n_threads));
+      workers.reserve(static_cast<size_t>(n_threads - 1));
+      for (int tid = 1; tid < n_threads; ++tid) {
+        workers.emplace_back([this, tid]() { worker_loop(tid); });
+      }
+    }
+  }
+
+  ~Impl() {
+    {
+      std::lock_guard<std::mutex> lk(pool_mu);
+      stop.store(true, std::memory_order_seq_cst);
+    }
+    pool_cv.notify_all();
+    for (auto &w : workers) {
+      if (w.joinable()) w.join();
+    }
+  }
+
+  void worker_loop(int tid) {
+    WorkerSlot &slot = slots[static_cast<size_t>(tid)];
+    uint64_t seen = 0;
+    for (;;) {
+      uint64_t cur = slot.gen.load(std::memory_order_acquire);
+      if (cur == seen) {
+        for (int spin = 0; spin < kSpinIters; ++spin) {
+          cur = slot.gen.load(std::memory_order_acquire);
+          if (cur != seen || stop.load(std::memory_order_acquire)) break;
+#if defined(__x86_64__) || defined(_M_X64)
+          _mm_pause();
+#endif
+        }
+      }
+      if (cur == seen) {
+        if (stop.load(std::memory_order_acquire)) return;
+        // Dekker seq_cst fence against main's gen.fetch_add(seq_cst) + sleeping.load(seq_cst).
+        slot.sleeping.store(1u, std::memory_order_seq_cst);
+        cur = slot.gen.load(std::memory_order_seq_cst);
+        if (cur == seen && !stop.load(std::memory_order_seq_cst)) {
+          std::unique_lock<std::mutex> lk(pool_mu);
+          pool_cv.wait(lk, [&]() {
+            return stop.load(std::memory_order_acquire) ||
+                   slot.gen.load(std::memory_order_acquire) != seen;
+          });
+          cur = slot.gen.load(std::memory_order_acquire);
+        }
+        slot.sleeping.store(0u, std::memory_order_relaxed);
+      }
+      if (cur == seen) {
+        // Reachable only when stop == true with no new wave published for this worker.
+        return;
+      }
+      seen = cur;
+      if (slot.begin < slot.end) {
+        hy41_host_allreduce_bf16_range(slot.bufs, slot.tp, slot.begin, slot.end);
+      }
+      // Synchronizes-with main's remaining_workers.load(acquire) == 0:
+      // guarantees all reads of `slot` and writes to `bufs[0]` happen-before main returns.
+      remaining_workers.fetch_sub(1, std::memory_order_release);
+    }
+  }
+
+  void reduce(uint16_t *const *bufs, int tp, size_t n) {
+    if (!bufs || tp <= 1 || n == 0u || !bufs[0]) return;
+    if (n_threads <= 1 || n < kParallelMinElems) {
+      hy41_host_allreduce_bf16_range(bufs, tp, 0u, n);
+      return;
+    }
+    const int max_useful = static_cast<int>(std::max<size_t>(1u, n / kMinElemsPerThread));
+    const int active = std::min(n_threads, max_useful);
+    if (active <= 1) {
+      hy41_host_allreduce_bf16_range(bufs, tp, 0u, n);
+      return;
+    }
+
+    size_t starts[kMaxThreads + 1];
+    hy41_host_allreduce_compute_splits(bufs[0], n, active, starts);
+
+    remaining_workers.store(active - 1, std::memory_order_relaxed);
+    bool any_sleeping = false;
+    for (int t = 1; t < active; ++t) {
+      WorkerSlot &s = slots[static_cast<size_t>(t)];
+      s.bufs = bufs;
+      s.tp = tp;
+      s.begin = starts[t];
+      s.end = starts[t + 1];
+      // Releases job descriptor writes and establishes seq_cst Dekker ordering with sleeping.
+      s.gen.fetch_add(1, std::memory_order_seq_cst);
+      if (s.sleeping.load(std::memory_order_seq_cst) != 0u) {
+        any_sleeping = true;
+      }
+    }
+    if (any_sleeping) {
+      {
+        std::lock_guard<std::mutex> lk(pool_mu);
+      }
+      pool_cv.notify_all();
+    }
+
+    if (starts[0] < starts[1]) {
+      hy41_host_allreduce_bf16_range(bufs, tp, starts[0], starts[1]);
+    }
+    while (remaining_workers.load(std::memory_order_acquire) > 0) {
+#if defined(__x86_64__) || defined(_M_X64)
+      _mm_pause();
+#endif
+    }
+  }
+};
+
+Hy41HostAllReducePool::Hy41HostAllReducePool(int threads) {
+  int nt = threads;
+  if (nt <= 0) {
+    if (const char *et = std::getenv("XEN_HY41_HOST_AR_THREADS"); et && *et) {
+      nt = std::atoi(et);
+    }
+  }
+  if (nt <= 0) {
+    const int hw = static_cast<int>(std::thread::hardware_concurrency());
+    nt = std::clamp(hw > 1 ? hw / 2 : 1, 1, 16);
+  }
+  n_threads_ = std::clamp(nt, 1, Impl::kMaxThreads);
+  impl_ = std::make_unique<Impl>(n_threads_);
+}
+
+Hy41HostAllReducePool::~Hy41HostAllReducePool() = default;
+
+int Hy41HostAllReducePool::worker_count() const {
+  return static_cast<int>(impl_->workers.size());
+}
+
+bool Hy41HostAllReducePool::using_avx2() const {
+#if defined(__AVX2__)
+  return true;
+#else
+  return false;
+#endif
+}
+
+void Hy41HostAllReducePool::reduce_sum_bf16(uint16_t *const *bufs, int tp, size_t n) {
+  impl_->reduce(bufs, tp, n);
+}
+#if defined(__clang__) || defined(__INTEL_LLVM_COMPILER)
+#pragma float_control(pop)
+#endif
+
 }  // namespace xenithium::arch::hy41

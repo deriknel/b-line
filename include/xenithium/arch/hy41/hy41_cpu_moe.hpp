@@ -137,4 +137,54 @@ class Hy41HotRanker {
   std::vector<uint64_t> counts_;  // [n_layers * n_experts]
 };
 
+// ---------------------------------------------------------------------------
+// Host-Staged BF16 AllReduce (AVX2+FMA + Multi-Threaded Persistent Pool)
+// ---------------------------------------------------------------------------
+// Portable scalar golden oracle: sums bufs[0..tp-1][0..n) in strict rank order
+// r = 0..tp-1 in FP32 with IEEE-754 RNE BF16 rounding, writing result into bufs[0].
+void hy41_host_allreduce_bf16_scalar_ref(uint16_t *const *bufs, int tp, size_t n);
+
+// Vectorized (AVX2+FMA, with portable scalar fallback) range reduction over [begin, end).
+// Bit-identical to hy41_host_allreduce_bf16_scalar_ref for all finite, +-0, subnormal,
+// tie, overflow, +-Inf, and NaN bit patterns.
+void hy41_host_allreduce_bf16_range(uint16_t *const *bufs, int tp, size_t begin, size_t end);
+
+// Compute `active + 1` monotonically non-decreasing partition offsets in `starts_out[0..active]`
+// with starts_out[0] = 0 and starts_out[active] = n. Every non-trivial internal split
+// (0 < starts_out[t] < n) is aligned to an exact 64-byte physical cache line of `dst`
+// (for 2-byte aligned `dst`), preventing false sharing even when `dst` is not 64B-aligned.
+// Completely integer-overflow-free for all size_t n up to SIZE_MAX.
+void hy41_host_allreduce_compute_splits(const uint16_t *dst, size_t n, int active, size_t *starts_out);
+
+// Returns whether the fast AVX2+MT host AllReduce path is enabled (XEN_HY41_HOST_AR_FAST != "0").
+bool hy41_host_allreduce_fast_enabled();
+
+// Persistent low-latency worker pool for cross-RC / non-P2P host-staged AllReduce.
+// Uses per-worker cache-line-padded generation slots so varying `active` worker counts
+// across consecutive waves never race or wake inactive workers. Stays single-threaded
+// for small decode payloads (< 65,536 elems) and fans out across physical 64-byte
+// cache-line-aligned partitions for large prefill chunks.
+// Thread-safety: single-caller synchronous reduce_sum_bf16() (not re-entrant).
+class Hy41HostAllReducePool {
+ public:
+  // threads <= 0 reads XEN_HY41_HOST_AR_THREADS or defaults to clamp(hw_threads/2, 1, 16).
+  explicit Hy41HostAllReducePool(int threads = 0);
+  ~Hy41HostAllReducePool();
+
+  Hy41HostAllReducePool(const Hy41HostAllReducePool &) = delete;
+  Hy41HostAllReducePool &operator=(const Hy41HostAllReducePool &) = delete;
+
+  int num_threads() const { return n_threads_; }
+  int worker_count() const;
+  bool using_avx2() const;
+
+  // Sum bufs[0..tp-1][0..n) in-place into bufs[0][0..n). Not re-entrant.
+  void reduce_sum_bf16(uint16_t *const *bufs, int tp, size_t n);
+
+ private:
+  struct Impl;
+  int n_threads_ = 1;
+  std::unique_ptr<Impl> impl_;
+};
+
 }  // namespace xenithium::arch::hy41
