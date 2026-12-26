@@ -108,6 +108,7 @@ struct LayerWeights {
   int e_begin = 0;
   int e_local = 0;
   int hot_experts = 0;
+  bool host_all_experts = false;       // true when *_host arrays hold all [0..e_local) indexed by loc_e (for dynamic VRAM cache!)
   std::vector<int> local_to_slot;      // [e_local]: maps (g_e - e_begin) -> slot in [0..e_local)
   uint32_t *gu_packed_dev = nullptr;   // [hot_experts, 3072, 192]
   bf16 *gu_scale_dev = nullptr;        // [hot_experts, 3072, 12]
@@ -235,6 +236,7 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
                        int rank, int tp, int hot_experts_per_layer,
                        sycl::queue &q, CardWeights &out,
                        const Hy41HotRanker *hot_ranker = nullptr,
-                       bool use_dense_i8 = true);
+                       bool use_dense_i8 = true,
+                       bool keep_all_host_experts = false);
 
 }  // namespace xenithium::arch::hy41

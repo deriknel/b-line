@@ -184,7 +184,8 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
                        int rank, int tp, int hot_experts_per_layer,
                        sycl::queue &q, CardWeights &out,
                        const Hy41HotRanker *hot_ranker,
-                       bool use_dense_i8) {
+                       bool use_dense_i8,
+                       bool keep_all_host_experts) {
   out.rank = rank;
   out.tp = tp;
   out.q = &q;
@@ -760,6 +761,108 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
         if (hy41_fmt_is_iq(lw.dn_fmt)) {
           lw.dn_iq_expert_bytes = hy41_matrix_expert_bytes(cfg.moe_hidden, cfg.moe_intermediate, lw.dn_fmt);
         }
+        if (keep_all_host_experts && cold_e > 0) {
+          std::vector<int32_t> all_ids(static_cast<size_t>(e_local));
+          for (int i = 0; i < e_local; ++i) all_ids[static_cast<size_t>(i)] = er.begin + i;
+          const auto all_exp = load_hy41_layer_experts_host(
+              ck, lid, all_ids, cfg.moe_hidden, cfg.moe_intermediate, /*keep_raw_iq=*/true);
+          lw.host_all_experts = true;
+          const size_t gu_pk_e = static_cast<size_t>(2 * cfg.moe_intermediate) * static_cast<size_t>(cfg.moe_hidden / 8);
+          const size_t gu_sc_e = static_cast<size_t>(2 * cfg.moe_intermediate) * static_cast<size_t>(cfg.moe_hidden / 128);
+          const size_t dn_pk_e = static_cast<size_t>(cfg.moe_hidden) * static_cast<size_t>(cfg.moe_intermediate / 8);
+          const size_t dn_sc_e = static_cast<size_t>(cfg.moe_hidden) * static_cast<size_t>(cfg.moe_intermediate / 128);
+          if (hy41_fmt_is_iq(lw.gu_fmt)) {
+            lw.gu_iq_raw_host = out.alloc_host<uint8_t>(all_exp.gu_iq_raw.size());
+            std::memcpy(lw.gu_iq_raw_host, all_exp.gu_iq_raw.data(), all_exp.gu_iq_raw.size());
+          } else {
+            lw.gu_packed_host = out.alloc_host<uint32_t>(all_exp.gu_int4_packed.size());
+            lw.gu_scale_host = out.alloc_host<bf16>(all_exp.gu_int4_scale.size());
+            std::memcpy(lw.gu_packed_host, all_exp.gu_int4_packed.data(), all_exp.gu_int4_packed.size() * 4);
+            std::memcpy(lw.gu_scale_host, all_exp.gu_int4_scale.data(), all_exp.gu_int4_scale.size() * 2);
+          }
+          if (hy41_fmt_is_iq(lw.dn_fmt)) {
+            lw.dn_iq_raw_host = out.alloc_host<uint8_t>(all_exp.dn_iq_raw.size());
+            std::memcpy(lw.dn_iq_raw_host, all_exp.dn_iq_raw.data(), all_exp.dn_iq_raw.size());
+          } else {
+            lw.dn_packed_host = out.alloc_host<uint32_t>(all_exp.dn_int4_packed.size());
+            lw.dn_scale_host = out.alloc_host<bf16>(all_exp.dn_int4_scale.size());
+            std::memcpy(lw.dn_packed_host, all_exp.dn_int4_packed.data(), all_exp.dn_int4_packed.size() * 4);
+            std::memcpy(lw.dn_scale_host, all_exp.dn_int4_scale.data(), all_exp.dn_int4_scale.size() * 2);
+          }
+          if (hot_e > 0) {
+            if (hy41_fmt_is_iq(lw.gu_fmt)) {
+              const size_t exp_b = lw.gu_iq_expert_bytes;
+              std::vector<uint8_t> h_raw(static_cast<size_t>(hot_e) * exp_b);
+              for (int s = 0; s < hot_e; ++s) {
+                const int loc = place.slot_to_global[static_cast<size_t>(s)] - er.begin;
+                std::memcpy(h_raw.data() + static_cast<size_t>(s) * exp_b, lw.gu_iq_raw_host + static_cast<size_t>(loc) * exp_b, exp_b);
+              }
+              std::vector<uint16_t> h_soa(h_raw.size() / 2u);
+              repack_hy41_iq_soa16(h_raw.data(), reinterpret_cast<uint8_t *>(h_soa.data()),
+                                   hot_e, 2 * cfg.moe_intermediate, cfg.moe_hidden, hy41_to_iq_fmt(lw.gu_fmt));
+              lw.gu_iq_expert_u16 = h_soa.size() / static_cast<size_t>(hot_e);
+              lw.gu_iq_soa16_dev = out.alloc_dev<uint16_t>(h_soa.size());
+              out.upload_pinned(lw.gu_iq_soa16_dev, h_soa.data(), h_soa.size() * 2);
+            } else {
+              std::vector<uint32_t> h_pk(static_cast<size_t>(hot_e) * gu_pk_e);
+              std::vector<uint16_t> h_sc(static_cast<size_t>(hot_e) * gu_sc_e);
+              for (int s = 0; s < hot_e; ++s) {
+                const int loc = place.slot_to_global[static_cast<size_t>(s)] - er.begin;
+                std::memcpy(h_pk.data() + static_cast<size_t>(s) * gu_pk_e, lw.gu_packed_host + static_cast<size_t>(loc) * gu_pk_e, gu_pk_e * 4);
+                std::memcpy(h_sc.data() + static_cast<size_t>(s) * gu_sc_e, lw.gu_scale_host + static_cast<size_t>(loc) * gu_sc_e, gu_sc_e * 2);
+              }
+              lw.gu_packed_dev = out.alloc_dev<uint32_t>(h_pk.size());
+              lw.gu_scale_dev = out.alloc_dev<bf16>(h_sc.size());
+              if (int4_xmx) {
+                std::vector<uint32_t> pk_s(h_pk.size());
+                std::vector<uint16_t> sc_s(h_sc.size());
+                repack_hy41_int4_soa16(h_pk.data(), h_sc.data(), hot_e, 2 * cfg.moe_intermediate, cfg.moe_hidden, pk_s.data(), sc_s.data());
+                out.upload_pinned(lw.gu_packed_dev, pk_s.data(), pk_s.size() * 4);
+                out.upload_pinned(lw.gu_scale_dev, sc_s.data(), sc_s.size() * 2);
+                lw.int4_is_soa16 = true;
+              } else {
+                out.upload_pinned(lw.gu_packed_dev, h_pk.data(), h_pk.size() * 4);
+                out.upload_pinned(lw.gu_scale_dev, h_sc.data(), h_sc.size() * 2);
+              }
+            }
+            if (hy41_fmt_is_iq(lw.dn_fmt)) {
+              const size_t exp_b = lw.dn_iq_expert_bytes;
+              std::vector<uint8_t> h_raw(static_cast<size_t>(hot_e) * exp_b);
+              for (int s = 0; s < hot_e; ++s) {
+                const int loc = place.slot_to_global[static_cast<size_t>(s)] - er.begin;
+                std::memcpy(h_raw.data() + static_cast<size_t>(s) * exp_b, lw.dn_iq_raw_host + static_cast<size_t>(loc) * exp_b, exp_b);
+              }
+              std::vector<uint16_t> h_soa(h_raw.size() / 2u);
+              repack_hy41_iq_soa16(h_raw.data(), reinterpret_cast<uint8_t *>(h_soa.data()),
+                                   hot_e, cfg.moe_hidden, cfg.moe_intermediate, hy41_to_iq_fmt(lw.dn_fmt));
+              lw.dn_iq_expert_u16 = h_soa.size() / static_cast<size_t>(hot_e);
+              lw.dn_iq_soa16_dev = out.alloc_dev<uint16_t>(h_soa.size());
+              out.upload_pinned(lw.dn_iq_soa16_dev, h_soa.data(), h_soa.size() * 2);
+            } else {
+              std::vector<uint32_t> h_pk(static_cast<size_t>(hot_e) * dn_pk_e);
+              std::vector<uint16_t> h_sc(static_cast<size_t>(hot_e) * dn_sc_e);
+              for (int s = 0; s < hot_e; ++s) {
+                const int loc = place.slot_to_global[static_cast<size_t>(s)] - er.begin;
+                std::memcpy(h_pk.data() + static_cast<size_t>(s) * dn_pk_e, lw.dn_packed_host + static_cast<size_t>(loc) * dn_pk_e, dn_pk_e * 4);
+                std::memcpy(h_sc.data() + static_cast<size_t>(s) * dn_sc_e, lw.dn_scale_host + static_cast<size_t>(loc) * dn_sc_e, dn_sc_e * 2);
+              }
+              lw.dn_packed_dev = out.alloc_dev<uint32_t>(h_pk.size());
+              lw.dn_scale_dev = out.alloc_dev<bf16>(h_sc.size());
+              if (int4_xmx) {
+                std::vector<uint32_t> pk_s(h_pk.size());
+                std::vector<uint16_t> sc_s(h_sc.size());
+                repack_hy41_int4_soa16(h_pk.data(), h_sc.data(), hot_e, cfg.moe_hidden, cfg.moe_intermediate, pk_s.data(), sc_s.data());
+                out.upload_pinned(lw.dn_packed_dev, pk_s.data(), pk_s.size() * 4);
+                out.upload_pinned(lw.dn_scale_dev, sc_s.data(), sc_s.size() * 2);
+                lw.int4_is_soa16 = true;
+              } else {
+                out.upload_pinned(lw.dn_packed_dev, h_pk.data(), h_pk.size() * 4);
+                out.upload_pinned(lw.dn_scale_dev, h_sc.data(), h_sc.size() * 2);
+              }
+            }
+          }
+          continue;
+        }
         if (hot_e > 0) {
           std::vector<int32_t> hot_ids(place.slot_to_global.begin(), place.slot_to_global.begin() + hot_e);
           const auto host_exp = load_hy41_layer_experts_host(
@@ -843,7 +946,7 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
       const uint64_t dn_pk_per_e = ti_dnp.bytes / static_cast<uint64_t>(cfg.n_routed_experts);
       const uint64_t dn_sc_per_e = ti_dns.bytes / static_cast<uint64_t>(cfg.n_routed_experts);
 
-      if (!use_ranker) {
+      if (!use_ranker && !(keep_all_host_experts && cold_e > 0)) {
         if (hot_e > 0) {
           const auto gup = read_raw_slice(ck, ti_gup, static_cast<uint64_t>(er.begin) * gu_pk_per_e, static_cast<uint64_t>(hot_e) * gu_pk_per_e);
           const auto gus = read_raw_slice(ck, ti_gus, static_cast<uint64_t>(er.begin) * gu_sc_per_e, static_cast<uint64_t>(hot_e) * gu_sc_per_e);
@@ -935,16 +1038,28 @@ void load_card_weights(const Config &cfg, const model::Checkpoint &ck,
           }
         }
         if (cold_e > 0) {
-          lw.gu_packed_host = out.alloc_host<uint32_t>(static_cast<size_t>(cold_e) * gu_pk_per_e / 4);
-          lw.gu_scale_host = out.alloc_host<bf16>(static_cast<size_t>(cold_e) * gu_sc_per_e / 2);
-          lw.dn_packed_host = out.alloc_host<uint32_t>(static_cast<size_t>(cold_e) * dn_pk_per_e / 4);
-          lw.dn_scale_host = out.alloc_host<bf16>(static_cast<size_t>(cold_e) * dn_sc_per_e / 2);
-          for (int c = 0; c < cold_e; ++c) {
-            const int loc = place.slot_to_global[static_cast<size_t>(hot_e + c)] - er.begin;
-            std::memcpy(reinterpret_cast<uint8_t *>(lw.gu_packed_host) + static_cast<size_t>(c) * gu_pk_per_e, all_gup.data() + static_cast<size_t>(loc) * gu_pk_per_e, gu_pk_per_e);
-            std::memcpy(reinterpret_cast<uint8_t *>(lw.gu_scale_host) + static_cast<size_t>(c) * gu_sc_per_e, all_gus.data() + static_cast<size_t>(loc) * gu_sc_per_e, gu_sc_per_e);
-            std::memcpy(reinterpret_cast<uint8_t *>(lw.dn_packed_host) + static_cast<size_t>(c) * dn_pk_per_e, all_dnp.data() + static_cast<size_t>(loc) * dn_pk_per_e, dn_pk_per_e);
-            std::memcpy(reinterpret_cast<uint8_t *>(lw.dn_scale_host) + static_cast<size_t>(c) * dn_sc_per_e, all_dns.data() + static_cast<size_t>(loc) * dn_sc_per_e, dn_sc_per_e);
+          if (keep_all_host_experts) {
+            lw.host_all_experts = true;
+            lw.gu_packed_host = out.alloc_host<uint32_t>(all_gup.size() / 4);
+            lw.gu_scale_host = out.alloc_host<bf16>(all_gus.size() / 2);
+            lw.dn_packed_host = out.alloc_host<uint32_t>(all_dnp.size() / 4);
+            lw.dn_scale_host = out.alloc_host<bf16>(all_dns.size() / 2);
+            std::memcpy(lw.gu_packed_host, all_gup.data(), all_gup.size());
+            std::memcpy(lw.gu_scale_host, all_gus.data(), all_gus.size());
+            std::memcpy(lw.dn_packed_host, all_dnp.data(), all_dnp.size());
+            std::memcpy(lw.dn_scale_host, all_dns.data(), all_dns.size());
+          } else {
+            lw.gu_packed_host = out.alloc_host<uint32_t>(static_cast<size_t>(cold_e) * gu_pk_per_e / 4);
+            lw.gu_scale_host = out.alloc_host<bf16>(static_cast<size_t>(cold_e) * gu_sc_per_e / 2);
+            lw.dn_packed_host = out.alloc_host<uint32_t>(static_cast<size_t>(cold_e) * dn_pk_per_e / 4);
+            lw.dn_scale_host = out.alloc_host<bf16>(static_cast<size_t>(cold_e) * dn_sc_per_e / 2);
+            for (int c = 0; c < cold_e; ++c) {
+              const int loc = place.slot_to_global[static_cast<size_t>(hot_e + c)] - er.begin;
+              std::memcpy(reinterpret_cast<uint8_t *>(lw.gu_packed_host) + static_cast<size_t>(c) * gu_pk_per_e, all_gup.data() + static_cast<size_t>(loc) * gu_pk_per_e, gu_pk_per_e);
+              std::memcpy(reinterpret_cast<uint8_t *>(lw.gu_scale_host) + static_cast<size_t>(c) * gu_sc_per_e, all_gus.data() + static_cast<size_t>(loc) * gu_sc_per_e, gu_sc_per_e);
+              std::memcpy(reinterpret_cast<uint8_t *>(lw.dn_packed_host) + static_cast<size_t>(c) * dn_pk_per_e, all_dnp.data() + static_cast<size_t>(loc) * dn_pk_per_e, dn_pk_per_e);
+              std::memcpy(reinterpret_cast<uint8_t *>(lw.dn_scale_host) + static_cast<size_t>(c) * dn_sc_per_e, all_dns.data() + static_cast<size_t>(loc) * dn_sc_per_e, dn_sc_per_e);
+            }
           }
         }
       }

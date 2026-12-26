@@ -400,4 +400,5 @@ target_include_directories(xenithium-test-hadamard-weight-host PRIVATE ${PROJECT
 target_include_directories(xenithium-test-hy41-sparse-reuse-host PRIVATE ${PROJECT_SOURCE_DIR}/include)
 
 xenithium_test(bcs-cold-stream-host SOURCE test_bcs_cold_stream_host.cpp LIBS xenithium_util)
+xenithium_test(hy41-dyn-cache-host SOURCE test_hy41_dyn_cache_host.cpp LIBS xenithium_hy41_cpu_moe)
 target_include_directories(xenithium-test-bcs-cold-stream-host PRIVATE /include)
