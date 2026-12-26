@@ -397,6 +397,10 @@ class StepModel {
   virtual bool spill_ephemeral() const { return false; }
   virtual uint64_t spill_model_tag() const { return static_cast<uint64_t>(vocab()); }
   virtual void spill_clear() {}
+  // Whether a slot's KV goes to the store as a record of its own (kv_spill / kv_restore) beside the snapshot record.
+  // A shared pool always needs it. A model with fixed per-slot KV that snap_spill does not write must return true too:
+  // without the KV record a reload puts the snapshot over whatever sequence the slot's KV held last.
+  virtual bool spill_kv_record() const { return kv_pool_tokens() > 0; }
   virtual uint64_t snap_spill(int slot, int id) { (void)slot, (void)id; return 0; }
   virtual uint64_t kv_spill(int slot, int64_t tokens) { (void)slot, (void)tokens; return 0; }
   virtual bool kv_restore(int slot, uint64_t key, int64_t tokens) { (void)slot, (void)key, (void)tokens; return false; }
