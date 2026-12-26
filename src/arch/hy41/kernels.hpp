@@ -409,6 +409,12 @@ void k_p2p_allreduce_i8_rmsnorm_ihc(sycl::queue &q, const P2pMailboxPtrs &p2p, i
                                     const bf16 *local_in, const bf16 *out_norm, float rms_eps,
                                     bf16 *streams, const float *hc_post,
                                     const NextIhcPreArgs *next_ihc = nullptr);
+// TP=1 single-launch 48-thread/row ESIMD fused RMSNorm + 4-stream iHC residual add + next-stage iHC pre+RMSNorm
+// (eliminates 158 launches/step + 30.3 MiB/step streams re-reads; uses L2-cached .st.ca hc_fn for rows > 1!)
+void k_tp1_rmsnorm_ihc_res_next_pre(sycl::queue &q, int rows, int H,
+                                    const bf16 *x, const bf16 *out_norm, float rms_eps,
+                                    bf16 *streams, const float *hc_post,
+                                    const NextIhcPreArgs &next_ihc);
 void k_p2p_allreduce_f32_to_bf16(sycl::queue &q, const P2pMailboxPtrs &p2p, int n_elems,
                                  const float *local_in_f32, bf16 *local_out_bf16);
 void k_p2p_broadcast_bf16(sycl::queue &q, const P2pMailboxPtrs &p2p, int n_elems,

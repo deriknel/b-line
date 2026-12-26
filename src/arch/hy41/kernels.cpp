@@ -1030,30 +1030,71 @@ void launch_hy41_route_moe_in_small(sycl::queue &q, const Hy41RouteMoeInArgs &ar
           }
 
           esimd::simd<float, kAcc> acc(0.0f);
-          for (int g = g_begin; g < g_end; ++g) {
+          int g = g_begin;
+          if constexpr (kM <= 8) {
+            for (; g + 1 < g_end; g += 2) {
+              esimd::simd<int8_t, 256> q0a, q1a, q0b, q1b;
+              q8_m1_load_blk2<CacheMode>(wp, q0a, q1a);
+              q8_m1_load_blk2<CacheMode>(wp + 512u, q0b, q1b);
+              const esimd::simd<float, 16> sca = esimd::block_load<bf16, 16>(scp);
+              const esimd::simd<float, 16> scb = esimd::block_load<bf16, 16>(scp + 16);
+              esimd::simd<bf16, kM * 16> a0a, a1a, a0b, a1b;
+#pragma unroll
+              for (int r = 0; r < kM; ++r) {
+                esimd::simd<bf16, 32> xra = esimd::block_load<bf16, 32>(x_ptrs[r]);
+                esimd::simd<bf16, 32> xrb = esimd::block_load<bf16, 32>(x_ptrs[r] + 32);
+                a0a.template select<16, 1>(r * 16) = xra.select<16, 1>(0).read();
+                a1a.template select<16, 1>(r * 16) = xra.select<16, 1>(16).read();
+                a0b.template select<16, 1>(r * 16) = xrb.select<16, 1>(0).read();
+                a1b.template select<16, 1>(r * 16) = xrb.select<16, 1>(16).read();
+                x_ptrs[r] += 64;
+              }
+              esimd::simd<float, kAcc> gsa(0.0f);
+              {
+                const esimd::simd<bf16, 256> b0 = esimd::simd<float, 256>(q0a);
+                gsa = xmx::dpas<8, kM, float, float, bf16, bf16>(gsa, b0, a0a);
+              }
+              {
+                const esimd::simd<bf16, 256> b1 = esimd::simd<float, 256>(q1a);
+                gsa = xmx::dpas<8, kM, float, float, bf16, bf16>(gsa, b1, a1a);
+              }
+              esimd::simd<float, kAcc> gsb(0.0f);
+              {
+                const esimd::simd<bf16, 256> b0 = esimd::simd<float, 256>(q0b);
+                gsb = xmx::dpas<8, kM, float, float, bf16, bf16>(gsb, b0, a0b);
+              }
+              {
+                const esimd::simd<bf16, 256> b1 = esimd::simd<float, 256>(q1b);
+                gsb = xmx::dpas<8, kM, float, float, bf16, bf16>(gsb, b1, a1b);
+              }
+#pragma unroll
+              for (int r = 0; r < kM; ++r) {
+                acc.template select<16, 1>(r * 16) +=
+                    gsa.template select<16, 1>(r * 16) * sca +
+                    gsb.template select<16, 1>(r * 16) * scb;
+              }
+              wp += 1024u;
+              scp += 32u;
+            }
+          }
+          for (; g < g_end; ++g) {
             esimd::simd<bf16, kM * 16> a0, a1;
 #pragma unroll
             for (int r = 0; r < kM; ++r) {
-              a0.template select<16, 1>(r * 16) = esimd::block_load<bf16, 16>(x_ptrs[r]);
-              a1.template select<16, 1>(r * 16) = esimd::block_load<bf16, 16>(x_ptrs[r] + 16);
+              esimd::simd<bf16, 32> xr = esimd::block_load<bf16, 32>(x_ptrs[r]);
+              a0.template select<16, 1>(r * 16) = xr.select<16, 1>(0).read();
+              a1.template select<16, 1>(r * 16) = xr.select<16, 1>(16).read();
               x_ptrs[r] += 32;
             }
-
+            esimd::simd<int8_t, 256> q0, q1;
+            q8_m1_load_blk2<CacheMode>(wp, q0, q1);
             esimd::simd<float, kAcc> gsum(0.0f);
             {
-              esimd::simd<int8_t, 256> q0;
-              if constexpr (CacheMode == 2) q0 = esimd::block_load<int8_t, 256>(wp, kStreamStUc);
-              else if constexpr (CacheMode == 1) q0 = esimd::block_load<int8_t, 256>(wp, kPastL2);
-              else q0 = esimd::block_load<int8_t, 256>(wp);
-              esimd::simd<bf16, 256> b0 = esimd::simd<float, 256>(q0);
+              const esimd::simd<bf16, 256> b0 = esimd::simd<float, 256>(q0);
               gsum = xmx::dpas<8, kM, float, float, bf16, bf16>(gsum, b0, a0);
             }
             {
-              esimd::simd<int8_t, 256> q1;
-              if constexpr (CacheMode == 2) q1 = esimd::block_load<int8_t, 256>(wp + 256, kStreamStUc);
-              else if constexpr (CacheMode == 1) q1 = esimd::block_load<int8_t, 256>(wp + 256, kPastL2);
-              else q1 = esimd::block_load<int8_t, 256>(wp + 256);
-              esimd::simd<bf16, 256> b1 = esimd::simd<float, 256>(q1);
+              const esimd::simd<bf16, 256> b1 = esimd::simd<float, 256>(q1);
               gsum = xmx::dpas<8, kM, float, float, bf16, bf16>(gsum, b1, a1);
             }
             const esimd::simd<float, 16> sc = esimd::block_load<bf16, 16>(scp);
@@ -1391,15 +1432,26 @@ struct Hy41IhcPreNormArgs {
 };
 static_assert(sizeof(Hy41IhcPrePartArgs) <= 64, "compact iHC part payload");
 static_assert(sizeof(Hy41IhcPreNormArgs) <= 96, "compact iHC norm payload");
-template <bool ST_UC>
+template <int CacheMode>
 class Hy41IhcPrePartEsimdK;
 class Hy41IhcPreNormEsimdK;
+class Hy41RmsNormIhcRes48K;
 
-template <bool ST_UC>
+struct Hy41RmsNormIhcResArgs {
+  const bf16 *x;
+  const bf16 *weight;
+  bf16 *streams;
+  const float *post;
+  float eps;
+  int rows;
+};
+static_assert(sizeof(Hy41RmsNormIhcResArgs) <= 64, "compact RMSNorm+iHC res ESIMD payload");
+
+template <int CacheMode>
 static void launch_ihc_pre_part_esimd(sycl::queue &q, const Hy41IhcPrePartArgs &pa) {
   constexpr int kParts = 32;
   q.submit([&](sycl::handler &h) {
-    h.parallel_for<Hy41IhcPrePartEsimdK<ST_UC>>(
+    h.parallel_for<Hy41IhcPrePartEsimdK<CacheMode>>(
         sycl::nd_range<1>(static_cast<size_t>(pa.rows) * kParts, 1),
         [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
           const int wg = static_cast<int>(it.get_group(0));
@@ -1411,8 +1463,7 @@ static void launch_ihc_pre_part_esimd(sycl::queue &q, const Hy41IhcPrePartArgs &
           esimd::simd<float, 32> s_d0(0.0f), s_d1(0.0f), s_d2(0.0f), s_d3(0.0f);
           esimd::simd<float, 32> s_d4(0.0f), s_d5(0.0f), s_d6(0.0f), s_d7(0.0f);
           auto ld_fn = [&](size_t off) SYCL_ESIMD_FUNCTION -> esimd::simd<float, 32> {
-            if constexpr (ST_UC) return esimd::block_load<float, 32>(pa.fn + off, kStreamStUc);
-            else return esimd::block_load<float, 32>(pa.fn + off, kPastL2);
+            return pf_block_load<float, 32, CacheMode>(pa.fn + off);
           };
           for (int c = 0; c < 384; c += 32) {
             const esimd::simd<float, 32> v = esimd::block_load<bf16, 32>(sr + c);
@@ -1451,8 +1502,10 @@ void k_ihc_pre_rmsnorm(sycl::queue &q, int rows, int H,
   // 32-WG Coalesced ESIMD Split-K iHC Pre+RMSNorm (rows <= 8, H == 3072, D == 12288):
   if (use_ihc_esimd && part_scratch != nullptr && rows <= 8 && H == 3072) {
     const Hy41IhcPrePartArgs pa{streams, fn, part_scratch, rows};
-    if (hy41_use_st_uc()) launch_ihc_pre_part_esimd<true>(q, pa);
-    else launch_ihc_pre_part_esimd<false>(q, pa);
+    const int cm = hy41_pf_cache_mode(q, true, rows > 1);
+    if (cm == 3) launch_ihc_pre_part_esimd<3>(q, pa);
+    else if (cm == 2) launch_ihc_pre_part_esimd<2>(q, pa);
+    else launch_ihc_pre_part_esimd<0>(q, pa);
     const Hy41IhcPreNormArgs na{streams, part_scratch, base, scale, norm_w, out_post, out_norm,
                                 hc_magnitude, hc_eps, rms_eps, rows};
     q.submit([&](sycl::handler &h) {
@@ -1632,6 +1685,51 @@ void k_rmsnorm_ihc_residual_add(sycl::queue &q, int rows, int H,
                                 const bf16 *x, const bf16 *weight, float eps,
                                 bf16 *streams, const float *post) {
   if (rows <= 0 || H <= 0) return;
+  static const bool use_ihc_esimd = env_flag_on("XEN_HY41_IHC_ESIMD", true);
+  if (use_ihc_esimd && H == 3072) {
+    const Hy41RmsNormIhcResArgs a{x, weight, streams, post, eps, rows};
+    q.submit([&](sycl::handler &h) {
+      h.parallel_for<Hy41RmsNormIhcRes48K>(
+          sycl::nd_range<1>(static_cast<size_t>(rows) * 48u, 48u),
+          [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+            esimd::slm_init<256u>();
+            const int r = static_cast<int>(it.get_group(0));
+            const int tid = static_cast<int>(it.get_local_id(0));  // 0..47
+            const size_t col0 = static_cast<size_t>(tid) * 64u;
+            const bf16 *xr = a.x + static_cast<size_t>(r) * 3072u + col0;
+            esimd::simd<float, 32> y0 = esimd::block_load<bf16, 32>(xr);
+            esimd::simd<float, 32> y1 = esimd::block_load<bf16, 32>(xr + 32u);
+            esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(static_cast<uint32_t>(tid * 4)),
+                                         esimd::simd<float, 1>(esimd_hsum32_top(y0 * y0 + y1 * y1)));
+            if (tid == 0) esimd::slm_block_store<float, 16>(192u, esimd::simd<float, 16>(0.0f));
+            esimd::barrier();
+            const float tot_ss = esimd_hsum32_top(esimd::slm_block_load<float, 32>(0u) +
+                                                  esimd::slm_block_load<float, 32>(128u));
+            const float inv = 1.0f / esimd::sqrt(esimd::simd<float, 1>(tot_ss / 3072.0f + a.eps))[0];
+            if (a.weight) {
+              y0 *= inv * esimd::simd<float, 32>(esimd::block_load<bf16, 32>(a.weight + col0));
+              y1 *= inv * esimd::simd<float, 32>(esimd::block_load<bf16, 32>(a.weight + col0 + 32u));
+            } else {
+              y0 *= inv;
+              y1 *= inv;
+            }
+            const esimd::simd<float, 32> yn0 = esimd::simd<bf16, 32>(y0);
+            const esimd::simd<float, 32> yn1 = esimd::simd<bf16, 32>(y1);
+            const esimd::simd<float, 4> pv = esimd::block_load<float, 4>(a.post + static_cast<size_t>(r) * 4u);
+            bf16 *sr_base = a.streams + static_cast<size_t>(r) * 4u * 3072u + col0;
+#pragma unroll
+            for (int hc = 0; hc < 4; ++hc) {
+              const float ph = static_cast<float>(pv[hc]);
+              bf16 *sr = sr_base + static_cast<size_t>(hc) * 3072u;
+              const esimd::simd<float, 32> s0 = esimd::block_load<bf16, 32>(sr);
+              const esimd::simd<float, 32> s1 = esimd::block_load<bf16, 32>(sr + 32u);
+              esimd::block_store<bf16, 32>(sr, esimd::simd<bf16, 32>(ph * yn0 + s0));
+              esimd::block_store<bf16, 32>(sr + 32u, esimd::simd<bf16, 32>(ph * yn1 + s1));
+            }
+          });
+    });
+    return;
+  }
   constexpr int kWg = 256;
   constexpr int kSg = 16;
   constexpr int kNSg = kWg / kSg;  // 16
@@ -1881,16 +1979,16 @@ struct Hy41EngramIhcArgs {
 };
 static_assert(sizeof(Hy41EngramIhcArgs) <= 160, "compact Engram+iHC ESIMD payload");
 
-template <bool ST_UC>
+template <int CacheMode>
 class Hy41EngramGateAddIhcK;
 
 // 48-thread/row ESIMD fused Engram gate+add + next-attn iHC pre+RMSNorm (-8 launches/tok!).
-// Keeps all 4 updated streams in 8 GRFs (ZERO streams re-read!) & streams 384 KiB hc_fn via .st.uc!
-template <bool ST_UC>
+// Keeps all 4 updated streams in 8 GRFs (ZERO streams re-read!) & uses .st.ca L2-cached hc_fn when rows > 1!
+template <int CacheMode>
 static void launch_engram_gate_add_ihc(sycl::queue &q, const Hy41EngramIhcArgs &a) {
   constexpr int kT = 48;  // 48 x 64 = 3072 (2 x 32-elem coalesced vectors/thread, 75% of 1 Xe-core)
   q.submit([&](sycl::handler &h) {
-    h.parallel_for<Hy41EngramGateAddIhcK<ST_UC>>(
+    h.parallel_for<Hy41EngramGateAddIhcK<CacheMode>>(
         sycl::nd_range<1>(static_cast<size_t>(a.rows) * kT, kT),
         [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
           // SLM: [0..2303] = 9 x 64 floats stats; [2304..2339] = 9 reduced floats; [2352..2367] = 4 floats gates/npre
@@ -2002,8 +2100,7 @@ static void launch_engram_gate_add_ihc(sycl::queue &q, const Hy41EngramIhcArgs &
             const esimd::simd<float, 32> vf = ob;
             ns_ss += vf * vf;
             auto lfn = [&](size_t row_off) SYCL_ESIMD_FUNCTION -> esimd::simd<float, 32> {
-              if constexpr (ST_UC) return esimd::block_load<float, 32>(a.hc_fn + row_off + off_d, kStreamStUc);
-              else return esimd::block_load<float, 32>(a.hc_fn + row_off + off_d, kPastL2);
+              return pf_block_load<float, 32, CacheMode>(a.hc_fn + row_off + off_d);
             };
             nd0 += vf * lfn(0u * 12288u);
             nd1 += vf * lfn(1u * 12288u);
@@ -2112,8 +2209,10 @@ void k_engram_gate_add_ihc(sycl::queue &q, int rows, int H,
   }
   const Hy41EngramIhcArgs a{streams, eng_kv_out, norm_key, norm_query, unified_pre_gamma, per_hc_scales, ple_mask,
                             hc_fn, hc_base, hc_scale, norm_w, out_post, out_norm, hc_magnitude, hc_eps, rms_eps, rows};
-  if (hy41_use_st_uc()) launch_engram_gate_add_ihc<true>(q, a);
-  else launch_engram_gate_add_ihc<false>(q, a);
+  const int cm = hy41_pf_cache_mode(q, true, rows > 1);
+  if (cm == 3) launch_engram_gate_add_ihc<3>(q, a);
+  else if (cm == 2) launch_engram_gate_add_ihc<2>(q, a);
+  else launch_engram_gate_add_ihc<0>(q, a);
 }
 
 // ---------------------------------------------------------------------------
@@ -7885,8 +7984,28 @@ void k_split_moe_in_silu_bf16(sycl::queue &q, int rows, int moe_hidden, int si,
                               const bf16 *src, bf16 *lat_out, bf16 *shared_act_out,
                               int shared_out_stride, int shared_out_offset) {
   const int stride = moe_hidden + 2 * si;
-  const int out_cols = moe_hidden + si;
   const int s_stride = (shared_out_stride > 0) ? shared_out_stride : si;
+  if (lat_out == nullptr) {
+    const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(si);
+    if (total == 0 || shared_act_out == nullptr) return;
+    constexpr size_t kWg = 256;
+    const size_t grid = ((total + kWg - 1) / kWg) * kWg;
+    q.submit([&](sycl::handler &h) {
+      h.parallel_for(sycl::nd_range<1>(sycl::range<1>(grid), sycl::range<1>(kWg)), [=](sycl::nd_item<1> it) {
+        const size_t idx = it.get_global_id(0);
+        if (idx >= total) return;
+        const int sc = static_cast<int>(idx % static_cast<size_t>(si));
+        const int r = static_cast<int>(idx / static_cast<size_t>(si));
+        const bf16 *row = src + static_cast<size_t>(r) * static_cast<size_t>(stride);
+        const float g = static_cast<float>(row[moe_hidden + sc]);
+        const float u = static_cast<float>(row[moe_hidden + si + sc]);
+        shared_act_out[static_cast<size_t>(r) * static_cast<size_t>(s_stride) + static_cast<size_t>(shared_out_offset + sc)] =
+            bf16(d_silu(g) * u);
+      });
+    });
+    return;
+  }
+  const int out_cols = moe_hidden + si;
   const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(out_cols);
   if (total == 0) return;
   constexpr size_t kWg = 256;
@@ -9362,11 +9481,32 @@ void k_p2p_allreduce_i8(sycl::queue &q, const P2pMailboxPtrs &p2p, int n_elems,
 }
 
 namespace {
-template <bool ST_UC>
+template <int CacheMode>
 struct Hy41P2pArNormIhcK {};
 
 template <bool ST_UC>
 struct Hy41P2pArNormIhc48K {};
+
+template <int CacheMode>
+struct Hy41Tp1ResNextIhc48K {};
+
+struct Hy41Tp1ResNextIhcArgs {
+  const bf16 *x;
+  const bf16 *out_norm;
+  bf16 *streams;
+  const float *hc_post;
+  const float *next_fn;
+  const float *next_base;
+  const float *next_scale;
+  const bf16 *next_norm_w;
+  float *next_out_post;
+  bf16 *next_h_norm;
+  float rms_eps;
+  float hc_magnitude;
+  float hc_eps;
+  int rows;
+};
+static_assert(sizeof(Hy41Tp1ResNextIhcArgs) <= 128, "compact TP=1 fused res+next_ihc ESIMD payload");
 struct P2pArNormIhcArgs {
   uint32_t *mb[4];
   uint32_t *err_flag;
@@ -9429,10 +9569,10 @@ void k_p2p_allreduce_i8_rmsnorm_ihc(sycl::queue &q, const P2pMailboxPtrs &p2p, i
       rows, p2p.rank, p2p.tp,
       static_cast<uint32_t>(p2p.parity) * static_cast<uint32_t>(p2p.tp) * p2p.slot_words,
       p2p.slot_words};
-  auto launch_24t = [&](auto st_tag) {
-    constexpr bool ST_UC = decltype(st_tag)::value;
+  auto launch_24t = [&](auto cm_tag) {
+    constexpr int CacheMode = decltype(cm_tag)::value;
   q.submit([&](sycl::handler &h) {
-    h.parallel_for<Hy41P2pArNormIhcK<ST_UC>>(
+    h.parallel_for<Hy41P2pArNormIhcK<CacheMode>>(
         sycl::nd_range<1>(sycl::range<1>(static_cast<size_t>(rows) * kChunksPerRow), sycl::range<1>(kChunksPerRow)),
         [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
           // SLM: 9 stats x 32 floats (1,152 B) + 4 floats next_pre (16 B) = 1,168 B!
@@ -9574,8 +9714,7 @@ void k_p2p_allreduce_i8_rmsnorm_ihc(sycl::queue &q, const P2pMailboxPtrs &p2p, i
                 const esimd::simd<float, 32> vf = ob;
                 ns_ss += vf * vf;
                 auto lfn = [&](size_t row_off) SYCL_ESIMD_FUNCTION -> esimd::simd<float, 32> {
-                  if constexpr (ST_UC) return esimd::block_load<float, 32>(a.next_fn + row_off + off_d, kStreamStUc);
-                  else return esimd::block_load<float, 32>(a.next_fn + row_off + off_d, kPastL2);
+                  return pf_block_load<float, 32, CacheMode>(a.next_fn + row_off + off_d);
                 };
                 nd0 += vf * lfn(0u * 12288u);
                 nd1 += vf * lfn(1u * 12288u);
@@ -9894,9 +10033,186 @@ void k_p2p_allreduce_i8_rmsnorm_ihc(sycl::queue &q, const P2pMailboxPtrs &p2p, i
     if (hy41_use_st_uc()) launch_48t(std::true_type{});
     else launch_48t(std::false_type{});
   } else {
-    if (hy41_use_st_uc()) launch_24t(std::true_type{});
-    else launch_24t(std::false_type{});
+    const int cm = hy41_pf_cache_mode(q, true, rows > 1);
+    if (cm == 3) launch_24t(std::integral_constant<int, 3>{});
+    else if (cm == 2) launch_24t(std::integral_constant<int, 2>{});
+    else launch_24t(std::integral_constant<int, 0>{});
   }
+}
+
+template <int CacheMode>
+static void launch_tp1_rmsnorm_ihc_res_next_pre(sycl::queue &q, const Hy41Tp1ResNextIhcArgs &a) {
+  constexpr int kT = 48;  // 48 x 64 = 3072 (2 x 32-elem coalesced vectors/thread, 0 streams re-read!)
+  q.submit([&](sycl::handler &h) {
+    h.parallel_for<Hy41Tp1ResNextIhc48K<CacheMode>>(
+        sycl::nd_range<1>(static_cast<size_t>(a.rows) * kT, kT),
+        [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+          // SLM: [0..2303] = 9 x 64 floats stats; [2304..2339] = 9 reduced floats; [2352..2367] = 4 floats npre
+          esimd::slm_init<2432u>();
+          const int r = static_cast<int>(it.get_group(0));
+          const int tid = static_cast<int>(it.get_local_id(0));  // 0..47
+          const size_t col0 = static_cast<size_t>(tid) * 64u;
+
+          // Phase 1: RMSNorm of x[r, 0..3071]
+          const bf16 *xr = a.x + static_cast<size_t>(r) * 3072u + col0;
+          esimd::simd<float, 32> y0 = esimd::block_load<bf16, 32>(xr);
+          esimd::simd<float, 32> y1 = esimd::block_load<bf16, 32>(xr + 32u);
+          esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(static_cast<uint32_t>(tid * 4)),
+                                       esimd::simd<float, 1>(esimd_hsum32_top(y0 * y0 + y1 * y1)));
+          if (tid == 0) esimd::slm_block_store<float, 16>(192u, esimd::simd<float, 16>(0.0f));
+          esimd::barrier();
+          const float tot_ss = esimd_hsum32_top(esimd::slm_block_load<float, 32>(0u) +
+                                                esimd::slm_block_load<float, 32>(128u));
+          const float inv = 1.0f / esimd::sqrt(esimd::simd<float, 1>(tot_ss / 3072.0f + a.rms_eps))[0];
+          if (a.out_norm) {
+            y0 *= inv * esimd::simd<float, 32>(esimd::block_load<bf16, 32>(a.out_norm + col0));
+            y1 *= inv * esimd::simd<float, 32>(esimd::block_load<bf16, 32>(a.out_norm + col0 + 32u));
+          } else {
+            y0 *= inv;
+            y1 *= inv;
+          }
+          const esimd::simd<float, 32> yn0 = esimd::simd<bf16, 32>(y0);
+          const esimd::simd<float, 32> yn1 = esimd::simd<bf16, 32>(y1);
+
+          // Phase 2: 4-stream iHC residual add + register-resident next_fn projection (ZERO streams re-read!)
+          // Note: all 48 threads read hc_post BEFORE Phase 3 barriers, so next_out_post == hc_post aliasing is race-free.
+          const esimd::simd<float, 4> pv = esimd::block_load<float, 4>(a.hc_post + static_cast<size_t>(r) * 4u);
+          bf16 *sr_base = a.streams + static_cast<size_t>(r) * 4u * 3072u + col0;
+          esimd::simd<bf16, 32> o0_hc[4], o1_hc[4];
+          esimd::simd<float, 32> ns_ss(0.0f);
+          esimd::simd<float, 32> nd0(0.0f), nd1(0.0f), nd2(0.0f), nd3(0.0f);
+          esimd::simd<float, 32> nd4(0.0f), nd5(0.0f), nd6(0.0f), nd7(0.0f);
+#pragma unroll
+          for (int hc = 0; hc < 4; ++hc) {
+            const float ph = static_cast<float>(pv[hc]);
+            bf16 *sr = sr_base + static_cast<size_t>(hc) * 3072u;
+            const esimd::simd<float, 32> s0 = esimd::block_load<bf16, 32>(sr);
+            const esimd::simd<float, 32> s1 = esimd::block_load<bf16, 32>(sr + 32u);
+            const esimd::simd<bf16, 32> o0 = ph * yn0 + s0;
+            const esimd::simd<bf16, 32> o1 = ph * yn1 + s1;
+            esimd::block_store<bf16, 32>(sr, o0);
+            esimd::block_store<bf16, 32>(sr + 32u, o1);
+            o0_hc[hc] = o0;
+            o1_hc[hc] = o1;
+            auto acc_blk = [&](const esimd::simd<bf16, 32> &ob, size_t off_d) SYCL_ESIMD_FUNCTION {
+              const esimd::simd<float, 32> vf = ob;
+              ns_ss += vf * vf;
+              auto lfn = [&](size_t row_off) SYCL_ESIMD_FUNCTION -> esimd::simd<float, 32> {
+                return pf_block_load<float, 32, CacheMode>(a.next_fn + row_off + off_d);
+              };
+              nd0 += vf * lfn(0u * 12288u);
+              nd1 += vf * lfn(1u * 12288u);
+              nd2 += vf * lfn(2u * 12288u);
+              nd3 += vf * lfn(3u * 12288u);
+              nd4 += vf * lfn(4u * 12288u);
+              nd5 += vf * lfn(5u * 12288u);
+              nd6 += vf * lfn(6u * 12288u);
+              nd7 += vf * lfn(7u * 12288u);
+            };
+            const size_t base_d = static_cast<size_t>(hc) * 3072u + col0;
+            acc_blk(o0, base_d);
+            acc_blk(o1, base_d + 32u);
+          }
+
+          // Phase 3: Reduce 9 stats across 48 threads -> npre/npost -> mix register-resident streams -> RMSNorm!
+          esimd::barrier();
+          auto put_stat = [&](int st, float val) SYCL_ESIMD_FUNCTION {
+            esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(static_cast<uint32_t>((st * 64 + tid) * 4)),
+                                         esimd::simd<float, 1>(val));
+          };
+          put_stat(0, esimd_hsum32_top(ns_ss));
+          put_stat(1, esimd_hsum32_top(nd0));
+          put_stat(2, esimd_hsum32_top(nd1));
+          put_stat(3, esimd_hsum32_top(nd2));
+          put_stat(4, esimd_hsum32_top(nd3));
+          put_stat(5, esimd_hsum32_top(nd4));
+          put_stat(6, esimd_hsum32_top(nd5));
+          put_stat(7, esimd_hsum32_top(nd6));
+          put_stat(8, esimd_hsum32_top(nd7));
+          if (tid < 9) {
+            esimd::slm_block_store<float, 16>(static_cast<uint32_t>((tid * 64 + 48) * 4), esimd::simd<float, 16>(0.0f));
+          }
+          esimd::barrier();
+          if (tid < 9) {
+            const float tot = esimd_hsum32_top(esimd::slm_block_load<float, 32>(static_cast<uint32_t>(tid * 256u)) +
+                                               esimd::slm_block_load<float, 32>(static_cast<uint32_t>(tid * 256u + 128u)));
+            const uint32_t dst_off = (tid == 0) ? 2304u : static_cast<uint32_t>(2320u + (tid - 1) * 4);
+            esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(dst_off), esimd::simd<float, 1>(tot));
+          }
+          esimd::barrier();
+          if (tid == 0) {
+            const float ss_d = esimd::slm_block_load<float, 4>(2304u)[0];
+            const esimd::simd<float, 8> d_all = esimd::slm_block_load<float, 8>(2320u);
+            const float inv_d = 1.0f / esimd::sqrt(esimd::simd<float, 1>(ss_d / 12288.0f + a.rms_eps))[0];
+            const float sc0 = a.next_scale[0];
+            const float sc1 = a.next_scale[1];
+            esimd::simd<float, 4> npre, npost;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+              const float x = static_cast<float>(d_all[k]) * inv_d * sc0 + a.next_base[k];
+              npre[k] = 1.0f / (1.0f + esimd::exp(esimd::simd<float, 1>(-x))[0]) + a.hc_eps;
+            }
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+              const float x = static_cast<float>(d_all[k + 4]) * inv_d * sc1 + a.next_base[k + 4];
+              npost[k] = a.hc_magnitude / (1.0f + esimd::exp(esimd::simd<float, 1>(-x))[0]) + a.hc_eps;
+            }
+            esimd::slm_block_store<float, 4>(2352u, npre);
+            esimd::block_store<float, 4>(a.next_out_post + static_cast<size_t>(r) * 4u, npost);
+          }
+          esimd::barrier();
+          const esimd::simd<float, 4> npre = esimd::slm_block_load<float, 4>(2352u);
+          const float p0 = npre[0], p1 = npre[1], p2 = npre[2], p3 = npre[3];
+          esimd::simd<float, 32> v0 = esimd::simd<bf16, 32>(
+              p0 * esimd::simd<float, 32>(o0_hc[0]) + p1 * esimd::simd<float, 32>(o0_hc[1]) +
+              p2 * esimd::simd<float, 32>(o0_hc[2]) + p3 * esimd::simd<float, 32>(o0_hc[3]));
+          esimd::simd<float, 32> v1 = esimd::simd<bf16, 32>(
+              p0 * esimd::simd<float, 32>(o1_hc[0]) + p1 * esimd::simd<float, 32>(o1_hc[1]) +
+              p2 * esimd::simd<float, 32>(o1_hc[2]) + p3 * esimd::simd<float, 32>(o1_hc[3]));
+          esimd::slm_scatter<float, 1>(esimd::simd<uint32_t, 1>(static_cast<uint32_t>(tid * 4)),
+                                       esimd::simd<float, 1>(esimd_hsum32_top(v0 * v0 + v1 * v1)));
+          if (tid == 0) esimd::slm_block_store<float, 16>(192u, esimd::simd<float, 16>(0.0f));
+          esimd::barrier();
+          const float nh_tot = esimd_hsum32_top(esimd::slm_block_load<float, 32>(0u) +
+                                                esimd::slm_block_load<float, 32>(128u));
+          const float inv_nh = 1.0f / esimd::sqrt(esimd::simd<float, 1>(nh_tot / 3072.0f + a.rms_eps))[0];
+          bf16 *on = a.next_h_norm + static_cast<size_t>(r) * 3072u + col0;
+          if (a.next_norm_w) {
+            v0 *= inv_nh * esimd::simd<float, 32>(esimd::block_load<bf16, 32>(a.next_norm_w + col0));
+            v1 *= inv_nh * esimd::simd<float, 32>(esimd::block_load<bf16, 32>(a.next_norm_w + col0 + 32u));
+          } else {
+            v0 *= inv_nh;
+            v1 *= inv_nh;
+          }
+          esimd::block_store<bf16, 32>(on, esimd::simd<bf16, 32>(v0));
+          esimd::block_store<bf16, 32>(on + 32u, esimd::simd<bf16, 32>(v1));
+        });
+  });
+}
+
+void k_tp1_rmsnorm_ihc_res_next_pre(sycl::queue &q, int rows, int H,
+                                    const bf16 *x, const bf16 *out_norm, float rms_eps,
+                                    bf16 *streams, const float *hc_post,
+                                    const NextIhcPreArgs &next_ihc) {
+  if (rows <= 0 || H <= 0) return;
+  if (H != 3072 || rows > 16 || next_ihc.fn == nullptr) {
+    k_rmsnorm_ihc_residual_add(q, rows, H, x, out_norm, rms_eps, streams, hc_post);
+    if (next_ihc.fn != nullptr) {
+      k_ihc_pre_rmsnorm(q, rows, H, streams, next_ihc.fn, next_ihc.base, next_ihc.scale,
+                        next_ihc.hc_magnitude, next_ihc.hc_eps, rms_eps, next_ihc.norm_w,
+                        next_ihc.out_post, next_ihc.out_norm, nullptr);
+    }
+    return;
+  }
+  const Hy41Tp1ResNextIhcArgs a{
+      x, out_norm, streams, hc_post,
+      next_ihc.fn, next_ihc.base, next_ihc.scale, next_ihc.norm_w,
+      next_ihc.out_post, next_ihc.out_norm,
+      rms_eps, next_ihc.hc_magnitude, next_ihc.hc_eps, rows};
+  const int cm = hy41_pf_cache_mode(q, true, rows > 1);
+  if (cm == 3) launch_tp1_rmsnorm_ihc_res_next_pre<3>(q, a);
+  else if (cm == 2) launch_tp1_rmsnorm_ihc_res_next_pre<2>(q, a);
+  else launch_tp1_rmsnorm_ihc_res_next_pre<0>(q, a);
 }
 
 void k_p2p_allreduce_f32_to_bf16(sycl::queue &q, const P2pMailboxPtrs &p2p, int n_elems,

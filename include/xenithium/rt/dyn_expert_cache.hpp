@@ -40,6 +40,7 @@ struct DynCacheConfig {
   int min_idle_age = 16;        // anti-thrash: never evict a slot touched within the last min_idle_age steps
   int lfu_age_period = 128;     // W-TinyLFU halving period (steps) so new domains cleanly overtake stale ones
   bool use_tinylfu = true;      // require candidate cold_miss_hits > victim slot_hits (eliminates thrashing!)
+  bool token_weighted_cold = true;  // count cold misses by routed token count (+nt) symmetric with slot_hits_ (+nt)
   int prefill_max_promote = 4;  // max prompt-hot cold hubs seeded per layer in overlapped Wave 0 (prompt >= 64 tok, nt >= 4)
 };
 
@@ -155,7 +156,9 @@ class LayerDynamicExpertCache {
         step_hits += static_cast<uint64_t>(nt);
       } else {
         step_misses += static_cast<uint64_t>(nt);
-        const uint32_t mc = ++cold_miss_hits_[static_cast<size_t>(e)];
+        const uint32_t inc = cfg.token_weighted_cold ? static_cast<uint32_t>(nt) : 1u;
+        const uint32_t mc = std::min<uint32_t>(cold_miss_hits_[static_cast<size_t>(e)] + inc, 65535u);
+        cold_miss_hits_[static_cast<size_t>(e)] = mc;
         if (static_cast<int>(mc) >= thresh) {
           cands_tmp_.push_back(MissCand{nt, mc, e});
         }

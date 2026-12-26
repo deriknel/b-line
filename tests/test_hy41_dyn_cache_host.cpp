@@ -601,6 +601,59 @@ int test_prefill_seed_warm_start() {
   return 0;
 }
 
+// Test 7: Symmetric token-weighted cold admission (+nt matching slot_hits_ += nt) + legacy +1 mode + max_promote=4.
+int test_token_weighted_cold_symmetric_admission() {
+  const int E = 64, H = 24;
+  std::vector<int> l2s_tw(E, -1), l2s_leg(E, -1);
+  for (int i = 0; i < H; ++i) { l2s_tw[i] = i; l2s_leg[i] = i; }
+
+  LayerDynamicExpertCache c_tw, c_leg;
+  c_tw.init(E, H, l2s_tw.data());
+  c_leg.init(E, H, l2s_leg.data());
+
+  DynCacheConfig cfg_tw, cfg_leg;
+  cfg_tw.promote_thresh = 2;
+  cfg_tw.max_promote_per_step = 4;
+  cfg_tw.token_weighted_cold = true;
+  cfg_leg = cfg_tw;
+  cfg_leg.token_weighted_cold = false;
+
+  std::vector<ExpertPromotionOp> ops_tw, ops_leg;
+  uint64_t sh = 0, sm = 0;
+
+  // One-hit wonder (nt=1) must still be rejected under BOTH modes (1 < thresh=2)!
+  int32_t e_one[] = {40};
+  int32_t n_one[] = {1};
+  c_tw.plan_step(l2s_tw.data(), e_one, n_one, 1, cfg_tw, ops_tw, sh, sm);
+  c_leg.plan_step(l2s_leg.data(), e_one, n_one, 1, cfg_leg, ops_leg, sh, sm);
+  CHECK(ops_tw.empty());
+  CHECK(ops_leg.empty());
+
+  // Burst cold experts in a single ZE-8 step (nt=3, 2, 4, 2 -> 4 repeated cold hubs in one step!):
+  // token_weighted_cold=true promotes all 4 immediately (max_promote_per_step=4); legacy +1 promotes 0!
+  int32_t e_burst[] = {41, 42, 43, 44};
+  int32_t n_burst[] = {3, 2, 4, 2};
+  c_tw.plan_step(l2s_tw.data(), e_burst, n_burst, 4, cfg_tw, ops_tw, sh, sm);
+  c_leg.plan_step(l2s_leg.data(), e_burst, n_burst, 4, cfg_leg, ops_leg, sh, sm);
+  CHECK(ops_tw.size() == 4);
+  CHECK(ops_tw[0].loc_e == 43);  // highest nt (4) promoted first
+  CHECK(ops_leg.empty());
+  c_tw.commit_step(l2s_tw.data(), ops_tw);
+  CHECK(c_tw.verify_invariants(l2s_tw.data()));
+  for (int e : e_burst) CHECK(l2s_tw[e] >= 0 && l2s_tw[e] < H);
+
+  // Verify 65535 saturation guard under huge nt does not overflow uint32/uint16 logic.
+  int32_t e_sat[] = {50};
+  int32_t n_sat[] = {70000};
+  c_tw.plan_step(l2s_tw.data(), e_sat, n_sat, 1, cfg_tw, ops_tw, sh, sm);
+  CHECK(ops_tw.size() == 1 && ops_tw[0].loc_e == 50);
+  c_tw.commit_step(l2s_tw.data(), ops_tw);
+  CHECK(c_tw.verify_invariants(l2s_tw.data()));
+
+  std::printf("[PASS] test_token_weighted_cold_symmetric_admission (1-hit rejected, ZE-8 burst=4 promoted, legacy=0)\n");
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -610,6 +663,7 @@ int main() {
   if (test_bit_exact_moe_parity_across_swaps() != 0) return 1;
   if (test_all_6_formats_and_h128_swaps() != 0) return 1;
   if (test_prefill_seed_warm_start() != 0) return 1;
+  if (test_token_weighted_cold_symmetric_admission() != 0) return 1;
   std::printf("hy41_dyn_cache_host: ALL CHECKS PASS\n");
   return 0;
 }

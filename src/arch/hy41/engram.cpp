@@ -144,7 +144,11 @@ class EngramWorkerPool {
 };
 
 EngramWorkerPool &shared_engram_pool() {
-  static EngramWorkerPool pool(16);
+  static EngramWorkerPool pool([]() {
+    const unsigned hc = std::thread::hardware_concurrency();
+    const int n = (hc >= 64u) ? 32 : 16;
+    return n;
+  }());
   return pool;
 }
 
@@ -735,7 +739,7 @@ void EngramStore::lookup_slots_bf16(int slot_begin, int slot_end, int rows, cons
   }
   const int total = n_slots * per_slot;
   const bool is_mmap = (backend_ == EngramBackend::mmap);
-  if (is_mmap && total < 32) {
+  if (is_mmap && total < 4) {
     for (int s = 0; s < n_slots; ++s) {
       layers_[static_cast<size_t>(slot_begin + s)].lookup_row_range_bf16(
           all_flat.data() + static_cast<size_t>(s) * static_cast<size_t>(per_slot),
@@ -744,7 +748,9 @@ void EngramStore::lookup_slots_bf16(int slot_begin, int slot_end, int rows, cons
     return;
   }
   auto &pool = shared_engram_pool();
-  const int n_chunks = std::max(1, std::min(pool.size() + 1, is_mmap ? ((total + 15) / 16) : total));
+  // Keep high NVMe queue depth on cold 4KB page faults (M=1 L1 total=16 -> 16-way parallel; M=8 L1 total=128 -> 32-way!)
+  const int mmap_chunks = (total <= 32) ? total : ((total + 3) / 4);
+  const int n_chunks = std::max(1, std::min(pool.size() + 1, is_mmap ? mmap_chunks : total));
   pool.run_parallel(n_chunks, [&](int t) {
     const int g0 = (total * t) / n_chunks;
     const int g1 = (total * (t + 1)) / n_chunks;

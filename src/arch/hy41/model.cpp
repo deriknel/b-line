@@ -572,6 +572,7 @@ struct Model::Impl {
   bool use_cold_fastpath = true;
   bool use_cold_direct_add = true;
   bool use_ar_fuse_next = true;
+  bool use_tp1_fuse_next = true;
   bool use_fuse_mla_merge = true;
   bool use_dec_attn_xmx = true;
   bool use_fuse_qb_kv_idx = true;
@@ -588,7 +589,7 @@ struct Model::Impl {
   bool bulk_bcs_on_ = false;
   bool pf_pcie_stream_opt = false;
   bool pf_pcie_stream_active = false;
-  int pf_stream_min_rows = 64;
+  int pf_stream_min_rows = 1024;
   size_t pf_stream_slab_mb = 32;
   bool dyn_cache_opt = false;
   bool dyn_cache_active = false;
@@ -742,7 +743,7 @@ struct Model::Impl {
       dyn_cache_opt = (tp == 1);  // Auto-ON for 1x B70 hybrid (cold_e > 0 & sufficient MemAvailable), OFF otherwise
     }
     dyn_cfg.promote_thresh = 2;
-    dyn_cfg.max_promote_per_step = 2;
+    dyn_cfg.max_promote_per_step = 4;  // 0 B extra VRAM: dyn_slab already reserves max(4, max_promote)*4 MiB
     dyn_cfg.min_idle_age = 16;
     dyn_cfg.prefill_max_promote = 4;
     if (const char *v = std::getenv("XEN_HY41_DYN_THRESH"); v && *v) dyn_cfg.promote_thresh = std::clamp(std::atoi(v), 1, 64);
@@ -751,8 +752,9 @@ struct Model::Impl {
     if (const char *v = std::getenv("XEN_HY41_DYN_MIN_IDLE"); v && *v) dyn_cfg.min_idle_age = std::clamp(std::atoi(v), 1, 1024);
     if (const char *v = std::getenv("XEN_HY41_DYN_PREFILL_MAX"); v && *v) dyn_cfg.prefill_max_promote = std::clamp(std::atoi(v), 0, 64);
     dyn_cfg.use_tinylfu = env_flag_on("XEN_HY41_DYN_TINYLFU", true);
+    dyn_cfg.token_weighted_cold = env_flag_on("XEN_HY41_DYN_TOK_WEIGHTED", true);
     dyn_prefill_seed_on = env_flag_on("XEN_HY41_DYN_PREFILL_SEED", false);
-    pf_pcie_stream_opt = env_flag_on("XEN_HY41_PF_PCIE_STREAM", false);
+    pf_pcie_stream_opt = env_flag_on("XEN_HY41_PF_PCIE_STREAM", tp == 1);
     if (const char *em = std::getenv("XEN_HY41_PF_STREAM_MIN_ROWS"); em && *em) {
       pf_stream_min_rows = std::max(1, std::atoi(em));
     }
@@ -1472,6 +1474,7 @@ struct Model::Impl {
       spill_tag = h;
     }
     use_ar_fuse_next = env_flag_on("XEN_HY41_AR_FUSE_NEXT", true);
+    use_tp1_fuse_next = env_flag_on("XEN_HY41_TP1_FUSE_NEXT", true);
     use_fuse_mla_merge = env_flag_on("XEN_HY41_FUSE_MLA_MERGE", true);
     use_dec_attn_xmx = env_flag_on("XEN_HY41_DEC_ATTN_XMX", true);
     use_fuse_qb_kv_idx = env_flag_on("XEN_HY41_FUSE_QB_KV_IDX", true);
@@ -1507,9 +1510,10 @@ struct Model::Impl {
     if (keep_all_host_for_dyn && any_cold) {
       dyn_cache_active = true;
       std::fprintf(stderr,
-                   "hy41: dyn_cache ON (W-TinyLFU=%d, thresh=%d, max_promote=%d/layer, min_idle=%d, prefill_seed=%d, dma=%s)\n",
-                   dyn_cfg.use_tinylfu ? 1 : 0, dyn_cfg.promote_thresh, dyn_cfg.max_promote_per_step,
-                   dyn_cfg.min_idle_age, dyn_prefill_seed_on ? dyn_cfg.prefill_max_promote : 0,
+                   "hy41: dyn_cache ON (W-TinyLFU=%d, tok_w=%d, thresh=%d, max_promote=%d/layer, min_idle=%d, prefill_seed=%d, dma=%s)\n",
+                   dyn_cfg.use_tinylfu ? 1 : 0, dyn_cfg.token_weighted_cold ? 1 : 0, dyn_cfg.promote_thresh,
+                   dyn_cfg.max_promote_per_step, dyn_cfg.min_idle_age,
+                   dyn_prefill_seed_on ? dyn_cfg.prefill_max_promote : 0,
                    cs[0].dyn_streamer.active() ? "L0-BCS-async" : "SYCL-queue");
     }
     std::fprintf(stderr,
@@ -2166,6 +2170,12 @@ struct Model::Impl {
         } else {
           for (size_t w0 = 0; w0 < iq_jobs.size(); w0 += kMaxBatchedJobs) {
             const int nj = static_cast<int>(std::min<size_t>(kMaxBatchedJobs, iq_jobs.size() - w0));
+            int wave_max_nt = 1;
+            for (int j = 0; j < nj; ++j) {
+              const int nt = iq_jobs[w0 + static_cast<size_t>(j)].n_tok;
+              if (nt > wave_max_nt) wave_max_nt = nt;
+            }
+            wave_max_nt = std::clamp(wave_max_nt, 1, 8);
             std::memcpy(s.iq_jobs_host, iq_jobs.data() + w0, static_cast<size_t>(nj) * sizeof(Hy41IqBatchedJob));
             q.memcpy(s.iq_jobs_dev, s.iq_jobs_host, static_cast<size_t>(nj) * sizeof(Hy41IqBatchedJob));
             if (need_int4) {
@@ -2177,7 +2187,7 @@ struct Model::Impl {
                 lw.gu_fmt, lw.dn_fmt, &wcard.iq_tables, lat_in_moe,
                 need_int4 ? s.jobs_dev : nullptr, s.iq_jobs_dev,
                 cfg.swiglu_limit, s.moe_act_batch, s.moe_part_batch, s.lat_out_f32,
-                /*zero_out=*/(w0 == 0), /*max_nt_hint=*/(rows <= 8 ? rows : 8), lw.int4_is_soa16, cfg.hadamard_block);
+                /*zero_out=*/(w0 == 0), /*max_nt_hint=*/wave_max_nt, lw.int4_is_soa16, cfg.hadamard_block);
             if (w0 + static_cast<size_t>(nj) < iq_jobs.size()) q.wait();
           }
         }
@@ -2445,6 +2455,12 @@ struct Model::Impl {
       } else {
         for (size_t w0 = 0; w0 < gpu_jobs.size(); w0 += kMaxBatchedJobs) {
           const int nj = static_cast<int>(std::min<size_t>(kMaxBatchedJobs, gpu_jobs.size() - w0));
+          int wave_max_nt = 1;
+          for (int j = 0; j < nj; ++j) {
+            const int nt = gpu_jobs[w0 + static_cast<size_t>(j)].n_tok;
+            if (nt > wave_max_nt) wave_max_nt = nt;
+          }
+          wave_max_nt = std::clamp(wave_max_nt, 1, 8);
           std::memcpy(s.jobs_host, gpu_jobs.data() + w0, static_cast<size_t>(nj) * sizeof(Hy41Int4BatchedJob));
           q.memcpy(s.jobs_dev, s.jobs_host, static_cast<size_t>(nj) * sizeof(Hy41Int4BatchedJob));
           if (lw.int4_is_soa16) {
@@ -2452,7 +2468,7 @@ struct Model::Impl {
                 q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
                 lat_in_moe, s.jobs_dev, cfg.swiglu_limit,
                 s.moe_act_batch, s.moe_part_batch, s.lat_out_f32, /*zero_out=*/(!zeroed_out && w0 == 0),
-                /*max_nt_hint=*/(rows <= 8 ? rows : 8), cfg.hadamard_block);
+                /*max_nt_hint=*/wave_max_nt, cfg.hadamard_block);
           } else {
             k_hy41_moe_int4_batched_esimd(
                 q, rows, nj, cfg.moe_hidden, cfg.moe_intermediate,
@@ -3268,6 +3284,24 @@ struct Model::Impl {
       }
       return do_next;
     }
+    if (tp == 1 && use_ar_fuse_next && use_tp1_fuse_next && next_spec != nullptr &&
+        next_spec->lid >= 0 && next_spec->lid < cfg.layers && rows <= 16 && dim == 3072) {
+      auto &q = *qs[0];
+      auto &s = cs[0];
+      const auto &lw = cw[0].layers[static_cast<size_t>(lid)];
+      const auto &nlw = cw[0].layers[static_cast<size_t>(next_spec->lid)];
+      NextIhcPreArgs na;
+      na.fn = next_spec->is_mlp ? nlw.hc_mlp_fn : nlw.hc_attn_fn;
+      na.base = next_spec->is_mlp ? nlw.hc_mlp_base : nlw.hc_attn_base;
+      na.scale = next_spec->is_mlp ? nlw.hc_mlp_scale : nlw.hc_attn_scale;
+      na.norm_w = next_spec->is_mlp ? nlw.post_attn_ln : nlw.input_ln;
+      na.out_post = s.hc_post;
+      na.out_norm = s.h_norm;
+      na.hc_magnitude = cfg.hc_magnitude;
+      na.hc_eps = cfg.hc_eps;
+      k_tp1_rmsnorm_ihc_res_next_pre(q, rows, dim, s.*field, get_norm(lw), cfg.rms_eps, s.streams, s.hc_post, na);
+      return true;
+    }
     allreduce_bf16(rows, dim, field, fixed_parity);
     for (int rank = 0; rank < tp; ++rank) {
       auto &q = *qs[static_cast<size_t>(rank)];
@@ -3569,7 +3603,7 @@ struct Model::Impl {
                                 (si % 16) == 0 && (H % 32) == 0;
       bool lat_written_direct = false;
       if (can_fuse_rmi) {
-        bf16 *direct_lat = (rows == 1 && (any_cold || !use_gpu_route)) ? s.lat_in : nullptr;
+        bf16 *direct_lat = (any_cold || !use_gpu_route) ? s.lat_in : nullptr;
         if (route_fused_mix) {
           k_hy41_route_moe_in_mixed(q, rows, cfg.n_routed_experts, cfg.moe_hidden, si, H,
                                     s.h_norm, lw.route_moe_in_proj,
@@ -3605,7 +3639,8 @@ struct Model::Impl {
         k_silu_mul_bf16(q, si, s.moe_in_out + cfg.moe_hidden, s.moe_in_out + cfg.moe_hidden + si,
                         s.moe_post_in + cfg.moe_hidden);
       } else {
-        k_split_moe_in_silu_bf16(q, rows, cfg.moe_hidden, si, s.moe_in_out, s.lat_in, s.moe_post_in,
+        k_split_moe_in_silu_bf16(q, rows, cfg.moe_hidden, si, s.moe_in_out,
+                                 lat_written_direct ? nullptr : s.lat_in, s.moe_post_in,
                                  post_stride, cfg.moe_hidden);
       }
     }
