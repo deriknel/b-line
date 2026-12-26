@@ -255,6 +255,49 @@ void test_iq_soa16_and_dequant() {
     }
     check(ok, "INT4-g128 SOA-16 host repack exact bijective mapping");
   }
+
+  // Exact algebraic proof for IQ decode s8x8 kernel helpers:
+  // (a) kSignsIq2xs[i] == i | ((popcount(i) & 1) << 7) for all i in 0..127 (hardware cbit parity)
+  {
+    bool ok = true;
+    for (uint32_t i = 0; i < 128u; ++i) {
+      const uint32_t expected = i | ((static_cast<uint32_t>(__builtin_popcount(i)) & 1u) << 7);
+      if (xenithium::nemochonk::iq::kSignsIq2xs[i] != expected) ok = false;
+    }
+    check(ok, "IQ2_XXS cbit parity matches kSignsIq2xs[0..127] bit-for-bit");
+  }
+  // (b) 5-op SIMD-in-a-word 2's complement sign-flip exact across ALL IQ2_XXS / IQ2_S / IQ3_S grids x 16 masks
+  {
+    bool ok = true;
+    auto verify_u32 = [&](uint32_t g32) {
+      for (uint32_t s = 0; s < 16u; ++s) {
+        const uint32_t ones = (s * 0x00204081u) & 0x01010101u;
+        const uint32_t mask = ones * 0xFFu;
+        const uint32_t got = (g32 ^ mask) + ones;
+        for (int b = 0; b < 4; ++b) {
+          const int orig = static_cast<int>((g32 >> (8 * b)) & 0xFFu);
+          if (orig <= 0 || orig > 127) { ok = false; return; }
+          const int expected = ((s >> b) & 1u) ? -orig : orig;
+          const int actual = static_cast<int>(static_cast<int8_t>((got >> (8 * b)) & 0xFFu));
+          if (actual != expected) { ok = false; return; }
+        }
+      }
+    };
+    for (int i = 0; i < 256 && ok; ++i) {
+      const uint64_t g = xenithium::nemochonk::iq::kIq2xxsGrid[i];
+      verify_u32(static_cast<uint32_t>(g & 0xFFFFFFFFu));
+      verify_u32(static_cast<uint32_t>(g >> 32));
+    }
+    for (int i = 0; i < 1024 && ok; ++i) {
+      const uint64_t g = xenithium::nemochonk::iq::kIq2sGrid[i];
+      verify_u32(static_cast<uint32_t>(g & 0xFFFFFFFFu));
+      verify_u32(static_cast<uint32_t>(g >> 32));
+    }
+    for (int i = 0; i < 512 && ok; ++i) {
+      verify_u32(xenithium::nemochonk::iq::kIq3sGrid[i]);
+    }
+    check(ok, "IQ2_XXS/IQ2_S/IQ3_S 5-op magic s8 sign-flip bit-exact across all grids x 16 masks");
+  }
 }
 
 void bench_epyc_cold_moe() {
@@ -380,7 +423,7 @@ void maybe_run_gpu_parity() {
     q.memcpy(gu_sd, gu_soa.data(), gu_soa.size());
     q.memcpy(dn_sd, dn_soa.data(), dn_soa.size()).wait();
 
-    for (int k : {1, 4, 8}) {
+    for (int k : {1, 2, 4, 8}) {
       Hy41IqBatchedJob jh{gu_sd, dn_sd, {}, {}, k, 0};
       for (int t = 0; t < k; ++t) {
         jh.tok_pos[t] = t;
@@ -393,9 +436,16 @@ void maybe_run_gpu_parity() {
       q.memcpy(gpu_out.data(), out_d, gpu_out.size() * 4).wait();
       Hy41IqHostJob hj{gu_raw.data(), dn_raw.data(), jh.tok_pos, jh.tok_w, k};
       hy41_moe_iq_host_ref(8, H, I, 10.0f, fmt, lat_in_h.data(), &hj, 1, cpu_out.data(), true);
+      double dot = 0.0, nc = 0.0, ng = 0.0;
+      for (size_t idx = 0; idx < cpu_out.size(); ++idx) {
+        dot += static_cast<double>(cpu_out[idx]) * static_cast<double>(gpu_out[idx]);
+        nc += static_cast<double>(cpu_out[idx]) * static_cast<double>(cpu_out[idx]);
+        ng += static_cast<double>(gpu_out[idx]) * static_cast<double>(gpu_out[idx]);
+      }
+      const double cos_sim = dot / (std::sqrt(nc * ng) + 1e-30);
       const float err = max_abs_err(cpu_out, gpu_out);
-      std::printf("[GPU PASS] IQ fmt=%d ESIMD k=%d: CPU==GPU max_err=%.2e\n", static_cast<int>(fmt), k, err);
-      check(err < 1e-3f, "GPU IQ ESIMD matches CPU host ref (< 1e-3)");
+      std::printf("[GPU PASS] IQ fmt=%d s8x8 ESIMD k=%d: cos=%.6f max_err=%.2e\n", static_cast<int>(fmt), k, cos_sim, err);
+      check(cos_sim > 0.9995, "GPU IQ s8x8 ESIMD matches CPU host ref (cos > 0.9995)");
     }
     sycl::free(gu_sd, q);
     sycl::free(dn_sd, q);

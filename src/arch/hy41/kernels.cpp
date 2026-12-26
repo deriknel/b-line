@@ -506,33 +506,73 @@ void launch_hy41_q8_vnni_small(sycl::queue &q, const Hy41Q8VnniArgs &args) {
           }
 
           esimd::simd<float, kAcc> acc(0.0f);
-          for (int g = g_begin; g < g_end; ++g) {
+          int g = g_begin;
+          if constexpr (kM <= 8) {
+            for (; g + 1 < g_end; g += 2) {
+              esimd::simd<int8_t, 256> q0a, q1a, q0b, q1b;
+              q8_m1_load_blk2<CacheMode>(wp, q0a, q1a);
+              q8_m1_load_blk2<CacheMode>(wp + 512u, q0b, q1b);
+              const esimd::simd<float, 16> sca = esimd::block_load<bf16, 16>(scp);
+              const esimd::simd<float, 16> scb = esimd::block_load<bf16, 16>(scp + 16);
+              esimd::simd<bf16, kM * 16> a0a, a1a, a0b, a1b;
+#pragma unroll
+              for (int r = 0; r < kM; ++r) {
+                esimd::simd<bf16, 32> xra = esimd::block_load<bf16, 32>(x_ptrs[r]);
+                esimd::simd<bf16, 32> xrb = esimd::block_load<bf16, 32>(x_ptrs[r] + 32);
+                a0a.template select<16, 1>(r * 16) = xra.select<16, 1>(0).read();
+                a1a.template select<16, 1>(r * 16) = xra.select<16, 1>(16).read();
+                a0b.template select<16, 1>(r * 16) = xrb.select<16, 1>(0).read();
+                a1b.template select<16, 1>(r * 16) = xrb.select<16, 1>(16).read();
+                x_ptrs[r] += 64;
+              }
+              esimd::simd<float, kAcc> gsa(0.0f);
+              {
+                const esimd::simd<bf16, 256> b0 = esimd::simd<float, 256>(q0a);
+                gsa = xmx::dpas<8, kM, float, float, bf16, bf16>(gsa, b0, a0a);
+              }
+              {
+                const esimd::simd<bf16, 256> b1 = esimd::simd<float, 256>(q1a);
+                gsa = xmx::dpas<8, kM, float, float, bf16, bf16>(gsa, b1, a1a);
+              }
+              esimd::simd<float, kAcc> gsb(0.0f);
+              {
+                const esimd::simd<bf16, 256> b0 = esimd::simd<float, 256>(q0b);
+                gsb = xmx::dpas<8, kM, float, float, bf16, bf16>(gsb, b0, a0b);
+              }
+              {
+                const esimd::simd<bf16, 256> b1 = esimd::simd<float, 256>(q1b);
+                gsb = xmx::dpas<8, kM, float, float, bf16, bf16>(gsb, b1, a1b);
+              }
+#pragma unroll
+              for (int r = 0; r < kM; ++r) {
+                acc.template select<16, 1>(r * 16) +=
+                    gsa.template select<16, 1>(r * 16) * sca + gsb.template select<16, 1>(r * 16) * scb;
+              }
+              wp += 1024u;
+              scp += 32u;
+            }
+          }
+          for (; g < g_end; ++g) {
+            esimd::simd<int8_t, 256> q0, q1;
+            q8_m1_load_blk2<CacheMode>(wp, q0, q1);
+            const esimd::simd<float, 16> sc = esimd::block_load<bf16, 16>(scp);
             esimd::simd<bf16, kM * 16> a0, a1;
 #pragma unroll
             for (int r = 0; r < kM; ++r) {
-              a0.template select<16, 1>(r * 16) = esimd::block_load<bf16, 16>(x_ptrs[r]);
-              a1.template select<16, 1>(r * 16) = esimd::block_load<bf16, 16>(x_ptrs[r] + 16);
+              esimd::simd<bf16, 32> xr = esimd::block_load<bf16, 32>(x_ptrs[r]);
+              a0.template select<16, 1>(r * 16) = xr.select<16, 1>(0).read();
+              a1.template select<16, 1>(r * 16) = xr.select<16, 1>(16).read();
               x_ptrs[r] += 32;
             }
-
             esimd::simd<float, kAcc> gsum(0.0f);
             {
-              esimd::simd<int8_t, 256> q0;
-              if constexpr (CacheMode == 2) q0 = esimd::block_load<int8_t, 256>(wp, kStreamStUc);
-              else if constexpr (CacheMode == 1) q0 = esimd::block_load<int8_t, 256>(wp, kPastL2);
-              else q0 = esimd::block_load<int8_t, 256>(wp);
-              esimd::simd<bf16, 256> b0 = esimd::simd<float, 256>(q0);
+              const esimd::simd<bf16, 256> b0 = esimd::simd<float, 256>(q0);
               gsum = xmx::dpas<8, kM, float, float, bf16, bf16>(gsum, b0, a0);
             }
             {
-              esimd::simd<int8_t, 256> q1;
-              if constexpr (CacheMode == 2) q1 = esimd::block_load<int8_t, 256>(wp + 256, kStreamStUc);
-              else if constexpr (CacheMode == 1) q1 = esimd::block_load<int8_t, 256>(wp + 256, kPastL2);
-              else q1 = esimd::block_load<int8_t, 256>(wp + 256);
-              esimd::simd<bf16, 256> b1 = esimd::simd<float, 256>(q1);
+              const esimd::simd<bf16, 256> b1 = esimd::simd<float, 256>(q1);
               gsum = xmx::dpas<8, kM, float, float, bf16, bf16>(gsum, b1, a1);
             }
-            const esimd::simd<float, 16> sc = esimd::block_load<bf16, 16>(scp);
 #pragma unroll
             for (int r = 0; r < kM; ++r) {
               acc.template select<16, 1>(r * 16) += gsum.template select<16, 1>(r * 16) * sc;
@@ -864,16 +904,12 @@ void dispatch_hy41_m1_fma_ks(sycl::queue &q, const Hy41Q8VnniArgs &a) {
 template <typename OutT, int kM, int CacheMode>
 void dispatch_hy41_small_ks(sycl::queue &q, const Hy41Q8VnniArgs &a) {
   int ks = 1;
-  if (a.ntiles >= 2048) {
+  if (a.ntiles >= 1024) {
     ks = 1;
-  } else if (a.ntiles >= 512) {
-    ks = (a.ng >= 32) ? 2 : 1;
   } else if (a.ntiles >= 256) {
-    ks = (a.ng >= 64) ? 4 : ((a.ng >= 16) ? 2 : 1);
+    ks = (a.ng >= 32) ? 4 : ((a.ng >= 16) ? 2 : 1);
   } else if (a.ntiles >= 128) {
-    if (a.ng >= 64) ks = 8;
-    else if (a.ng >= 8) ks = 4;
-    else ks = 1;
+    ks = (a.ng >= 32) ? 8 : ((a.ng >= 8) ? 4 : 1);
   } else {
     if (a.ng >= 32) ks = 16;
     else if (a.ng >= 16) ks = 8;
