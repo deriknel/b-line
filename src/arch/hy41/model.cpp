@@ -33,6 +33,7 @@
 #include "xenithium/arch/hy41/hy41_dfly21.hpp"
 #include "xenithium/arch/hy41/adaptive_verify.hpp"
 #include "xenithium/arch/hy41/sparse_verify_reuse.hpp"
+#include "xenithium/arch/hy41/scratch_arena.hpp"
 #include "xenithium/util/page_cache.hpp"
 #include "xenithium/arch/hy41/hy41_moe_esimd.hpp"
 #include "xenithium/kernels/hadamard.hpp"
@@ -96,17 +97,53 @@ std::vector<uint16_t> read_lm_head_ref_rows_bf16(const model::Checkpoint &ck, in
 
 int auto_hot_experts_per_layer(const Config &cfg, int tp, int slots, int max_ctx, int kv_mode,
                                size_t card_vram_bytes, double extra_reserve_gib, bool use_dense_i8,
-                               const Hy41PackSummary &pack_fmts, int swa_ring_cap, int mr_batch = 512) {
-  // logits_f32 is capped to logits_rows (32..128) rather than mr_batch, reclaiming 221-1873 MiB on TP=1!
+                               const Hy41PackSummary &pack_fmts, int swa_ring_cap, int mr_batch = 512,
+                               bool has_dfly = false, bool has_cpu_moe = true,
+                               bool has_indexer = true, bool has_bulk_bcs = false) {
+  // Single source of truth: compute exact CardScratch arena + persistent bytes from plan_hy41_scratch_arena!
+  const int mr_plan = std::max({mr_batch, slots, kMaxP2pRows});
+  const bool alias_enabled = env_flag_on("XEN_HY41_SCRATCH_ALIAS", true);
+  const int tile_plan = resolve_hy41_scratch_tile(mr_plan, alias_enabled, "XEN_HY41_ATTN_TILE", 1024);
+  const int logits_rows_est = std::min(mr_plan, std::max({32, slots * 8, kMaxP2pRows}));
   const int max_h = std::max(cfg.dsa_head_range(0, tp).count, cfg.swa_head_range(0, tp).count);
-  // Exact CardScratch per-row upper bound (incl. idx_q/idx_topk_out/mlp_gate/mlp_up/eng_kv_out).
-  const size_t per_row_scratch = size_t{336} * 1024u + static_cast<size_t>(max_h) * 4352u;
-  const size_t extra_mr_scratch =
-      (mr_batch > 512) ? static_cast<size_t>(mr_batch - 512) * per_row_scratch : 0u;
-  const int logits_rows_est = std::min(std::max({mr_batch, slots, kMaxP2pRows}), std::max({32, slots * 8, kMaxP2pRows}));
+  const int max_groups_est = std::max(1, (max_ctx + 3) / 4);
+  const int idx_q_tile_est = (max_groups_est <= 32768) ? 128 : 16;
+  const bool shard_lm_est = (tp > 1) && (cfg.vocab % tp == 0);
+  Hy41ScratchLayoutSpec sspec{};
+  sspec.mr = mr_plan;
+  sspec.attn_mr = tile_plan;
+  sspec.dense_mr = tile_plan;
+  sspec.logits_rows = logits_rows_est;
+  sspec.tp = tp;
+  sspec.max_h = max_h;
+  sspec.hidden = cfg.hidden;
+  sspec.q_lora_rank = cfg.q_lora_rank;
+  sspec.qk_head_dim = cfg.qk_head_dim();
+  sspec.v_head_dim = cfg.v_head_dim;
+  sspec.kv_lora_rank = cfg.kv_lora_rank;
+  sspec.dense_inter_local = cfg.dense_intermediate / tp;
+  sspec.moe_hidden = cfg.moe_hidden;
+  sspec.moe_inter = cfg.moe_intermediate;
+  sspec.shared_inter_local = cfg.moe_intermediate / tp;
+  sspec.n_routed_experts = cfg.n_routed_experts;
+  sspec.topk = cfg.topk;
+  sspec.lm_head_vpc = shard_lm_est ? (cfg.vocab / tp) : cfg.vocab;
+  sspec.pf_slot_rows = std::max<size_t>(static_cast<size_t>(kMaxBatchedJobs) * 8u, 256u * 32u);
+  sspec.max_groups = max_groups_est;
+  sspec.idx_q_tile = idx_q_tile_est;
+  sspec.p2p_max_rows = std::max(kMaxP2pRows, mr_batch);
+  sspec.slots = slots;
+  sspec.has_hadamard = (cfg.hadamard_block > 0);
+  sspec.has_cpu_moe = has_cpu_moe;
+  sspec.has_indexer = has_indexer;
+  sspec.has_dfly = has_dfly;
+  sspec.has_bulk_bcs = has_bulk_bcs;
+  sspec.need_legacy_onednn_scratch = !use_dense_i8 || env_flag_on("XEN_HY41_MOE_PF_ONEDNN", false);
+  sspec.alias_enabled = alias_enabled;
+  const Hy41ScratchArenaPlan splan = plan_hy41_scratch_arena(sspec);
   const size_t logits_save_512 =
       (logits_rows_est < 512)
-          ? static_cast<size_t>(512 - logits_rows_est) * static_cast<size_t>((cfg.vocab + tp - 1) / tp) * 4u
+          ? static_cast<size_t>(512 - logits_rows_est) * static_cast<size_t>(sspec.lm_head_vpc) * 4u
           : 0u;
   const int e_local = cfg.expert_range(0, tp).count;
   const double kv_bpe = (model::hy41_dsa_kernel_kv_mode(kv_mode) == 1) ? 0.5625 : 1.0625;
@@ -133,11 +170,15 @@ int auto_hot_experts_per_layer(const Config &cfg, int tp, int slots, int max_ctx
     dq_save_est = static_cast<size_t>(0.90 * (0.31e9 + 0.30e9 / tp));
   }
   if (!pack_fmts.has_any_iq) {
-    // Exact Wave 1E INT4-Main formula (adjusted for on-load dense quant savings when enabled!)
+    // Exact Wave 1E INT4-Main formula using exact planned CardScratch bytes above 550 MiB baseline!
     const size_t base_dense = use_dense_i8 ? static_cast<size_t>(1.55e9 + 6.30e9 / tp)
                                            : static_cast<size_t>(2.85e9 + 7.10e9 / tp);
     const size_t dense_est = (base_dense > dq_save_est) ? (base_dense - dq_save_est) : base_dense;
     const size_t base_res_i4 = (size_t{1792} * 1024 * 1024 > logits_save_512) ? (size_t{1792} * 1024 * 1024 - logits_save_512) : size_t{1280} * 1024 * 1024;
+    const size_t extra_mr_scratch =
+        (splan.total_scratch_bytes > size_t{550} * 1024 * 1024)
+            ? (splan.total_scratch_bytes - size_t{550} * 1024 * 1024)
+            : 0u;
     const size_t non_exp_est = dense_est + dsa_kv + swa_kv + extra_res + extra_mr_scratch + base_res_i4;
     const size_t usable =
         (card_vram_bytes > size_t{2} * 1024 * 1024 * 1024) ? (card_vram_bytes - size_t{1280} * 1024 * 1024) : card_vram_bytes;
@@ -159,11 +200,17 @@ int auto_hot_experts_per_layer(const Config &cfg, int tp, int slots, int max_ctx
   const size_t base_dense_iq = use_dense_i8 ? static_cast<size_t>(1.30e9 + 6.00e9 / tp)
                                             : static_cast<size_t>(2.85e9 + 7.10e9 / tp);
   const size_t dense_est = (base_dense_iq > dq_save_est) ? (base_dense_iq - dq_save_est) : base_dense_iq;
-  return hy41_compute_iq_hot_experts(
-      tp, e_local, slots, max_ctx, model::hy41_dsa_kernel_kv_mode(kv_mode),
-      cfg.n_dsa_layers(), cfg.n_swa_layers(), max_h,
-      cfg.kv_lora_rank, cfg.qk_rope_head_dim, swa_ring_cap,
-      mr_batch, card_vram_bytes, extra_reserve_gib, dense_est, bytes_per_e_all_layers);
+  // Exact CardScratch arena + persistent footprint + 64 MiB safety cushion (covers ~3.4 MiB job/ptr tables & alignment),
+  // plus 896 MiB TP=1 NEO L0 residency headroom (prevents CSR::makeResident OOM) / 384 MiB TP>1.
+  const size_t scratch_res = splan.total_scratch_bytes + size_t{64} * 1024 * 1024;
+  const size_t non_exp_est = dense_est + dsa_kv + swa_kv + extra_res + scratch_res;
+  const size_t neo_headroom = (tp == 1) ? (size_t{896} * 1024 * 1024) : (size_t{384} * 1024 * 1024);
+  const size_t usable =
+      (card_vram_bytes > size_t{2} * 1024 * 1024 * 1024) ? (card_vram_bytes - neo_headroom) : card_vram_bytes;
+  if (usable <= non_exp_est || bytes_per_e_all_layers == 0) return 0;
+  const size_t avail_for_exp = usable - non_exp_est;
+  const int fit = static_cast<int>(avail_for_exp / bytes_per_e_all_layers);
+  return std::clamp(fit, 0, e_local);
 }
 
 std::string resolve_dfly_dir(const std::string &model_dir, const std::string &explicit_dir) {
@@ -195,47 +242,51 @@ struct CardScratch {
   std::vector<void *> host_allocs;
   size_t kv_bytes = 0;
 
-  // Activation buffers [max_rows, ...]
-  bf16 *streams = nullptr;          // [max_rows, 4, H]
-  bf16 *h_in = nullptr;             // [max_rows, H]
-  bf16 *h_norm = nullptr;           // [max_rows, H]
-  float *hc_post = nullptr;         // [max_rows, 4]
-  bf16 *qkvg_out = nullptr;         // [max_rows, max_local_heads * 256 + 1536 + 576 + 128] (fused qkvg+idx_wk!)
-  bf16 *moe_in_out = nullptr;       // [max_rows, 1536 + 2 * 1536] (fused routed_down + shared_gate + shared_up!)
-  bf16 *q_a = nullptr;              // [max_rows, q_lora_rank]
-  bf16 *q_full = nullptr;           // [max_rows, max_local_heads * 256]
-  bf16 *q_abs = nullptr;            // [max_rows, max_local_heads * 576]
-  bf16 *kv_a = nullptr;             // [max_rows, 576]
-  bf16 *gate_raw = nullptr;         // [max_rows, max_local_heads * 256]
-  bf16 *o_lat = nullptr;            // [max_rows, max_local_heads * 512]
-  float *mla_split_acc = nullptr;   // [8, max_local_heads, 16, 512] FlashDecoding Split-KV scratch
-  float *mla_split_ml = nullptr;    // [8, max_local_heads, 16, 2]
-  bf16 *o_gated = nullptr;          // [max_rows, max_local_heads * 256]
-  bf16 *attn_out = nullptr;         // [max_rows, H]
-  bf16 *mlp_gate = nullptr;         // [max_rows, 13824]
-  bf16 *mlp_up = nullptr;           // [max_rows, 13824]
-  bf16 *shared_act = nullptr;       // [max_rows, 1536] (dedicated shared_experts SwiGLU buf — never aliased with XMX scratch!)
+  // Single non-overlapping 256B-aligned phase-aliased scratch arena (freed once via dev_allocs)
+  uint8_t *scratch_arena = nullptr;
+  size_t scratch_arena_bytes = 0;
+  size_t scratch_persistent_bytes = 0;
+  size_t scratch_saved_bytes = 0;
+
+  // Activation buffers [max_rows, ...] (persistent or sliced from scratch_arena)
+  bf16 *streams = nullptr;          // [max_rows, 4, H] (persistent)
+  bf16 *h_norm = nullptr;           // [max_rows, H] (persistent)
+  float *hc_post = nullptr;         // [max_rows, 4] (persistent)
+  bf16 *qkvg_m1 = nullptr;          // [1, max_local_heads * 256 + q_lora + 576 + 128] (persistent M=1 fused qkvg!)
+  bf16 *qkvg_out = nullptr;         // [attn_mr, max_local_heads * 256 + q_lora + 576 + 128] (arena Phase B1)
+  bf16 *moe_in_out = nullptr;       // [max_rows, 1536 + 2 * si] (arena Phase D)
+  bf16 *q_a = nullptr;              // [attn_mr, q_lora_rank] (arena Phase B)
+  bf16 *q_full = nullptr;           // [attn_mr, max_local_heads * 256] (arena Phase B2..B3)
+  bf16 *q_abs = nullptr;            // [attn_mr, max_local_heads * 576] (arena Phase B3..B5)
+  bf16 *kv_a = nullptr;             // [attn_mr, 576] (arena Phase B1..B2)
+  bf16 *gate_raw = nullptr;         // [attn_mr, max_local_heads * 256] (arena Phase B1..B6)
+  bf16 *o_lat = nullptr;            // [attn_mr, max_local_heads * 512] (arena Phase B5..B6)
+  float *mla_split_acc = nullptr;   // [max_local_heads, 256, 512] FlashDecoding Split-KV scratch (arena Phase B5..B6)
+  float *mla_split_ml = nullptr;    // [max_local_heads, 256, 2] (arena Phase B5..B6)
+  bf16 *o_gated = nullptr;          // [attn_mr, max_local_heads * 256] (arena Phase B6..B7)
+  bf16 *attn_out = nullptr;         // [max_rows, H] (arena Phase B offset 0)
+  bf16 *mlp_gate = nullptr;         // [dense_mr, dense_inter_local] (arena Phase C)
+  bf16 *mlp_up = nullptr;           // [dense_mr, dense_inter_local] (arena Phase C)
+  bf16 *legacy_scratch_a = nullptr; // optional legacy !use_dense_i8 / XEN_HY41_MOE_PF_ONEDNN=1 scratch
+  bf16 *legacy_scratch_b = nullptr; // optional legacy !use_dense_i8 / XEN_HY41_MOE_PF_ONEDNN=1 scratch
   bf16 *moe_post_in = nullptr;      // [max_rows, 1536 + si] fused [lat_out_bf16 | shared_act] for 1-GEMV moe_out_proj!
   Hy41Int4PrefillJob *pf_i4_jobs_dev = nullptr;      // [256] M=16 prefill jobs (kill-switch fallback)
   Hy41Int4PrefillJob *pf_i4_jobs_host = nullptr;     // [256] pinned host staging
-  Hy41Int4Prefill32Job *pf_i4_jobs32_dev = nullptr;  // [256] M=32 cooperative-SLM prefill jobs
-  Hy41Int4Prefill32Job *pf_i4_jobs32_host = nullptr; // [256] pinned host staging
+  Hy41Int4Prefill32Job *pf_i4_jobs32_dev = nullptr;  // [2048] M=32 cooperative-SLM prefill jobs
+  Hy41Int4Prefill32Job *pf_i4_jobs32_host = nullptr; // [2048] pinned host staging
   Hy41IqPrefill32Job *pf_iq_jobs32_dev = nullptr;    // [2048] M=32 cooperative-SLM IQ prefill jobs
   Hy41IqPrefill32Job *pf_iq_jobs32_host = nullptr;   // [2048] pinned host staging
   Hy41Int4Prefill64Job *pf_i4_jobs64_dev = nullptr;  // [1024] M=64 32-thread weight-reuse INT4 prefill jobs
   Hy41Int4Prefill64Job *pf_i4_jobs64_host = nullptr; // [1024] pinned host staging
   Hy41IqPrefill64Job *pf_iq_jobs64_dev = nullptr;    // [1024] M=64 32-thread weight-reuse IQ prefill jobs
   Hy41IqPrefill64Job *pf_iq_jobs64_host = nullptr;   // [1024] pinned host staging
-  bf16 *mlp_out = nullptr;          // [max_rows, H]
+  bf16 *mlp_out = nullptr;          // [max_rows, H] (arena Phase C/D offset 0)
   float *router_lg = nullptr;       // [max_rows, 512]
   int32_t *topk_idx = nullptr;      // [max_rows, 16]
   float *topk_w = nullptr;          // [max_rows, 16]
   bf16 *lat_in = nullptr;           // [max_rows, 1536]
   bf16 *lat_in_rot = nullptr;       // [max_rows, 1536], allocated ONLY when cfg.hadamard_block > 0
   float *lat_out_f32 = nullptr;     // [max_rows, 1536]
-  bf16 *lat_out_bf16 = nullptr;     // [max_rows, 1536]
-  bf16 *routed_out = nullptr;       // [max_rows, H]
-  bf16 *shared_out = nullptr;       // [max_rows, H]
   int32_t *d_slots = nullptr;       // [max_rows]
   int32_t *d_pos = nullptr;         // [max_rows]
   int32_t *d_rope_pos = nullptr;    // [16] true sequence RoPE positions for ZE-16 tree verify
@@ -402,6 +453,21 @@ struct CardScratch {
     return static_cast<T *>(p);
   }
 
+  void alloc_arena(size_t bytes) {
+    const size_t sz = std::max<size_t>(hy41_align_up(bytes), kHy41ScratchAlign);
+    void *p = sycl::aligned_alloc_device(kHy41ScratchAlign, sz, *q);
+    if (!p) throw std::runtime_error("hy41: sycl::aligned_alloc_device(arena) failed (" + std::to_string(sz) + " B)");
+    dev_allocs.push_back(p);
+    scratch_arena = static_cast<uint8_t *>(p);
+    scratch_arena_bytes = sz;
+  }
+
+  template <typename T>
+  T *slice_arena(const Hy41ScratchSpan &sp) const {
+    if (!sp.active()) return nullptr;
+    return reinterpret_cast<T *>(scratch_arena + sp.offset);
+  }
+
   template <typename T>
   T *alloc_host(size_t count) {
     const size_t bytes = std::max<size_t>(count * sizeof(T), 64);
@@ -483,6 +549,9 @@ struct Model::Impl {
   int swa_ring_cap = 528;
   int max_groups = 0;
   bool use_sparse_indexer = true;
+  bool use_scratch_alias = true;
+  int attn_mr = kMaxP2pRows;
+  int dense_mr = kMaxP2pRows;
   bool use_p2p_ar = false;
   bool use_wire_i8 = true;
   bool use_dense_i8 = true;
@@ -767,13 +836,20 @@ struct Model::Impl {
       }
     }
     const int mr_plan = std::max({opt.batch, opt.slots, kMaxP2pRows});
+    const bool plan_has_dfly = !dfly_path.empty();
+    const bool plan_has_idx = env_flag_on("XEN_HY41_SPARSE_INDEXER", true);
+    const char *plan_p2p_env = std::getenv("XEN_P2P_MODE");
+    const bool plan_p2p_forced_host = (plan_p2p_env != nullptr && std::string_view(plan_p2p_env) == "host");
+    const bool plan_use_p2p = (tp > 1) && !plan_p2p_forced_host && fab->all_direct_peer() && env_flag_on("XEN_HY41_P2P_AR", true);
+    const bool plan_has_bulk_bcs = plan_use_p2p && (tp >= 2) && (tp <= 4) && env_flag_on("XEN_HY41_BULK_BCS", false);
     int hot_e = opt.hot_experts_override;
     if (hot_e < 0) {
       if (const char *eh = std::getenv("XEN_HY41_HOT_EXPERTS"); eh && *eh) {
         hot_e = std::atoi(eh);
       } else {
         hot_e = auto_hot_experts_per_layer(cfg, tp, opt.slots, opt.max_ctx, opt.kv_mode, min_avail_vram,
-                                           total_reserve_gib, use_dense_i8, pack_fmts, swa_ring_cap, mr_plan);
+                                           total_reserve_gib, use_dense_i8, pack_fmts, swa_ring_cap, mr_plan,
+                                           plan_has_dfly, use_cpu_moe, plan_has_idx, plan_has_bulk_bcs);
         const int e_local0 = cfg.expert_range(0, tp).count;
         const auto pf_budget = rt::compute_bcs_stream_budget(
             pf_pcie_stream_opt, any_integrated, e_local0 - hot_e, pf_stream_slab_mb, 8u, 64u,
@@ -786,7 +862,8 @@ struct Model::Impl {
         }
         if (extra_res_gib > 0.0) {
           hot_e = auto_hot_experts_per_layer(cfg, tp, opt.slots, opt.max_ctx, opt.kv_mode, min_avail_vram,
-                                             total_reserve_gib + extra_res_gib, use_dense_i8, pack_fmts, swa_ring_cap, mr_plan);
+                                             total_reserve_gib + extra_res_gib, use_dense_i8, pack_fmts, swa_ring_cap, mr_plan,
+                                             plan_has_dfly, use_cpu_moe, plan_has_idx, plan_has_bulk_bcs);
         }
       }
     }
@@ -939,34 +1016,136 @@ struct Model::Impl {
     const bool is_l0_v1 = (v2_env != nullptr && std::string_view(v2_env) == "0");
     use_graphs = opt.graphs && !is_l0_v1 && env_flag_on("XEN_HY41_GRAPHS", true) && (tp == 1 || use_p2p_ar);
 
-    // Allocate per-card scratch & KV caches
+    // Allocate per-card scratch (single phase-aliased arena + persistent buffers) & KV caches
     const int mr = std::max({opt.batch, opt.slots, kMaxP2pRows});
     logits_rows = std::min(mr, std::max({32, opt.slots * 8, kMaxP2pRows}));
+    use_scratch_alias = env_flag_on("XEN_HY41_SCRATCH_ALIAS", true);
+    attn_mr = resolve_hy41_scratch_tile(mr, use_scratch_alias, "XEN_HY41_ATTN_TILE", 1024);
+    dense_mr = attn_mr;
+    use_sparse_indexer = env_flag_on("XEN_HY41_SPARSE_INDEXER", true);
+    max_groups = std::max(1, (opt.max_ctx + 3) / 4);
+    const size_t pf_slot_rows = std::max<size_t>(static_cast<size_t>(kMaxBatchedJobs) * 8u, 256u * 32u);
+    const bool need_legacy_onednn = !use_dense_i8 || env_flag_on("XEN_HY41_MOE_PF_ONEDNN", false);
+
     for (int r = 0; r < tp; ++r) {
       CardScratch &s = cs[static_cast<size_t>(r)];
       s.q = qs[static_cast<size_t>(r)];
       const int max_h = std::max(cfg.dsa_head_range(r, tp).count, cfg.swa_head_range(r, tp).count);
+      const bool rank_has_idx = cw[static_cast<size_t>(r)].layers[0].has_indexer && use_sparse_indexer;
+      const int rank_idx_q_tile = (max_groups <= 32768) ? 128 : 16;
+
+      Hy41ScratchLayoutSpec sspec{};
+      sspec.mr = mr;
+      sspec.attn_mr = attn_mr;
+      sspec.dense_mr = dense_mr;
+      sspec.logits_rows = logits_rows;
+      sspec.tp = tp;
+      sspec.max_h = max_h;
+      sspec.hidden = cfg.hidden;
+      sspec.q_lora_rank = cfg.q_lora_rank;
+      sspec.qk_head_dim = cfg.qk_head_dim();
+      sspec.v_head_dim = cfg.v_head_dim;
+      sspec.kv_lora_rank = cfg.kv_lora_rank;
+      sspec.dense_inter_local = cw[static_cast<size_t>(r)].layers[0].dense_inter_local;
+      sspec.moe_hidden = cfg.moe_hidden;
+      sspec.moe_inter = cfg.moe_intermediate;
+      sspec.shared_inter_local = (cfg.layers > 1) ? cw[static_cast<size_t>(r)].layers[1].shared_inter_local : (cfg.moe_intermediate / tp);
+      sspec.n_routed_experts = cfg.n_routed_experts;
+      sspec.topk = cfg.topk;
+      sspec.lm_head_vpc = cw[static_cast<size_t>(r)].lm_head_vpc;
+      sspec.pf_slot_rows = pf_slot_rows;
+      sspec.max_groups = max_groups;
+      sspec.idx_q_tile = rank_idx_q_tile;
+      sspec.p2p_max_rows = p2p_max_rows;
+      sspec.slots = opt.slots;
+      sspec.has_hadamard = (cfg.hadamard_block > 0);
+      sspec.has_cpu_moe = (r == 0 && cpu_moe != nullptr);
+      sspec.has_indexer = rank_has_idx;
+      sspec.has_dfly = (r == 0 && !dfly_path.empty());
+      bool rank_needs_legacy = need_legacy_onednn;
+      if (!rank_needs_legacy) {
+        for (const auto &lw : cw[static_cast<size_t>(r)].layers) {
+          if (!lw.kv_b_uk_i8 || !lw.kv_b_uv_i8) {
+            rank_needs_legacy = true;
+            break;
+          }
+        }
+      }
+      sspec.has_bulk_bcs = bulk_bcs_on_;
+      sspec.need_legacy_onednn_scratch = rank_needs_legacy;
+      sspec.alias_enabled = use_scratch_alias;
+
+      const Hy41ScratchArenaPlan plan = plan_hy41_scratch_arena(sspec);
+      std::string plan_err;
+      if (!verify_hy41_scratch_arena_plan(plan, &plan_err)) {
+        throw std::runtime_error("hy41: CardScratch arena verification failed: " + plan_err);
+      }
+
+      // Single 256B-aligned phase-aliased scratch arena (graph-capture-safe static pointers!)
+      s.alloc_arena(plan.arena_bytes);
+      s.scratch_persistent_bytes = plan.persistent_bytes;
+      s.scratch_saved_bytes = plan.saved_bytes;
+
+      // Persistent per-step device buffers (live across layers / sub-tiles / accept / DFly2.1)
       s.streams = s.alloc_dev<bf16>(static_cast<size_t>(mr) * 4u * static_cast<size_t>(cfg.hidden));
-      s.h_in = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.hidden));
       s.h_norm = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.hidden));
       s.hc_post = s.alloc_dev<float>(static_cast<size_t>(mr) * 4u);
-      s.qkvg_out = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(max_h * cfg.v_head_dim + cfg.q_lora_rank + 576 + 128));
-      s.moe_in_out = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.moe_hidden + 2 * cfg.moe_intermediate));
-      s.q_a = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.q_lora_rank));
-      s.q_full = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(max_h) * static_cast<size_t>(cfg.qk_head_dim()));
-      s.q_abs = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(max_h) * 576u);
-      s.kv_a = s.alloc_dev<bf16>(static_cast<size_t>(mr) * 576u);
-      s.gate_raw = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(max_h) * static_cast<size_t>(cfg.v_head_dim));
-      s.o_lat = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(max_h) * static_cast<size_t>(cfg.kv_lora_rank));
-      // PR #89 kFaSplitHi=64 scratch: rows<=4 uses up to 64 splits (4*64=256), rows<=8 uses 16 (8*16=128)
-      s.mla_split_acc = s.alloc_dev<float>(static_cast<size_t>(max_h) * 256u * 512u);
-      s.mla_split_ml = s.alloc_dev<float>(static_cast<size_t>(max_h) * 256u * 2u);
-      s.o_gated = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(max_h) * static_cast<size_t>(cfg.v_head_dim));
-      s.attn_out = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.hidden));
-      s.mlp_gate = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.dense_intermediate));
-      s.mlp_up = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.dense_intermediate));
-      s.shared_act = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.moe_intermediate));
-      s.moe_post_in = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.moe_hidden + cfg.moe_intermediate / tp));
+      s.qkvg_m1 = s.alloc_dev<bf16>(static_cast<size_t>(max_h * cfg.v_head_dim + cfg.q_lora_rank + 576 + 128));
+      s.d_slots = s.alloc_dev<int32_t>(static_cast<size_t>(mr));
+      s.d_pos = s.alloc_dev<int32_t>(static_cast<size_t>(mr));
+      s.d_rope_pos = s.alloc_dev<int32_t>(16u);
+      s.d_tree_mask = s.alloc_dev<uint16_t>(16u);
+      s.d_idx_hist_pos = s.alloc_dev<int32_t>(16u);
+      s.d_tree_path = s.alloc_dev<int32_t>(16u);
+      s.ihc_part = s.alloc_dev<float>(8u * 9u * 32u);
+      for (int es = 0; es < 4; ++es) {
+        s.eng_embs_all[es] = s.alloc_dev<bf16>(static_cast<size_t>(mr) * 16u * 96u);
+      }
+      s.eng_mask = s.alloc_dev<uint8_t>(static_cast<size_t>(mr));
+
+      // Slice Phase A..E non-overlapping views from s.scratch_arena
+      s.eng_flat = s.slice_arena<bf16>(plan.eng_flat);
+      s.eng_kv_out = s.slice_arena<bf16>(plan.eng_kv_out);
+
+      s.attn_out = s.slice_arena<bf16>(plan.attn_out);
+      s.gate_raw = s.slice_arena<bf16>(plan.gate_raw);
+      s.q_a = s.slice_arena<bf16>(plan.q_a);
+      s.kv_a = s.slice_arena<bf16>(plan.kv_a);
+      s.qkvg_out = s.slice_arena<bf16>(plan.qkvg_out);
+      s.q_full = s.slice_arena<bf16>(plan.q_full);
+      s.q_abs = s.slice_arena<bf16>(plan.q_abs);
+      s.o_lat = s.slice_arena<bf16>(plan.o_lat);
+      s.mla_split_acc = s.slice_arena<float>(plan.mla_split_acc);
+      s.mla_split_ml = s.slice_arena<float>(plan.mla_split_ml);
+      s.o_gated = s.slice_arena<bf16>(plan.o_gated);
+      if (bulk_bcs_on_) {
+        s.bcs_recv[0] = s.slice_arena<bf16>(plan.bcs_recv[0]);
+        s.bcs_recv[1] = s.slice_arena<bf16>(plan.bcs_recv[1]);
+      }
+
+      s.mlp_out = s.slice_arena<bf16>(plan.mlp_out);
+      s.mlp_gate = s.slice_arena<bf16>(plan.mlp_gate);
+      s.mlp_up = s.slice_arena<bf16>(plan.mlp_up);
+      s.legacy_scratch_a = s.slice_arena<bf16>(plan.legacy_scratch_a);
+      s.legacy_scratch_b = s.slice_arena<bf16>(plan.legacy_scratch_b);
+
+      s.moe_in_out = s.slice_arena<bf16>(plan.moe_in_out);
+      s.moe_post_in = s.slice_arena<bf16>(plan.moe_post_in);
+      s.router_lg = s.slice_arena<float>(plan.router_lg);
+      s.topk_idx = s.slice_arena<int32_t>(plan.topk_idx);
+      s.topk_w = s.slice_arena<float>(plan.topk_w);
+      s.lat_in = s.slice_arena<bf16>(plan.lat_in);
+      s.lat_in_rot = s.slice_arena<bf16>(plan.lat_in_rot);
+      s.lat_out_f32 = s.slice_arena<float>(plan.lat_out_f32);
+      s.moe_act_batch = s.slice_arena<bf16>(plan.moe_act_batch);
+      s.moe_part_batch = s.slice_arena<float>(plan.moe_part_batch);
+      s.moe_act_single = s.slice_arena<bf16>(plan.moe_act_single);
+      s.pf_tok_pos = s.slice_arena<int32_t>(plan.pf_tok_pos);
+      s.pf_tok_w = s.slice_arena<float>(plan.pf_tok_w);
+      s.e_tok_pos = s.slice_arena<int32_t>(plan.e_tok_pos);
+      s.e_tok_w = s.slice_arena<float>(plan.e_tok_w);
+
+      // Small fixed job descriptor buffers & host staging
       s.pf_i4_jobs_dev = s.alloc_dev<Hy41Int4PrefillJob>(256u);
       s.pf_i4_jobs_host = s.alloc_host<Hy41Int4PrefillJob>(256u);
       // 2048-entry staging (~1.1 MiB) uploads all chunk<=4096 hot jobs in ONE DMA with ZERO inter-wave q.wait() stalls!
@@ -978,52 +1157,14 @@ struct Model::Impl {
       s.pf_i4_jobs64_host = s.alloc_host<Hy41Int4Prefill64Job>(1024u);
       s.pf_iq_jobs64_dev = s.alloc_dev<Hy41IqPrefill64Job>(1024u);
       s.pf_iq_jobs64_host = s.alloc_host<Hy41IqPrefill64Job>(1024u);
-      s.mlp_out = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.hidden));
-      s.router_lg = s.alloc_dev<float>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.n_routed_experts));
-      s.topk_idx = s.alloc_dev<int32_t>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.topk));
-      s.topk_w = s.alloc_dev<float>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.topk));
-      s.lat_in = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.moe_hidden));
-      if (cfg.hadamard_block > 0) {
-        s.lat_in_rot = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.moe_hidden));
-      }
-      s.lat_out_f32 = s.alloc_dev<float>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.moe_hidden));
-      s.lat_out_bf16 = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.moe_hidden));
-      s.routed_out = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.hidden));
-      s.shared_out = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.hidden));
-      s.d_slots = s.alloc_dev<int32_t>(static_cast<size_t>(mr));
-      s.d_pos = s.alloc_dev<int32_t>(static_cast<size_t>(mr));
-      s.d_rope_pos = s.alloc_dev<int32_t>(16u);
-      s.d_tree_mask = s.alloc_dev<uint16_t>(16u);
-      s.d_idx_hist_pos = s.alloc_dev<int32_t>(16u);
-      s.d_tree_path = s.alloc_dev<int32_t>(16u);
-      s.ihc_part = s.alloc_dev<float>(8u * 9u * 32u);
-
-      // Batched ESIMD LatentMoE scratch
       s.jobs_dev = s.alloc_dev<Hy41Int4BatchedJob>(kMaxBatchedJobs);
       s.jobs_host = s.alloc_host<Hy41Int4BatchedJob>(kMaxBatchedJobs);
       s.iq_jobs_dev = s.alloc_dev<Hy41IqBatchedJob>(kMaxBatchedJobs);
       s.iq_jobs_host = s.alloc_host<Hy41IqBatchedJob>(kMaxBatchedJobs);
       s.n_jobs_dev = s.alloc_dev<int32_t>(1);
-      // Size batch scratch for 256 x M=32 single-wave prefill jobs (24 MiB act + 48 MiB part)
-      const size_t pf_slot_rows = std::max<size_t>(static_cast<size_t>(kMaxBatchedJobs) * 8u, 256u * 32u);
-      s.moe_act_batch = s.alloc_dev<bf16>(pf_slot_rows * static_cast<size_t>(cfg.moe_intermediate));
-      s.moe_part_batch = s.alloc_dev<float>(pf_slot_rows * static_cast<size_t>(cfg.moe_hidden));
-
-      // Legacy single-expert fallback & XMX prefill flat index scratch
-      s.e_tok_pos = s.alloc_dev<int32_t>(static_cast<size_t>(mr));
-      s.e_tok_w = s.alloc_dev<float>(static_cast<size_t>(mr));
-      s.moe_act_single = s.alloc_dev<bf16>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.moe_intermediate));
-      s.pf_tok_pos = s.alloc_dev<int32_t>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.topk));
-      s.pf_tok_w = s.alloc_dev<float>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.topk));
       s.pf_tok_pos_h = s.alloc_host<int32_t>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.topk));
       s.pf_tok_w_h = s.alloc_host<float>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.topk));
 
-      for (int es = 0; es < 4; ++es) {
-        s.eng_embs_all[es] = s.alloc_dev<bf16>(static_cast<size_t>(mr) * 16u * 96u);
-      }
-      s.eng_flat = s.alloc_dev<bf16>(static_cast<size_t>(mr) * 1536u);
-      s.eng_kv_out = s.alloc_dev<bf16>(5u * static_cast<size_t>(mr) * static_cast<size_t>(cfg.hidden));
-      s.eng_mask = s.alloc_dev<uint8_t>(static_cast<size_t>(mr));
       if (r == 0) {
         for (int b = 0; b < 2; ++b) {
           s.streams_host[b] = s.alloc_host<uint16_t>(static_cast<size_t>(mr) * 4u * static_cast<size_t>(cfg.hidden));
@@ -1041,10 +1182,6 @@ struct Model::Impl {
       s.idx_host = s.alloc_host<int32_t>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.topk));
       s.w_host = s.alloc_host<float>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.topk));
       s.p2p_err_dev = s.alloc_dev<uint32_t>(1);
-      if (bulk_bcs_on_) {
-        s.bcs_recv[0] = s.alloc_dev<bf16>(static_cast<size_t>(p2p_max_rows) * static_cast<size_t>(cfg.hidden));
-        s.bcs_recv[1] = s.alloc_dev<bf16>(static_cast<size_t>(p2p_max_rows) * static_cast<size_t>(cfg.hidden));
-      }
       if (keep_all_host_for_dyn && any_cold) {
         const size_t dyn_slab = static_cast<size_t>(std::max(4, dyn_cfg.max_promote_per_step)) * (4u << 20);
         s.dyn_stage_bytes = dyn_slab;
@@ -1089,16 +1226,16 @@ struct Model::Impl {
       s.q->memset(s.p2p_err_dev, 0, sizeof(uint32_t)).wait();
 
       if (cw[static_cast<size_t>(r)].lm_head_vpc > 0) {
-        s.logits_f32 = s.alloc_dev<float>(static_cast<size_t>(logits_rows) * static_cast<size_t>(cw[static_cast<size_t>(r)].lm_head_vpc));
+        s.logits_f32 = s.slice_arena<float>(plan.logits_f32);
         s.picks_dev = s.alloc_dev<int32_t>(static_cast<size_t>(logits_rows));
         s.picks_val_dev = s.alloc_dev<float>(static_cast<size_t>(logits_rows));
       }
       if (r == 0) {
-        s.h_norm_f32_dev = s.alloc_dev<float>(static_cast<size_t>(logits_rows) * static_cast<size_t>(cfg.hidden));
+        s.h_norm_f32_dev = s.slice_arena<float>(plan.h_norm_f32_dev);
         if (cpu_moe) {
           s.cpu_lat_in_host = s.alloc_host<uint16_t>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.moe_hidden));
           s.cpu_lat_out_host = s.alloc_host<float>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.moe_hidden));
-          s.cpu_lat_out_dev = s.alloc_dev<float>(static_cast<size_t>(mr) * static_cast<size_t>(cfg.moe_hidden));
+          s.cpu_lat_out_dev = s.slice_arena<float>(plan.cpu_lat_out_dev);
         }
         if (!dfly_path.empty()) {
           s.slot_h_norm_bf16 = s.alloc_dev<bf16>(static_cast<size_t>(opt.slots) * static_cast<size_t>(cfg.hidden));
@@ -1145,7 +1282,6 @@ struct Model::Impl {
       }
 
       // Allocate 12 DSA Compressed Sparse Indexer caches & scratch (only if checkpoint has indexer tensors!)
-      max_groups = std::max(1, (opt.max_ctx + 3) / 4);
       if (n_swa > 0) {
         s.swa_kv_ptrs_dev = s.alloc_dev<bf16 *>(static_cast<size_t>(n_swa));
         s.q->memcpy(s.swa_kv_ptrs_dev, s.swa_kv_bf16.data(), static_cast<size_t>(n_swa) * sizeof(bf16 *)).wait();
@@ -1163,8 +1299,7 @@ struct Model::Impl {
           s.q->memcpy(s.dsa_i4s_ptrs_dev, s.dsa_kv_i4_s.data(), static_cast<size_t>(n_dsa) * sizeof(uint16_t *)).wait();
         }
       }
-      use_sparse_indexer = env_flag_on("XEN_HY41_SPARSE_INDEXER", true);
-      if (cw[static_cast<size_t>(r)].layers[0].has_indexer && use_sparse_indexer) {
+      if (rank_has_idx) {
         s.idx_tail_keys.resize(static_cast<size_t>(n_dsa));
         s.idx_group_keys.resize(static_cast<size_t>(n_dsa));
         for (int i = 0; i < n_dsa; ++i) {
@@ -1173,8 +1308,9 @@ struct Model::Impl {
           s.idx_group_keys[static_cast<size_t>(i)] =
               s.alloc_dev<bf16>(static_cast<size_t>(opt.slots) * static_cast<size_t>(max_groups) * 128u, /*is_kv=*/true);
         }
-        s.idx_q = s.alloc_dev<bf16>(static_cast<size_t>(mr) * 2048u);
-        s.idx_k_tok = s.alloc_dev<bf16>(static_cast<size_t>(mr) * 128u);
+        s.idx_q = s.slice_arena<bf16>(plan.idx_q);
+        // Keep idx_k_tok & idx_k_norm persistent (0.5 MiB total @ tile=1024) so Model::accept() fallback never touches arena!
+        s.idx_k_tok = s.alloc_dev<bf16>(static_cast<size_t>(attn_mr) * 128u);
         s.idx_k_tok_tree.resize(static_cast<size_t>(n_dsa), nullptr);
         for (int i = 0; i < n_dsa; ++i) s.idx_k_tok_tree[static_cast<size_t>(i)] = s.alloc_dev<bf16>(16u * 128u);
         {
@@ -1202,12 +1338,22 @@ struct Model::Impl {
             s.q->memcpy(s.idx_tree_descs_dev, h_descs.data(), h_descs.size() * sizeof(Hy41IdxTreeLayerDesc)).wait();
           }
         }
-        s.idx_k_norm = s.alloc_dev<bf16>(static_cast<size_t>(mr) * 128u);
-        s.idx_hw = s.alloc_dev<float>(static_cast<size_t>(mr) * 16u);
-        s.idx_q_tile = (max_groups <= 32768) ? 128 : 16;
-        s.idx_scores = s.alloc_dev<float>(static_cast<size_t>(s.idx_q_tile) * static_cast<size_t>(max_groups));
-        s.idx_topk_out = s.alloc_dev<int32_t>(static_cast<size_t>(mr) * 2048u);
+        s.idx_k_norm = s.alloc_dev<bf16>(static_cast<size_t>(attn_mr) * 128u);
+        s.idx_hw = s.slice_arena<float>(plan.idx_hw);
+        s.idx_q_tile = rank_idx_q_tile;
+        s.idx_scores = s.slice_arena<float>(plan.idx_scores);
+        s.idx_topk_out = s.slice_arena<int32_t>(plan.idx_topk_out);
         s.idx_anchor_2048 = s.alloc_dev<int32_t>(2048u);
+      }
+      if (r == 0) {
+        std::fprintf(stderr,
+                     "hy41: CardScratch arena=%.1f MiB + persistent=%.1f MiB = %.1f MiB/card "
+                     "(saved %.1f MiB vs unaliased, mr=%d attn_tile=%d dense_tile=%d alias=%s)\n",
+                     static_cast<double>(plan.arena_bytes) / 1048576.0,
+                     static_cast<double>(plan.persistent_bytes) / 1048576.0,
+                     static_cast<double>(plan.total_scratch_bytes) / 1048576.0,
+                     static_cast<double>(plan.saved_bytes) / 1048576.0,
+                     mr, attn_mr, dense_mr, use_scratch_alias ? "on" : "off");
       }
     }
 
@@ -2210,7 +2356,7 @@ struct Model::Impl {
               lw.gu_scale_dev + static_cast<size_t>(sp.slot) * gu_sc_e,
               lw.dn_packed_dev + static_cast<size_t>(sp.slot) * dn_pk_e,
               lw.dn_scale_dev + static_cast<size_t>(sp.slot) * dn_sc_e,
-              cfg.swiglu_limit, s.mlp_gate, s.mlp_up, s.lat_out_f32, lw.int4_is_soa16);
+              cfg.swiglu_limit, s.legacy_scratch_a, s.legacy_scratch_b, s.lat_out_f32, lw.int4_is_soa16);
         }
       }
 
@@ -3082,165 +3228,188 @@ struct Model::Impl {
       }
       if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.ihc_ms += t1 - t_p0; t_p0 = t1; }
 
-      // Fused [linear_gate ; q_a_proj ; kv_a_proj (; idx_wk on DSA)] -> 1 launch instead of 4!
       const bool has_idx = !is_swa && lw.has_indexer && use_sparse_indexer && !s.idx_group_keys.empty();
       const int n_qkvg = lg_dim + cfg.q_lora_rank + 576 + (lw.qkvg_has_idx_wk ? 128 : 0);
-      lin(q, s, rows, n_qkvg, H, s.h_norm, lw.qkvg_proj, nullptr, s.qkvg_out);
-      bf16 *gate_ptr = s.gate_raw;
-      bf16 *qa_ptr = s.q_a;
-      bf16 *kva_ptr = s.kv_a;
-      bf16 *idx_ktok_ptr = has_idx ? (is_tree ? s.idx_k_tok_tree[static_cast<size_t>(cache_slot)] : s.idx_k_tok) : nullptr;
-      if (rows == 1) {
-        gate_ptr = s.qkvg_out;
-        qa_ptr = s.qkvg_out + lg_dim;
-        kva_ptr = s.qkvg_out + lg_dim + cfg.q_lora_rank;
-        if (lw.qkvg_has_idx_wk && has_idx) {
-          bf16 *fused_ktok = s.qkvg_out + lg_dim + cfg.q_lora_rank + 576;
-          if (is_tree) {
-            q.memcpy(idx_ktok_ptr, fused_ktok, 128u * sizeof(bf16));
-          } else {
-            idx_ktok_ptr = fused_ktok;
-          }
-        }
-      } else if (lw.qkvg_has_idx_wk) {
-        k_split4_rows_bf16(q, rows, lg_dim, cfg.q_lora_rank, 576, 128,
-                           s.qkvg_out, s.gate_raw, s.q_a, s.kv_a, idx_ktok_ptr);
-      } else {
-        k_split3_rows_bf16(q, rows, lg_dim, cfg.q_lora_rank, 576, s.qkvg_out, s.gate_raw, s.q_a, s.kv_a);
-      }
-      if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.sub_qkvg_ms += t1 - t_p0; pf_prof.absorb_kv_ms += t1 - t_p0; t_p0 = t1; }
-
-      // Fused M=1 q_a RMSNorm + q_b_proj Q8_G32 + kv_a store (+ DSA idx_update_groups): -54 launches/tok!
-      float *dfly_tap = (rank == 0 && dslot >= 0) ? s.dfly_lat_dev[dslot] : nullptr;
       const int qb_n = nh * cfg.qk_head_dim();
-      const bool can_fuse_qb_kv = use_fuse_qb_kv_idx && (rows == 1) && (cfg.q_lora_rank == 1536) &&
-                                  (cfg.kv_lora_rank == 512) && (cfg.qk_rope_head_dim == 64) &&
-                                  lw.q_b_proj.vnni && (lw.q_b_proj.i8_w != nullptr) && ((qb_n & 15) == 0) &&
-                                  (qa_ptr != s.q_a);
-      const bool fuse_idx_in_qb = can_fuse_qb_kv && has_idx && !is_tree && lw.qkvg_has_idx_wk && (idx_ktok_ptr != nullptr);
-      if (can_fuse_qb_kv) {
-        k_hy41_qb_qa_kv_idx_m1(
-            q, qb_n, qa_ptr, s.q_a, lw.q_a_ln, lw.q_b_proj.i8_w, lw.q_b_proj.i8_sc, lw.q_b_proj.stream_l2, s.q_full,
-            kva_ptr, lw.kv_a_ln, cfg.rms_eps, rope_theta, s.d_slots, s.d_pos,
-            is_swa, swa_ring_cap, opt.max_ctx, model::hy41_dsa_kernel_kv_mode(opt.kv_mode),
-            is_swa ? s.swa_kv_bf16[static_cast<size_t>(cache_slot)] : nullptr,
-            (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_i8[static_cast<size_t>(cache_slot)] : nullptr,
-            (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_s_f32[static_cast<size_t>(cache_slot)] : nullptr,
-            (!is_swa && opt.kv_mode != 0) ? s.dsa_kv_i4[static_cast<size_t>(cache_slot)] : nullptr,
-            (!is_swa && opt.kv_mode != 0) ? s.dsa_kv_i4_s[static_cast<size_t>(cache_slot)] : nullptr,
-            dfly_tap, is_tree ? s.d_rope_pos : nullptr,
-            fuse_idx_in_qb ? max_groups : 0,
-            fuse_idx_in_qb ? idx_ktok_ptr : nullptr,
-            fuse_idx_in_qb ? lw.idx_k_norm : nullptr,
-            fuse_idx_in_qb ? lw.idx_comp_val_w : nullptr,
-            fuse_idx_in_qb ? lw.idx_comp_gate_w : nullptr,
-            fuse_idx_in_qb ? lw.idx_comp_pos_bias : nullptr,
-            fuse_idx_in_qb ? lw.idx_comp_norm_w : nullptr,
-            fuse_idx_in_qb ? s.idx_tail_keys[static_cast<size_t>(cache_slot)] : nullptr,
-            fuse_idx_in_qb ? s.idx_group_keys[static_cast<size_t>(cache_slot)] : nullptr);
-        qa_ptr = s.q_a;
-        if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.qkv_qb_ms += t1 - t_p0; t_p0 = t1; }
-      } else {
-        // Fused q_a RMSNorm + kv_a RMSNorm/GLM-RoPE/KV-store in ONE launch (-42 launches/step!)
-        k_mla_qa_norm_and_kv_store(
-            q, rows, cfg.q_lora_rank, cfg.kv_lora_rank, cfg.qk_rope_head_dim,
-            qa_ptr, lw.q_a_ln, kva_ptr, lw.kv_a_ln, cfg.rms_eps, rope_theta,
-            s.d_slots, s.d_pos, is_swa, swa_ring_cap, opt.max_ctx, model::hy41_dsa_kernel_kv_mode(opt.kv_mode),
-            is_swa ? s.swa_kv_bf16[static_cast<size_t>(cache_slot)] : nullptr,
-            (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_i8[static_cast<size_t>(cache_slot)] : nullptr,
-            (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_s_f32[static_cast<size_t>(cache_slot)] : nullptr,
-            (!is_swa && opt.kv_mode != 0) ? s.dsa_kv_i4[static_cast<size_t>(cache_slot)] : nullptr,
-            (!is_swa && opt.kv_mode != 0) ? s.dsa_kv_i4_s[static_cast<size_t>(cache_slot)] : nullptr,
-            dfly_tap, is_tree ? s.d_rope_pos : nullptr);
-        if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.sub_qa_kv_ms += t1 - t_p0; pf_prof.absorb_kv_ms += t1 - t_p0; t_p0 = t1; }
-
-        lin(q, s, rows, qb_n, cfg.q_lora_rank, qa_ptr, lw.q_b_proj, nullptr, s.q_full);
-        if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.qkv_qb_ms += t1 - t_p0; t_p0 = t1; }
+      const int tile_step = std::max(1, attn_mr);
+      if (rows > tile_step && (is_tree || reuse_idx)) {
+        throw std::invalid_argument("hy41: tree/reuse_idx rows exceed attn_mr");
       }
-      // Fused GLM RoPE + Q8_G32 VNNI-2 XMX MLA Q-absorption (uses true depth rope_pos for ZE tree!)
-      if (lw.kv_b_uk_i8) {
-        k_mla_absorb_q_q8(q, rows, nh, s.q_full, lw.kv_b_uk_i8, lw.kv_b_uk_sc, s.q_abs, rope_pos_ptr, rope_theta);
-      } else {
-        k_mla_absorb_q(q, rows, nh, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.kv_lora_rank, cfg.v_head_dim,
-                       s.q_full, lw.kv_b_proj, s.q_abs, s.mlp_gate, s.mlp_up, rope_pos_ptr, rope_theta);
-      }
-      if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.sub_abs_q_ms += t1 - t_p0; pf_prof.idx_ms += t1 - t_p0; t_p0 = t1; }
 
-      const int32_t *sparse_ptr = nullptr;
-      int sparse_k = 0;
-      if (has_idx) {
-        if (!lw.qkvg_has_idx_wk) {
-          lin(q, s, rows, 128, H, s.h_norm, lw.idx_wk, nullptr, idx_ktok_ptr);
-        }
-        if (!is_tree && !fuse_idx_in_qb) {
-          k_idx_update_groups(
-              q, rows, max_groups, idx_ktok_ptr, lw.idx_k_norm,
-              lw.idx_comp_val_w, lw.idx_comp_gate_w, lw.idx_comp_pos_bias, lw.idx_comp_norm_w,
-              cfg.rms_eps, rope_theta, s.d_slots, s.d_pos,
-              s.idx_k_norm, s.idx_tail_keys[static_cast<size_t>(cache_slot)],
-              s.idx_group_keys[static_cast<size_t>(cache_slot)]);
-        }
-        if (!skip_idx_select) {
-          if (reuse_idx && rows > 1 && s.idx_anchor_2048 != nullptr) {
-            lin(q, s, 1, 2048, cfg.q_lora_rank, qa_ptr, lw.idx_wq_b, nullptr, s.idx_q);
-            k_idx_rope_q_tail64(q, 1, s.idx_q, rope_pos_ptr, rope_theta);
-            lin(q, s, 1, 16, H, s.h_norm, lw.idx_head_w_proj, nullptr, nullptr, s.idx_hw);
-            k_idx_score_and_select(
-                q, 1, opt.max_ctx, max_groups, s.idx_q, s.idx_hw,
-                s.idx_group_keys[static_cast<size_t>(cache_slot)],
-                s.d_slots, is_tree ? s.d_idx_hist_pos : s.d_pos, s.idx_scores, s.idx_anchor_2048, s.idx_q_tile);
-            k_idx_broadcast_verify_reuse(
-                q, rows, opt.max_ctx, is_tree, s.d_pos, is_tree ? s.d_idx_hist_pos : nullptr,
-                s.idx_anchor_2048, s.idx_topk_out, kSparseReuseLocalTail);
-          } else {
-            lin(q, s, rows, 2048, cfg.q_lora_rank, qa_ptr, lw.idx_wq_b, nullptr, s.idx_q);
-            k_idx_rope_q_tail64(q, rows, s.idx_q, rope_pos_ptr, rope_theta);
-            lin(q, s, rows, 16, H, s.h_norm, lw.idx_head_w_proj, nullptr, nullptr, s.idx_hw);
-            k_idx_score_and_select(
-                q, rows, opt.max_ctx, max_groups, s.idx_q, s.idx_hw,
-                s.idx_group_keys[static_cast<size_t>(cache_slot)],
-                s.d_slots, is_tree ? s.d_idx_hist_pos : s.d_pos, s.idx_scores, s.idx_topk_out, s.idx_q_tile);
+      // Causal sub-tile loop over attn_mr (1 iteration for decode/graphs rows<=attn_mr; 4x smaller MLA arena at c4096!)
+      // Balance penultimate tile by 16 rows (4-aligned) if tail would be 1..16 so prefill tails stay on fast XMX prefill MLA!
+      for (int r0 = 0; r0 < rows; ) {
+        int tr = std::min(tile_step, rows - r0);
+        const int rem_after = rows - (r0 + tr);
+        if (rem_after > 0 && rem_after <= 16 && tr > 32) tr -= 16;
+        const bf16 *h_norm_tile = s.h_norm + static_cast<size_t>(r0) * static_cast<size_t>(H);
+        const int32_t *slots_tile = s.d_slots + r0;
+        const int32_t *pos_tile = s.d_pos + r0;
+        const int32_t *rope_pos_tile = is_tree ? rope_pos_ptr : pos_tile;
+        bf16 *attn_out_tile = s.attn_out + static_cast<size_t>(r0) * static_cast<size_t>(H);
+        float *dfly_tap = (rank == 0 && dslot >= 0) ? (s.dfly_lat_dev[dslot] + static_cast<size_t>(r0) * 576u) : nullptr;
+
+        // Fused [linear_gate ; q_a_proj ; kv_a_proj (; idx_wk on DSA)] -> 1 launch instead of 4!
+        // M=1 uses persistent qkvg_m1 (~36 KiB) so gate_ptr stays valid without colliding with arena q_abs/o_gated!
+        bf16 *qkvg_buf = (tr == 1) ? s.qkvg_m1 : s.qkvg_out;
+        lin(q, s, tr, n_qkvg, H, h_norm_tile, lw.qkvg_proj, nullptr, qkvg_buf);
+        bf16 *gate_ptr = s.gate_raw;
+        bf16 *qa_ptr = s.q_a;
+        bf16 *kva_ptr = s.kv_a;
+        bf16 *idx_ktok_ptr = has_idx ? (is_tree ? s.idx_k_tok_tree[static_cast<size_t>(cache_slot)] : s.idx_k_tok) : nullptr;
+        if (tr == 1) {
+          gate_ptr = qkvg_buf;
+          qa_ptr = qkvg_buf + lg_dim;
+          kva_ptr = qkvg_buf + lg_dim + cfg.q_lora_rank;
+          if (lw.qkvg_has_idx_wk && has_idx) {
+            bf16 *fused_ktok = qkvg_buf + lg_dim + cfg.q_lora_rank + 576;
+            if (is_tree) {
+              q.memcpy(idx_ktok_ptr, fused_ktok, 128u * sizeof(bf16));
+            } else {
+              idx_ktok_ptr = fused_ktok;
+            }
           }
-          sparse_ptr = s.idx_topk_out;
-          sparse_k = 2048;
-        }
-      }
-
-      if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.sub_idx_only_ms += t1 - t_p0; pf_prof.idx_ms += t1 - t_p0; t_p0 = t1; }
-      const bool fuse_merge_projv =
-          use_fuse_mla_merge && (rows <= 8) && (cfg.kv_lora_rank == 512) && (cfg.qk_rope_head_dim == 64) &&
-          (lw.kv_b_uv_i8 != nullptr) && (use_dec_attn_xmx || is_tree) &&
-          (s.mla_split_acc != nullptr) && (s.mla_split_ml != nullptr);
-      const int mla_n_splits = (rows == 1) ? 16 : ((rows <= 4) ? 8 : 4);
-      k_mla_attend_latent_sinks(
-          q, rows, nh, cfg.kv_lora_rank, cfg.qk_rope_head_dim, s.q_abs, lw.sinks,
-          s.d_slots, s.d_pos, is_swa, cfg.sliding_window, swa_ring_cap, opt.max_ctx, model::hy41_dsa_kernel_kv_mode(opt.kv_mode),
-          is_swa ? s.swa_kv_bf16[static_cast<size_t>(cache_slot)] : nullptr,
-          (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_i8[static_cast<size_t>(cache_slot)] : nullptr,
-          (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_s_f32[static_cast<size_t>(cache_slot)] : nullptr,
-          (!is_swa && opt.kv_mode != 0) ? s.dsa_kv_i4[static_cast<size_t>(cache_slot)] : nullptr,
-          (!is_swa && opt.kv_mode != 0) ? s.dsa_kv_i4_s[static_cast<size_t>(cache_slot)] : nullptr,
-          sparse_ptr, sparse_k, s.o_lat,
-          (rows <= 8) ? s.mla_split_acc : nullptr,
-          (rows <= 8) ? s.mla_split_ml : nullptr,
-          is_tree ? s.d_rope_pos : nullptr,
-          tmask_ptr,
-          /*skip_merge=*/fuse_merge_projv);
-      if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.mla_ms += t1 - t_p0; t_p0 = t1; }
-      if (lw.kv_b_uv_i8) {
-        if (fuse_merge_projv) {
-          k_mla_project_v_and_gate_q8(q, rows, nh, s.o_lat, lw.kv_b_uv_i8, lw.kv_b_uv_sc, gate_ptr, s.o_gated,
-                                      s.mla_split_acc, s.mla_split_ml, lw.sinks, mla_n_splits, 16);
+        } else if (lw.qkvg_has_idx_wk) {
+          k_split4_rows_bf16(q, tr, lg_dim, cfg.q_lora_rank, 576, 128,
+                             qkvg_buf, s.gate_raw, s.q_a, s.kv_a, idx_ktok_ptr);
         } else {
-          k_mla_project_v_and_gate_q8(q, rows, nh, s.o_lat, lw.kv_b_uv_i8, lw.kv_b_uv_sc, gate_ptr, s.o_gated);
+          k_split3_rows_bf16(q, tr, lg_dim, cfg.q_lora_rank, 576, qkvg_buf, s.gate_raw, s.q_a, s.kv_a);
         }
-      } else {
-        k_mla_project_v_and_gate(q, rows, nh, cfg.qk_nope_head_dim, cfg.kv_lora_rank, cfg.v_head_dim,
-                                 s.o_lat, lw.kv_b_proj, gate_ptr, s.o_gated, s.mlp_gate, s.mlp_up);
+
+        if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.sub_qkvg_ms += t1 - t_p0; pf_prof.absorb_kv_ms += t1 - t_p0; t_p0 = t1; }
+
+        // Fused M=1 q_a RMSNorm + q_b_proj Q8_G32 + kv_a store (+ DSA idx_update_groups): -54 launches/tok!
+        const bool can_fuse_qb_kv = use_fuse_qb_kv_idx && (tr == 1) && (cfg.q_lora_rank == 1536) &&
+                                    (cfg.kv_lora_rank == 512) && (cfg.qk_rope_head_dim == 64) &&
+                                    lw.q_b_proj.vnni && (lw.q_b_proj.i8_w != nullptr) && ((qb_n & 15) == 0) &&
+                                    (qa_ptr != s.q_a);
+        const bool fuse_idx_in_qb = can_fuse_qb_kv && has_idx && !is_tree && lw.qkvg_has_idx_wk && (idx_ktok_ptr != nullptr);
+        if (can_fuse_qb_kv) {
+          k_hy41_qb_qa_kv_idx_m1(
+              q, qb_n, qa_ptr, s.q_a, lw.q_a_ln, lw.q_b_proj.i8_w, lw.q_b_proj.i8_sc, lw.q_b_proj.stream_l2, s.q_full,
+              kva_ptr, lw.kv_a_ln, cfg.rms_eps, rope_theta, slots_tile, pos_tile,
+              is_swa, swa_ring_cap, opt.max_ctx, model::hy41_dsa_kernel_kv_mode(opt.kv_mode),
+              is_swa ? s.swa_kv_bf16[static_cast<size_t>(cache_slot)] : nullptr,
+              (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_i8[static_cast<size_t>(cache_slot)] : nullptr,
+              (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_s_f32[static_cast<size_t>(cache_slot)] : nullptr,
+              (!is_swa && opt.kv_mode != 0) ? s.dsa_kv_i4[static_cast<size_t>(cache_slot)] : nullptr,
+              (!is_swa && opt.kv_mode != 0) ? s.dsa_kv_i4_s[static_cast<size_t>(cache_slot)] : nullptr,
+              dfly_tap, is_tree ? s.d_rope_pos : nullptr,
+              fuse_idx_in_qb ? max_groups : 0,
+              fuse_idx_in_qb ? idx_ktok_ptr : nullptr,
+              fuse_idx_in_qb ? lw.idx_k_norm : nullptr,
+              fuse_idx_in_qb ? lw.idx_comp_val_w : nullptr,
+              fuse_idx_in_qb ? lw.idx_comp_gate_w : nullptr,
+              fuse_idx_in_qb ? lw.idx_comp_pos_bias : nullptr,
+              fuse_idx_in_qb ? lw.idx_comp_norm_w : nullptr,
+              fuse_idx_in_qb ? s.idx_tail_keys[static_cast<size_t>(cache_slot)] : nullptr,
+              fuse_idx_in_qb ? s.idx_group_keys[static_cast<size_t>(cache_slot)] : nullptr);
+          qa_ptr = s.q_a;
+          if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.qkv_qb_ms += t1 - t_p0; t_p0 = t1; }
+        } else {
+          // Fused q_a RMSNorm + kv_a RMSNorm/GLM-RoPE/KV-store in ONE launch (-42 launches/step!)
+          k_mla_qa_norm_and_kv_store(
+              q, tr, cfg.q_lora_rank, cfg.kv_lora_rank, cfg.qk_rope_head_dim,
+              qa_ptr, lw.q_a_ln, kva_ptr, lw.kv_a_ln, cfg.rms_eps, rope_theta,
+              slots_tile, pos_tile, is_swa, swa_ring_cap, opt.max_ctx, model::hy41_dsa_kernel_kv_mode(opt.kv_mode),
+              is_swa ? s.swa_kv_bf16[static_cast<size_t>(cache_slot)] : nullptr,
+              (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_i8[static_cast<size_t>(cache_slot)] : nullptr,
+              (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_s_f32[static_cast<size_t>(cache_slot)] : nullptr,
+              (!is_swa && opt.kv_mode != 0) ? s.dsa_kv_i4[static_cast<size_t>(cache_slot)] : nullptr,
+              (!is_swa && opt.kv_mode != 0) ? s.dsa_kv_i4_s[static_cast<size_t>(cache_slot)] : nullptr,
+              dfly_tap, is_tree ? s.d_rope_pos : nullptr);
+          if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.sub_qa_kv_ms += t1 - t_p0; pf_prof.absorb_kv_ms += t1 - t_p0; t_p0 = t1; }
+
+          lin(q, s, tr, qb_n, cfg.q_lora_rank, qa_ptr, lw.q_b_proj, nullptr, s.q_full);
+          if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.qkv_qb_ms += t1 - t_p0; t_p0 = t1; }
+        }
+        // Fused GLM RoPE + Q8_G32 VNNI-2 XMX MLA Q-absorption (uses true depth rope_pos for ZE tree!)
+        if (lw.kv_b_uk_i8) {
+          k_mla_absorb_q_q8(q, tr, nh, s.q_full, lw.kv_b_uk_i8, lw.kv_b_uk_sc, s.q_abs, rope_pos_tile, rope_theta);
+        } else {
+          k_mla_absorb_q(q, tr, nh, cfg.qk_nope_head_dim, cfg.qk_rope_head_dim, cfg.kv_lora_rank, cfg.v_head_dim,
+                         s.q_full, lw.kv_b_proj, s.q_abs, s.legacy_scratch_a, s.legacy_scratch_b, rope_pos_tile, rope_theta);
+        }
+
+        if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.sub_abs_q_ms += t1 - t_p0; pf_prof.idx_ms += t1 - t_p0; t_p0 = t1; }
+
+        const int32_t *sparse_ptr = nullptr;
+        int sparse_k = 0;
+        if (has_idx) {
+          if (!lw.qkvg_has_idx_wk) {
+            lin(q, s, tr, 128, H, h_norm_tile, lw.idx_wk, nullptr, idx_ktok_ptr);
+          }
+          if (!is_tree && !fuse_idx_in_qb) {
+            k_idx_update_groups(
+                q, tr, max_groups, idx_ktok_ptr, lw.idx_k_norm,
+                lw.idx_comp_val_w, lw.idx_comp_gate_w, lw.idx_comp_pos_bias, lw.idx_comp_norm_w,
+                cfg.rms_eps, rope_theta, slots_tile, pos_tile,
+                s.idx_k_norm, s.idx_tail_keys[static_cast<size_t>(cache_slot)],
+                s.idx_group_keys[static_cast<size_t>(cache_slot)]);
+          }
+          if (!skip_idx_select) {
+            if (reuse_idx && tr > 1 && s.idx_anchor_2048 != nullptr) {
+              lin(q, s, 1, 2048, cfg.q_lora_rank, qa_ptr, lw.idx_wq_b, nullptr, s.idx_q);
+              k_idx_rope_q_tail64(q, 1, s.idx_q, rope_pos_tile, rope_theta);
+              lin(q, s, 1, 16, H, h_norm_tile, lw.idx_head_w_proj, nullptr, nullptr, s.idx_hw);
+              k_idx_score_and_select(
+                  q, 1, opt.max_ctx, max_groups, s.idx_q, s.idx_hw,
+                  s.idx_group_keys[static_cast<size_t>(cache_slot)],
+                  slots_tile, is_tree ? s.d_idx_hist_pos : pos_tile, s.idx_scores, s.idx_anchor_2048, s.idx_q_tile);
+              k_idx_broadcast_verify_reuse(
+                  q, tr, opt.max_ctx, is_tree, pos_tile, is_tree ? s.d_idx_hist_pos : nullptr,
+                  s.idx_anchor_2048, s.idx_topk_out, kSparseReuseLocalTail);
+            } else {
+              lin(q, s, tr, 2048, cfg.q_lora_rank, qa_ptr, lw.idx_wq_b, nullptr, s.idx_q);
+              k_idx_rope_q_tail64(q, tr, s.idx_q, rope_pos_tile, rope_theta);
+              lin(q, s, tr, 16, H, h_norm_tile, lw.idx_head_w_proj, nullptr, nullptr, s.idx_hw);
+              k_idx_score_and_select(
+                  q, tr, opt.max_ctx, max_groups, s.idx_q, s.idx_hw,
+                  s.idx_group_keys[static_cast<size_t>(cache_slot)],
+                  slots_tile, is_tree ? s.d_idx_hist_pos : pos_tile, s.idx_scores, s.idx_topk_out, s.idx_q_tile);
+            }
+            sparse_ptr = s.idx_topk_out;
+            sparse_k = 2048;
+          }
+        }
+
+        if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.sub_idx_only_ms += t1 - t_p0; pf_prof.idx_ms += t1 - t_p0; t_p0 = t1; }
+        const bool fuse_merge_projv =
+            use_fuse_mla_merge && (tr <= 8) && (cfg.kv_lora_rank == 512) && (cfg.qk_rope_head_dim == 64) &&
+            (lw.kv_b_uv_i8 != nullptr) && (use_dec_attn_xmx || is_tree) &&
+            (s.mla_split_acc != nullptr) && (s.mla_split_ml != nullptr);
+        const int mla_n_splits = (tr == 1) ? 16 : ((tr <= 4) ? 8 : 4);
+        k_mla_attend_latent_sinks(
+            q, tr, nh, cfg.kv_lora_rank, cfg.qk_rope_head_dim, s.q_abs, lw.sinks,
+            slots_tile, pos_tile, is_swa, cfg.sliding_window, swa_ring_cap, opt.max_ctx, model::hy41_dsa_kernel_kv_mode(opt.kv_mode),
+            is_swa ? s.swa_kv_bf16[static_cast<size_t>(cache_slot)] : nullptr,
+            (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_i8[static_cast<size_t>(cache_slot)] : nullptr,
+            (!is_swa && opt.kv_mode == 0) ? s.dsa_kv_s_f32[static_cast<size_t>(cache_slot)] : nullptr,
+            (!is_swa && opt.kv_mode != 0) ? s.dsa_kv_i4[static_cast<size_t>(cache_slot)] : nullptr,
+            (!is_swa && opt.kv_mode != 0) ? s.dsa_kv_i4_s[static_cast<size_t>(cache_slot)] : nullptr,
+            sparse_ptr, sparse_k, s.o_lat,
+            (tr <= 8) ? s.mla_split_acc : nullptr,
+            (tr <= 8) ? s.mla_split_ml : nullptr,
+            is_tree ? s.d_rope_pos : nullptr,
+            tmask_ptr,
+            /*skip_merge=*/fuse_merge_projv);
+        if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.mla_ms += t1 - t_p0; t_p0 = t1; }
+        if (lw.kv_b_uv_i8) {
+          if (fuse_merge_projv) {
+            k_mla_project_v_and_gate_q8(q, tr, nh, s.o_lat, lw.kv_b_uv_i8, lw.kv_b_uv_sc, gate_ptr, s.o_gated,
+                                        s.mla_split_acc, s.mla_split_ml, lw.sinks, mla_n_splits, 16);
+          } else {
+            k_mla_project_v_and_gate_q8(q, tr, nh, s.o_lat, lw.kv_b_uv_i8, lw.kv_b_uv_sc, gate_ptr, s.o_gated);
+          }
+        } else {
+          k_mla_project_v_and_gate(q, tr, nh, cfg.qk_nope_head_dim, cfg.kv_lora_rank, cfg.v_head_dim,
+                                   s.o_lat, lw.kv_b_proj, gate_ptr, s.o_gated, s.legacy_scratch_a, s.legacy_scratch_b);
+        }
+        if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.sub_projv_only_ms += t1 - t_p0; pf_prof.projv_o_ms += t1 - t_p0; t_p0 = t1; }
+        lin(q, s, tr, H, nh * cfg.v_head_dim, s.o_gated, lw.o_proj, nullptr, attn_out_tile);
+        if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.sub_oproj_ms += t1 - t_p0; pf_prof.projv_o_ms += t1 - t_p0; t_p0 = t1; }
+        r0 += tr;
       }
-      if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.sub_projv_only_ms += t1 - t_p0; pf_prof.projv_o_ms += t1 - t_p0; t_p0 = t1; }
-      lin(q, s, rows, H, nh * cfg.v_head_dim, s.o_gated, lw.o_proj, nullptr, s.attn_out);
-      if (pfp && rank == 0) { q.wait(); double t1 = pf_now(); pf_prof.sub_oproj_ms += t1 - t_p0; pf_prof.projv_o_ms += t1 - t_p0; t_p0 = t1; }
     }
     if (pfp) pf_sync();
   }
@@ -3261,10 +3430,16 @@ struct Model::Impl {
         k_ihc_pre_rmsnorm(q, rows, H, s.streams, lw.hc_mlp_fn, lw.hc_mlp_base, lw.hc_mlp_scale,
                           cfg.hc_magnitude, cfg.hc_eps, cfg.rms_eps, lw.post_attn_ln, s.hc_post, s.h_norm, s.ihc_part);
       }
-      lin(q, s, rows, di, H, s.h_norm, lw.dense_gate, nullptr, s.mlp_gate);
-      lin(q, s, rows, di, H, s.h_norm, lw.dense_up, nullptr, s.mlp_up);
-      k_silu_mul_bf16(q, rows * di, s.mlp_gate, s.mlp_up, s.mlp_gate);
-      lin(q, s, rows, H, di, s.mlp_gate, lw.dense_down, nullptr, s.mlp_out);
+      const int dstep = std::max(1, dense_mr);
+      for (int r0 = 0; r0 < rows; r0 += dstep) {
+        const int tr = std::min(dstep, rows - r0);
+        const bf16 *h_norm_tile = s.h_norm + static_cast<size_t>(r0) * static_cast<size_t>(H);
+        bf16 *mlp_out_tile = s.mlp_out + static_cast<size_t>(r0) * static_cast<size_t>(H);
+        lin(q, s, tr, di, H, h_norm_tile, lw.dense_gate, nullptr, s.mlp_gate);
+        lin(q, s, tr, di, H, h_norm_tile, lw.dense_up, nullptr, s.mlp_up);
+        k_silu_mul_bf16(q, tr * di, s.mlp_gate, s.mlp_up, s.mlp_gate);
+        lin(q, s, tr, H, di, s.mlp_gate, lw.dense_down, nullptr, mlp_out_tile);
+      }
     }
     return allreduce_rmsnorm_ihc(rows, H, &CardScratch::mlp_out, 0, /*norm_kind=*/1, 1, next_spec);
   }
@@ -4624,6 +4799,9 @@ std::vector<std::vector<int32_t>> Model::accept(const std::vector<SpecAccept> &a
                 m_->cfg.rms_eps, m_->cfg.dsa_rope_theta,
                 any_shift ? cs_r.d_tree_path : nullptr, cs_r.idx_tree_descs_dev);
           } else {
+            if (n > m_->attn_mr) {
+              throw std::invalid_argument("hy41::accept: tree rows exceed attn_mr");
+            }
             q.memcpy(cs_r.d_slots, lin_slots.data(), static_cast<size_t>(n) * sizeof(int32_t));
             q.memcpy(cs_r.d_pos, lin_pos.data(), static_cast<size_t>(n) * sizeof(int32_t));
             for (int lid = 0; lid < m_->cfg.layers; ++lid) {
