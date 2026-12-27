@@ -193,6 +193,8 @@ struct CardWeights {
 
   template <typename T>
   T *alloc_dev(size_t n) {
+    // Layers load on several threads: an allocation never overlaps another one or an upload on this card.
+    std::lock_guard<std::mutex> lk(upload_mu);
     T *p = static_cast<T *>(sycl::aligned_alloc_device(64, std::max<size_t>(n * sizeof(T), 64), *q));
     if (!p) throw std::runtime_error("hy41: sycl::aligned_alloc_device OOM");
     dev_allocs.push_back(p);
