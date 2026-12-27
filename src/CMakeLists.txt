@@ -15,6 +15,7 @@
 # Archs contribute their sources through src/arch/<id>/sources.cmake (cmake/Xenithium.cmake: xenithium_arch_sources).
 # Changed in 2026 by nxtlvltech for an unofficial Qwen4-35B-A3B / Arc Pro B70 port (not upstream; see NOTICE, CHANGES.md).
 
+option(XENITHIUM_EXPERIMENTAL_FITQ2 "Build the experimental FITQ 2.0 manifest/decoder backend" OFF)
 option(XENITHIUM_NEMOCHONK "Build the experimental dual-B60 NemoChonk Preview runtime" OFF)
 set(XENITHIUM_ARCHS common qwen38 qwen35 llama flint deepseek41 ds41 muse nemo inkling2 nemotron_h dory2 hy41 ling33 CACHE INTERNAL "arch modules under src/arch/")
 if(XENITHIUM_NEMOCHONK)
@@ -55,6 +56,12 @@ add_library(xenithium_model STATIC
   ${XENITHIUM_ARCH_HOST})
 xenithium_host(xenithium_model)
 target_link_libraries(xenithium_model PUBLIC xenithium_util xenithium_pack Threads::Threads)
+
+if(XENITHIUM_EXPERIMENTAL_FITQ2)
+  add_library(xenithium_fitq2 STATIC fitq2/manifest.cpp fitq2/decode.cpp)
+  xenithium_host(xenithium_fitq2)
+  target_link_libraries(xenithium_fitq2 PUBLIC xenithium_model xenithium_util xenithium_pack)
+endif()
 # ds41 host sources (device_weights.hpp -> iq_experts.hpp) include the kernels' portable bodies as "ds41/iqk_body.hpp"
 target_include_directories(xenithium_model PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/kernels)
 

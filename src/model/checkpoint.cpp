@@ -168,7 +168,7 @@ std::vector<TensorInfo> read_safetensors_header(const std::string &path, ShardIn
   return out;
 }
 
-Checkpoint Checkpoint::open(const std::string &dir, bool cross_check_index) {
+Checkpoint Checkpoint::open(const std::string &dir, bool cross_check_index, bool skip_fitq_pads) {
   namespace fs = std::filesystem;
   Checkpoint ck;
   ck.dir_ = fs::absolute(dir).lexically_normal().string();
@@ -185,6 +185,7 @@ Checkpoint Checkpoint::open(const std::string &dir, bool cross_check_index) {
     const auto shard = static_cast<uint32_t>(ck.shards_.size());
     ck.shards_.push_back(std::move(si));
     for (auto &t : ts) {
+      if (skip_fitq_pads && (t.name == "__fitq_shard_pad" || t.name.rfind("__fitq_pad_", 0) == 0)) continue;
       t.shard = shard;
       ck.tensors_.push_back(std::move(t));
     }
