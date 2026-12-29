@@ -1410,7 +1410,7 @@ sycl::event attn_fa_merge(sycl::queue &q, const GqaShape &s, int m, const int32_
     // No gate: one item per (tail group, item, 16-dim chunk), its 8 rows in one load per unit: a fifth of the messages of the
     // per-row form below, which matters at 40+ units. The same sums in the same order (a last bit may differ: fused multiply-adds).
     const size_t its = static_cast<size_t>(tp.tail) * NI * kDc;
-    return q.parallel_for<GqaFaMergeRowsK<G, QB, D>>(sycl::nd_range<1>(its, NI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    return q.parallel_for<GqaFaMergeRowsK<G, QB, D>>(sycl::nd_range<1>(its, NI < 32 ? NI : 32), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
       const size_t id = it.get_global_id(0);
       const int dc = static_cast<int>(id % kDc), i = static_cast<int>((id / kDc) % NI), tu = static_cast<int>(id / (kDc * NI));
       const int g = whole + tu, blk = g / hkv, kvh = g % hkv;
@@ -1686,6 +1686,214 @@ bool muse_pf_i8() {
   return v;
 }
 
+// ---- XEN_MUSE_PF_ATTN=i8 at head_dim 128: 16 rows per item ----
+// attn_fa's int8 q.k / bf16 P.V arithmetic in the same order (the same bits for a whole work-group); only the work split and the staging differ.
+// attn_fa loads every B operand from SLM for one DPAS of 8 rows: 24 KB per item and tile, more than SLM delivers in the time the DPAS take. Here an
+// item owns 16 rows of its head, so an operand feeds two DPAS, a staged tile serves QB = 32 rows, and the next tile is staged into the other half of
+// the SLM while this one is computed (one barrier per tile).
+template <int G, bool FL> class MusePfI8K;
+template <int G, bool FL>
+sycl::event attn_pf_i8(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const bf16 *qb, bf16 *attn, FaTail tp) {
+  constexpr int QB = 32, kD = 128, kDc = kD / 16, kC8 = kD / 32, NI = QB / 16 * G;
+  static_assert(NI <= 32, "ESIMD work-groups stay at <= 32 items");
+  constexpr float kmul = 0.08838834764831845f;  // 1 / sqrt(128)
+  constexpr int kVo = kC8 * kSubs * kOp8, kHalf = kVo + kSubs * kDc * kOpBytes;  // K operands, V operands of one tile: 24 KB
+  constexpr int kPart = 8 * kD + 16;  // attn_fa's partial of 8 rows (attn_fa_merge reads it)
+  constexpr int kUnits = 2 * kSubs * 2;  // (K | V, 16 tokens, 64 dims)
+  const int hq = s.hq(), hkv = s.hkv(), W = (m + QB - 1) / QB * hkv, tail = tp.tail, split = tail ? tp.split : 1, whole = W - tail;
+  const int win = FL ? s.window : 0, ring = FL ? c.ring_pages : 0;
+  const uint8_t *kp = c.k, *vp = c.v;
+  const float *ksp = c.ks, *vsp = c.vs;
+  const int32_t *pages = c.pages;
+  float *tbuf = tp.buf;
+  return q.parallel_for<MusePfI8K<G, FL>>(sycl::nd_range<1>(static_cast<size_t>(whole + tail * split) * NI, NI), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    esimd::slm_init<2 * kHalf + NI * kC8 * 512>();
+    const int gg = static_cast<int>(it.get_group(0)), i = static_cast<int>(it.get_local_id(0));
+    const bool part = gg >= whole;
+    const int tu = part ? (gg - whole) / split : 0, sp = part ? (gg - whole) % split : 0, g = part ? whole + tu : gg;
+    const int blk = g / hkv, kvh = g % hkv, r0 = blk * QB, nrows = m - r0 < QB ? m - r0 : QB, p0 = pos_word[0] + r0, ntok = p0 + nrows;
+    int ntiles = (ntok + kTile - 1) / kTile, tlo = 0;
+    if constexpr (FL) tlo = win > 0 && p0 + 1 > win ? (p0 + 1 - win) / kTile : 0;
+    if (part) {
+      const int t0 = tlo, span = ntiles - t0;
+      tlo = t0 + span * sp / split, ntiles = t0 + span * (sp + 1) / split;
+    }
+    auto slot_of = [&](int t) SYCL_ESIMD_FUNCTION { return (static_cast<size_t>(pages[FL && ring > 0 ? t % ring : t]) * hkv + kvh) * kPage; };
+    const int rg = i / G, h = i % G;
+    const uint32_t q_at = static_cast<uint32_t>(2 * kHalf + i * kC8 * 512);  // the item's q codes [32 dims][row]: in registers the body would spill
+    esimd::simd<float, 16> sq;
+    esimd::simd<int32_t, 16> rpos;
+#pragma unroll
+    for (int r = 0; r < 16; ++r) {
+      const int j = rg * 16 + r, jj = j < nrows ? j : 0;
+      rpos[r] = p0 + jj;
+      const esimd::simd<float, kD> f = esimd::block_load<bf16, kD>(qb + (static_cast<size_t>(r0 + jj) * hq + kvh * G + h) * kD);
+      const float amax = esimd::hmax<float>(esimd::simd<float, kD>(esimd::abs(f)));
+      float sv = 0.f, inv = 0.f;
+      if (amax > 0.f) inv = esimd::div_ieee(127.f, amax), sv = esimd::div_ieee(amax, 127.f);
+      esimd::simd<float, kD> th = esimd::rnde<float, kD>(esimd::simd<float, kD>(f * inv));
+      th = esimd::max(esimd::min(th, 127.f), -127.f);
+      esimd::simd<int8_t, kD> qv = th;
+#pragma unroll
+      for (int cc = 0; cc < kC8; ++cc) esimd::slm_block_store<int8_t, 32>(q_at + static_cast<uint32_t>(cc * 512 + r * 32), qv.template select<32, 1>(cc * 32));
+      sq[r] = sv * kmul;
+    }
+    constexpr auto pfp = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
+    auto prefetch = [&](int t) SYCL_ESIMD_FUNCTION {
+      if (t >= ntiles) return;
+      const size_t slot = slot_of(t);
+      if (i < kUnits) {
+        const bool isv = i >= kUnits / 2;
+        const int uu = i % (kUnits / 2);
+        esimd::prefetch_2d<uint8_t, 64, 16>((isv ? vp : kp) + slot * kD, kD - 1, kPage - 1, kD - 1, (uu % 2) * 64, (uu / 2) * 16, pfp);
+      } else if (i < kUnits + 8) {  // the tile's scales, a 64-byte line per item
+        const int l = i - kUnits;
+        esimd::prefetch<uint32_t, 16>(reinterpret_cast<const uint32_t *>(l < 4 ? ksp : vsp) + slot + (l % 4) * 16, pfp);
+      }
+    };
+    auto stage = [&](int t) SYCL_ESIMD_FUNCTION {
+      if (t >= ntiles) return;
+      const size_t slot = slot_of(t);
+      const uint32_t at = static_cast<uint32_t>(((t - tlo) & 1) * kHalf);
+      const int nt = ntok - t * kTile;
+#pragma unroll 1
+      for (int u = i; u < kUnits; u += NI) {
+        const bool isv = u >= kUnits / 2;
+        const int uu = u % (kUnits / 2), sub = uu / 2, gw = uu % 2;
+        esimd::simd<uint8_t, 1024> raw = esimd::load_2d<uint8_t, 64, 16>((isv ? vp : kp) + slot * kD, kD - 1, kPage - 1, kD - 1, gw * 64, sub * 16);
+        if (!isv) {
+          auto r32 = raw.template bit_cast_view<uint32_t, 16, 16>();
+#pragma unroll
+          for (int c2 = 0; c2 < 2; ++c2) {
+            esimd::simd<uint32_t, 128> kd = r32.template select<16, 1, 8, 1>(0, c2 * 8), bd;
+#pragma unroll
+            for (int pp = 0; pp < 8; ++pp) bd.template select<16, 1>(pp * 16) = kd.template select<16, 8>(pp);
+            esimd::slm_block_store<uint32_t, 128>(at + static_cast<uint32_t>(((gw * 2 + c2) * kSubs + sub) * kOp8), bd);
+          }
+          continue;
+        }
+        const int live = nt - sub * 16;
+        if (live < 16) {
+#pragma unroll 1
+          for (int tk = live > 0 ? live : 0; tk < 16; ++tk) raw.template select<64, 1>(tk * 64) = 0;
+        }
+        auto r2 = raw.template bit_cast_view<int8_t, 16, 64>();
+#pragma unroll
+        for (int d4 = 0; d4 < 4; ++d4) {
+          const esimd::simd<int8_t, kOp> sb = r2.template select<16, 1, 16, 1>(0, d4 * 16);
+          const esimd::simd<float, kOp> f = sb;
+          const esimd::simd<bf16, kOp> b = f;
+          esimd::slm_block_store<bf16, kOp>(at + static_cast<uint32_t>(kVo + (sub * kDc + gw * 4 + d4) * kOpBytes), v_operand(b));
+        }
+      }
+    };
+    esimd::simd<float, 2 * kDc * 128> oa(0.f);  // [half][16 dims][row]
+    esimd::simd<float, 16> m_run(-INFINITY), l_run(0.f);
+    const esimd::simd<int32_t, kTile> ti(0, 1);
+    prefetch(tlo + 1);
+    prefetch(tlo + 2);
+    stage(tlo);
+#pragma unroll 1
+    for (int t = tlo; t < ntiles; ++t) {
+      esimd::barrier();  // tile t is staged, tile t - 1 has no reader left
+      stage(t + 1);
+      prefetch(t + 3);
+      const uint32_t at = static_cast<uint32_t>(((t - tlo) & 1) * kHalf);
+      const int t0 = t * kTile, nt = ntok - t0 < kTile ? ntok - t0 : kTile;
+      const size_t slot = slot_of(t);
+      const esimd::simd<float, kTile> ks = esimd::block_load<float, kTile>(ksp + slot), vs = esimd::block_load<float, kTile>(vsp + slot);
+      esimd::simd<float, 2 * kSubs * 128> S;  // [half][16 tokens][row]; int32 sums until the softmax reads them
+      auto Si = S.template bit_cast_view<int32_t>();
+      Si = 0;
+#pragma unroll
+      for (int c8 = 0; c8 < kC8; ++c8) {
+        esimd::simd<int8_t, 512> qa = esimd::slm_block_load<int8_t, 512>(q_at + static_cast<uint32_t>(c8 * 512));
+#pragma unroll
+        for (int sub = 0; sub < kSubs; ++sub) {
+          const esimd::simd<int8_t, kOp8> b = esimd::slm_block_load<int8_t, kOp8>(at + static_cast<uint32_t>((c8 * kSubs + sub) * kOp8));
+#pragma unroll
+          for (int hf = 0; hf < 2; ++hf)
+            Si.template select<128, 1>((hf * kSubs + sub) * 128) = xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t, xmx::dpas_argument_type::s8, xmx::dpas_argument_type::s8, 128, kOp8, 256>(
+                esimd::simd<int32_t, 128>(Si.template select<128, 1>((hf * kSubs + sub) * 128)), b, esimd::simd<int8_t, 256>(qa.template select<256, 1>(hf * 256)));
+        }
+      }
+      bool open = t0 + kTile <= p0;  // no row masks anything in this tile
+      if constexpr (FL) open = open && (win <= 0 || t0 > p0 + nrows - 1 - win);
+      esimd::simd<float, 16> alv;
+#pragma unroll
+      for (int r = 0; r < 16; ++r) {
+        const int rb = (r / 8) * kSubs * 128 + (r % 8) * 16;
+        esimd::simd<float, kTile> sv;
+#pragma unroll
+        for (int sub = 0; sub < kSubs; ++sub) sv.template select<16, 1>(sub * 16) = esimd::simd<int32_t, 16>(Si.template select<16, 1>(rb + sub * 128));
+        sv = sv * static_cast<float>(sq[r]);
+        sv *= ks;
+        const int rp = rpos[r];
+        esimd::simd_mask<kTile> dead(0);
+        if (!open) {
+          dead = (ti + t0 > rp) | (ti >= nt);
+          if constexpr (FL) {
+            if (win > 0) dead |= ti + t0 <= rp - win;
+          }
+          sv.merge(esimd::simd<float, kTile>(-INFINITY), dead);
+        }
+        const float mt = esimd::hmax<float>(sv), mo = m_run[r], mx = mo > mt ? mo : mt;
+        const float mn = mx == -INFINITY ? 0.f : mx;  // no live token yet: the state stays (exp(-inf) = 0)
+        const esimd::simd<float, 1> al = esimd::exp(esimd::simd<float, 1>(mo - mn));
+        esimd::simd<float, kTile> pe = esimd::exp(esimd::simd<float, kTile>(sv - mn));
+        if (!open) pe.merge(esimd::simd<float, kTile>(0.f), dead);
+        l_run[r] = l_run[r] * static_cast<float>(al[0]) + esimd::reduce<float>(pe, std::plus<>());
+        m_run[r] = mx;
+        pe *= vs;
+        if (!open) pe.merge(esimd::simd<float, kTile>(0.f), dead);  // an unwritten slot's scale may be anything
+#pragma unroll
+        for (int sub = 0; sub < kSubs; ++sub) S.template select<16, 1>(rb + sub * 128) = pe.template select<16, 1>(sub * 16);
+        alv[r] = al[0];
+      }
+      if ((alv != 1.f).any()) {
+#pragma unroll
+        for (int r = 0; r < 16; ++r) {
+          const float a = alv[r];
+#pragma unroll
+          for (int dc = 0; dc < kDc; ++dc) oa.template select<16, 1>(((r / 8) * kDc + dc) * 128 + (r % 8) * 16) *= a;
+        }
+      }
+#pragma unroll
+      for (int sub = 0; sub < kSubs; ++sub) {
+        if (sub * 16 >= nt) continue;
+        const esimd::simd<bf16, 128> h0 = esimd::simd<float, 128>(S.template select<128, 1>(sub * 128)), h1 = esimd::simd<float, 128>(S.template select<128, 1>((kSubs + sub) * 128));
+#pragma unroll
+        for (int dc = 0; dc < kDc; ++dc) {
+          const esimd::simd<bf16, kOp> b = esimd::slm_block_load<bf16, kOp>(at + static_cast<uint32_t>(kVo + (sub * kDc + dc) * kOpBytes));
+          oa.template select<128, 1>(dc * 128) = xmx::dpas<8, 8, float, float, bf16, bf16>(esimd::simd<float, 128>(oa.template select<128, 1>(dc * 128)), b, h0);
+          oa.template select<128, 1>((kDc + dc) * 128) = xmx::dpas<8, 8, float, float, bf16, bf16>(esimd::simd<float, 128>(oa.template select<128, 1>((kDc + dc) * 128)), b, h1);
+        }
+      }
+    }
+#pragma unroll
+    for (int hf = 0; hf < 2; ++hf) {
+      if (part) {  // laid out as attn_fa's items: (8-row group, head)
+        float *pb = tbuf + (static_cast<size_t>(tu * split + sp) * (QB / 8 * G) + (rg * 2 + hf) * G + h) * kPart;
+#pragma unroll
+        for (int dc = 0; dc < kDc; ++dc) esimd::block_store<float, 128>(pb + dc * 128, oa.template select<128, 1>((hf * kDc + dc) * 128));
+        esimd::block_store<float, 8>(pb + 8 * kD, m_run.template select<8, 1>(hf * 8));
+        esimd::block_store<float, 8>(pb + 8 * kD + 8, l_run.template select<8, 1>(hf * 8));
+        continue;
+      }
+#pragma unroll
+      for (int r = 0; r < 8; ++r) {
+        const int j = rg * 16 + hf * 8 + r;
+        if (j >= nrows) continue;
+        const float L = l_run[hf * 8 + r];
+        esimd::simd<bf16, kD> a;
+#pragma unroll
+        for (int dc = 0; dc < kDc; ++dc) a.template select<16, 1>(dc * 16) = esimd::simd<float, 16>(oa.template select<16, 1>((hf * kDc + dc) * 128 + r * 16) / L);
+        esimd::block_store<bf16, kD>(attn + (static_cast<size_t>(r0 + j) * hq + kvh * G + h) * kD, a);
+      }
+    }
+  });
+}
+
 template <QsaKv KV, int G>
 sycl::event muse_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const gqa_bf16 *qb, gqa_bf16 *attn,
                     bool windowed, const GqaTrainedPrefill *trained = nullptr, const L2AheadSet *ahead = nullptr) {
@@ -1720,6 +1928,14 @@ sycl::event muse_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
         return e;
       };
       return seg <= 0 && m > 32 ? run.template operator()<32>() : run.template operator()<16>();
+    }
+  }
+  if constexpr (KV == QsaKv::i8) {
+    static const bool wide = [] { const char *e = std::getenv("XEN_MUSE_PF_ROWS16"); return !e || std::string(e) != "0"; }();
+    if (wide && !use_trained && g_fa_dec.seg_m == 0 && !g_fa_dec.on && m > kMusePfRows && muse_pf_i8()) {
+      const FaTail t = windowed && !loc_split ? FaTail{} : fa_tail_plan<2 * G>(q, (m + 31) / 32 * s.hkv(), windowed ? kFaSplitMax : full_split);
+      sycl::event e = windowed ? attn_pf_i8<G, true>(q, s, m, c, pos_word, qb, attn, t) : attn_pf_i8<G, false>(q, s, m, c, pos_word, qb, attn, t);
+      return t.tail ? attn_fa_merge<G, 32, 128>(q, s, m, pos_word, nullptr, 0, attn, t) : e;
     }
   }
   constexpr int QB = 16;
