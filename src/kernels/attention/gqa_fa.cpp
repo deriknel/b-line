@@ -1687,7 +1687,7 @@ bool muse_pf_i8() {
 }
 
 // ---- XEN_MUSE_PF_ATTN=i8 at head_dim 128: 16 rows per item ----
-// attn_fa's int8 q.k / bf16 P.V arithmetic in the same order (the same bits for a whole work-group); only the work split and the staging differ.
+// attn_fa's int8 q.k / bf16 P.V arithmetic in the same order (a last fp32 bit may differ); only the work split and the staging differ.
 // attn_fa loads every B operand from SLM for one DPAS of 8 rows: 24 KB per item and tile, more than SLM delivers in the time the DPAS take. Here an
 // item owns 16 rows of its head, so an operand feeds two DPAS, a staged tile serves QB = 32 rows, and the next tile is staged into the other half of
 // the SLM while this one is computed (one barrier per tile).
@@ -1958,9 +1958,8 @@ sycl::event muse_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c,
       return seg <= 0 && m > 32 ? run.template operator()<32>() : run.template operator()<16>();
     }
   }
-  if constexpr (KV == QsaKv::i8) {
-    static const bool wide = [] { const char *e = std::getenv("XEN_MUSE_PF_ROWS16"); return !e || std::string(e) != "0"; }();
-    if (wide && !use_trained && g_fa_dec.seg_m == 0 && !g_fa_dec.on && m > kMusePfRows && muse_pf_i8()) {
+  if constexpr (KV == QsaKv::i8 && G == 16) {  // one and two cards; 8 q heads per kv head (four cards) keep attn_fa below
+    if (!use_trained && g_fa_dec.seg_m == 0 && !g_fa_dec.on && m > kMusePfRows && muse_pf_i8()) {
       const FaTail t = windowed && !loc_split ? FaTail{} : fa_tail_plan<2 * G>(q, (m + 31) / 32 * s.hkv(), windowed ? kFaSplitMax : full_split);
       sycl::event e = windowed ? attn_pf_i8<G, true>(q, s, m, c, pos_word, qb, attn, t) : attn_pf_i8<G, false>(q, s, m, c, pos_word, qb, attn, t);
       return t.tail ? attn_fa_merge<G, 32, 128>(q, s, m, pos_word, nullptr, 0, attn, t) : e;
