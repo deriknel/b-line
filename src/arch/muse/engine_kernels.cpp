@@ -1290,10 +1290,12 @@ void kv_compact_i4(sycl::queue &q, uint8_t *kcache, uint8_t *vcache, uint32_t *k
   });
 }
 
-class KvCompactI4LayersK;
-void kv_compact_i4_layers(sycl::queue &q, const KvCompactLayer *tab, int layers, int kv_heads, int64_t pos0, const int32_t *path_d, int keep, int slot_id) {
+template <int kBytes, int kScales> class KvCompactLayersK;
+// kBytes: a row's K (or V) codes per kv head; kScales: its 32-bit scales
+template <int kBytes, int kScales>
+static void kv_compact_layers(sycl::queue &q, const KvCompactLayer *tab, int layers, int kv_heads, int64_t pos0, const int32_t *path_d, int keep, int slot_id) {
   if (keep <= 1 || layers < 1) return;
-  q.parallel_for<KvCompactI4LayersK>(sycl::nd_range<1>(static_cast<size_t>(layers) * kv_heads * 64, 64), [=](sycl::nd_item<1> it) {
+  q.parallel_for<KvCompactLayersK<kBytes, kScales>>(sycl::nd_range<1>(static_cast<size_t>(layers) * kv_heads * kBytes, kBytes), [=](sycl::nd_item<1> it) {
     const int gi = static_cast<int>(it.get_group(0)), kh = gi % kv_heads;
     const int tid = static_cast<int>(it.get_local_id(0));
     const KvCompactLayer t = tab[gi / kv_heads];
@@ -1306,16 +1308,22 @@ void kv_compact_i4_layers(sycl::queue &q, const KvCompactLayer *tab, int layers,
         const int64_t dpg = t.page_table && t.ring_pages == 0 ? static_cast<int64_t>(t.page_table[static_cast<size_t>(slot_id) * static_cast<size_t>(t.slot_pages) + static_cast<size_t>(dp >> 6)]) : page_base + (t.ring_pages > 0 ? ((dp >> 6) % t.ring_pages) : (dp >> 6));
         const size_t ss = (static_cast<size_t>(spg) * kv_heads + kh) * 64 + static_cast<size_t>(sp & 63);
         const size_t ds = (static_cast<size_t>(dpg) * kv_heads + kh) * 64 + static_cast<size_t>(dp & 63);
-        t.k[ds * 64 + tid] = t.k[ss * 64 + tid];
-        t.v[ds * 64 + tid] = t.v[ss * 64 + tid];
-        if (tid < 2) {
-          t.ks[ds * 2 + tid] = t.ks[ss * 2 + tid];
-          t.vs[ds * 2 + tid] = t.vs[ss * 2 + tid];
+        t.k[ds * kBytes + tid] = t.k[ss * kBytes + tid];
+        t.v[ds * kBytes + tid] = t.v[ss * kBytes + tid];
+        if (tid < kScales) {
+          t.ks[ds * kScales + tid] = t.ks[ss * kScales + tid];
+          t.vs[ds * kScales + tid] = t.vs[ss * kScales + tid];
         }
       }
       sycl::group_barrier(it.get_group());
     }
   });
+}
+void kv_compact_i4_layers(sycl::queue &q, const KvCompactLayer *tab, int layers, int kv_heads, int64_t pos0, const int32_t *path_d, int keep, int slot_id) {
+  kv_compact_layers<64, 2>(q, tab, layers, kv_heads, pos0, path_d, keep, slot_id);
+}
+void kv_compact_i8_layers(sycl::queue &q, const KvCompactLayer *tab, int layers, int kv_heads, int64_t pos0, const int32_t *path_d, int keep, int slot_id) {
+  kv_compact_layers<128, 1>(q, tab, layers, kv_heads, pos0, path_d, keep, slot_id);
 }
 
 // ---- gated output (the gqa merge's rounding points) -----------------------------------------------------------------

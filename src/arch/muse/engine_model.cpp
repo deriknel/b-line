@@ -362,8 +362,10 @@ struct EngineModel::Impl {
   int step_rows = 16;
   int head_rows = 16;
   // Up to four sequences keep 16 rows: measured on 4x B60, 4 x 8 rows (27.5 ms) yields no more than 4 x 4 (21.7 ms).
-  static constexpr int kWideFrom = 5;
-  int step_rows_for(int sequences) const { return sequences >= kWideFrom ? step_rows : 16; }
+  // XEN_MUSE_WIDE_FROM (2..16) moves the switch.
+  int wide_from = 5;
+  int tree_seqs = 1;  // XEN_MUSE_TREE_SEQS (1..8): steps of up to this many sequences verify trees
+  int step_rows_for(int sequences) const { return sequences >= wide_from ? step_rows : 16; }
   bool step_graph_new = false;  // the last run recorded its step graph (step_recorded: not a step time), step_rows > 16 only
   double cost_c0 = 16.0, cost_c1 = 0.36;  // spec_cost: ms = c0 + c1 x rows (XEN_MUSE_STEP_COST="c0,c1")
   int copy_max_rows = 16;
@@ -1103,6 +1105,11 @@ struct EngineModel::Impl {
       double a = 0, b = 0;
       if (std::sscanf(ce, "%lf,%lf", &a, &b) == 2 && a > 0 && b >= 0) cost_c0 = a, cost_c1 = b;
     }
+    if (const char *we = std::getenv("XEN_MUSE_WIDE_FROM"); we && *we) {
+      wide_from = std::atoi(we);
+      if (wide_from < 2 || wide_from > 16) fail("XEN_MUSE_WIDE_FROM: 2..16");
+    }
+    if (const char *ts = std::getenv("XEN_MUSE_TREE_SEQS"); ts && *ts) tree_seqs = std::clamp(std::atoi(ts), 1, 8);
     const int slots_lim = step_rows > 16 ? 16 : 8;
     if (opts.slots < 1 || opts.slots > slots_lim) fail("slots must be in 1.." + std::to_string(slots_lim) + " (got " + std::to_string(opts.slots) + ")");
     num_slots = opts.slots;
@@ -1927,7 +1934,7 @@ struct EngineModel::Impl {
     dop.conf_cut = opts.drafter_cut;
     dop.tree = opts.drafter_tree;
     dop.tree_cut = 0.0;
-    dop.tree_seqs = 1;
+    dop.tree_seqs = tree_seqs;
     dop.tree_temp = (wide_tree_rows > 16) ? 1.4 : 1.0;
     if (const char *te = std::getenv("XEN_DFLASH_TREE_TEMP"); te && *te) {
       const double tv = std::atof(te);
@@ -4337,7 +4344,7 @@ std::vector<int32_t> EngineModel::first_drafts(int slot, int32_t first, int dept
 // Both known only with XEN_MUSE_STEP_ROWS > 16: at 16 the depth stays draft_depth(n), as before.
 bool EngineModel::step_recorded() const { return impl_->step_rows > 16 && impl_->step_graph_new; }
 double EngineModel::spec_cost(int sequences, int rows) const {
-  return impl_->step_rows > 16 && sequences >= Impl::kWideFrom ? impl_->cost_c0 + impl_->cost_c1 * sequences * rows : 0.0;
+  return impl_->step_rows > 16 && sequences >= impl_->wide_from ? impl_->cost_c0 + impl_->cost_c1 * sequences * rows : 0.0;
 }
 
 void EngineModel::verify(const std::vector<SpecSeg> &segs) {
@@ -4536,18 +4543,19 @@ std::vector<std::vector<int32_t>> EngineModel::accept(const std::vector<SpecAcce
           for (int r = 0; r < x.n; ++r) ph[r] = static_cast<int32_t>(x.path[r]);
           qc.memcpy(pd, ph, static_cast<size_t>(x.n) * sizeof(int32_t));
           static const bool one_launch = [] { const char *e = std::getenv("XEN_MUSE_COMPACT1"); return !e || std::string(e) != "0"; }();
-          if (impl_->kv_i4 && !impl_->kv_swa_i8 && impl_->cfg.head_dim == 128 && one_launch) {
+          if (((impl_->kv_i4 && !impl_->kv_swa_i8) || impl_->kv_i8) && impl_->cfg.head_dim == 128 && one_launch) {
             auto &tab = impl_->compact_tab[static_cast<size_t>(c)];
             if (!tab) {
               const size_t NL = static_cast<size_t>(impl_->cfg.layers);
               std::vector<gpu::KvCompactLayer> t(NL);
               for (size_t l = 0; l < NL; ++l)
-                t[l] = {S.kv_k4[l], S.kv_v4[l], S.kv_ks4[l], S.kv_vs4[l], S.ring_pages[l], S.slot_pages[l],
-                        S.ring_pages[l] == 0 ? S.page_table_glob : nullptr};
+                t[l] = {impl_->kv_i8 ? reinterpret_cast<uint8_t *>(S.kv_k8[l]) : S.kv_k4[l], impl_->kv_i8 ? reinterpret_cast<uint8_t *>(S.kv_v8[l]) : S.kv_v4[l],
+                        impl_->kv_i8 ? reinterpret_cast<uint32_t *>(S.kv_ks[l]) : S.kv_ks4[l], impl_->kv_i8 ? reinterpret_cast<uint32_t *>(S.kv_vs[l]) : S.kv_vs4[l],
+                        S.ring_pages[l], S.slot_pages[l], S.ring_pages[l] == 0 ? S.page_table_glob : nullptr};
               tab = impl_->alloc<gpu::KvCompactLayer>(c, NL);
               qc.memcpy(tab, t.data(), NL * sizeof(t[0])).wait();
             }
-            gpu::kv_compact_i4_layers(qc, tab, impl_->cfg.layers, KVHl, p0, pd, x.n, slot);
+            (impl_->kv_i8 ? gpu::kv_compact_i8_layers : gpu::kv_compact_i4_layers)(qc, tab, impl_->cfg.layers, KVHl, p0, pd, x.n, slot);
           } else
           for (int l = 0; l < impl_->cfg.layers; ++l) {
             const int spg = S.slot_pages[static_cast<size_t>(l)];
@@ -4669,7 +4677,7 @@ void EngineModel::warm_up_done() {
 }
 
 bool EngineModel::verifies_trees(std::span<const int> slots, std::span<const int>) const {
-  return impl_->dflash != nullptr && impl_->opts.drafter_tree > 0 && slots.size() == 1;
+  return impl_->dflash != nullptr && impl_->opts.drafter_tree > 0 && static_cast<int>(slots.size()) <= impl_->tree_seqs;
 }
 
 bool EngineModel::device_sample() const {

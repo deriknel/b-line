@@ -114,7 +114,7 @@ void kv_compact_i8(sycl::queue &q, int8_t *kcache, int8_t *vcache, float *kscale
 void kv_compact_i4(sycl::queue &q, uint8_t *kcache, uint8_t *vcache, uint32_t *kscale, uint32_t *vscale,
                    int kv_heads, int head_dim, int ring_pages, int64_t pos0, const int32_t *path_d, int keep,
                    int slot_id = 0, int slot_pages = 0, const int32_t *page_table = nullptr);
-// kv_compact_i4 for every layer in one launch (tab: device-readable, one entry per layer).
+// kv_compact_i4 / kv_compact_i8 (head_dim 128) for every layer in one launch (tab: device-readable, one entry per layer).
 struct KvCompactLayer {
   uint8_t *k, *v;
   uint32_t *ks, *vs;
@@ -122,6 +122,7 @@ struct KvCompactLayer {
   const int32_t *page_table = nullptr;
 };
 void kv_compact_i4_layers(sycl::queue &q, const KvCompactLayer *tab, int layers, int kv_heads, int64_t pos0, const int32_t *path_d, int keep, int slot_id);
+void kv_compact_i8_layers(sycl::queue &q, const KvCompactLayer *tab, int layers, int kv_heads, int64_t pos0, const int32_t *path_d, int keep, int slot_id);
 
 // XEN_MUSE_FAST_HELPERS=1: the ESIMD forms of qk_prep_i4, the unrotating gate and swiglu (off by default)
 bool fast_helpers();
