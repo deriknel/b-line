@@ -74,6 +74,14 @@ void qk_prep_i8(sycl::queue &q, const float *q_in, const float *k_in, const floa
                 int slot_id = 0, int slot_pages = 0,
                 const int32_t *row_slots = nullptr, const int32_t *row_pos = nullptr, const int32_t *row_rope_pos = nullptr,
                 const int32_t *page_table = nullptr);
+void qk_prep_i8(sycl::queue &q, const bf16 *q_in, const bf16 *k_in, const bf16 *v_in, bf16 *q_out, int8_t *kcache, int8_t *vcache,
+                float *kscale, float *vscale, int rows, int64_t pos0, const float *inv_freq, int heads, int kv_heads, int head_dim,
+                float qk_scale, float eps, bool rope, int ring_pages,
+                const int32_t *pos_word = nullptr, const int32_t *tree_depths = nullptr,
+                int ld_q = 0, int ld_k = 0, int ld_v = 0,
+                int slot_id = 0, int slot_pages = 0,
+                const int32_t *row_slots = nullptr, const int32_t *row_pos = nullptr, const int32_t *row_rope_pos = nullptr,
+                const int32_t *page_table = nullptr);
 
 // Same prep with an int4 KV cache (QsaKv::i4 of gqa_fa): randomized Hadamard rotation (1/sqrt(128)) * H_128 * diag(s)
 // on Q, K, and V, then per-64-dim asymmetric int4 [0..15] packed uint8 [pages][kv_heads][64][64] + packed (bf16 s, bf16 z)
@@ -125,6 +133,8 @@ void gate_unrot_fast_f32(sycl::queue &q, const bf16 *attn, const float *gate, in
 void gate_apply(sycl::queue &q, bf16 *attn, const float *gate, int n);
 void gate_apply_strided(sycl::queue &q, bf16 *attn, const float *gate, int rows, int cols, int ld_gate);
 void gate_apply_strided_qat_prequant(sycl::queue &q, const bf16 *attn, const float *gate, int rows, int cols, int ld_gate,
+                                     int8_t *aq, float *sa, bf16 *rs_bf16);
+void gate_apply_strided_qat_prequant(sycl::queue &q, const bf16 *attn, const bf16 *gate, int rows, int cols, int ld_gate,
                                      int8_t *aq, float *sa, bf16 *rs_bf16);
 
 // Unrotate Hadamard-rotated V attention output ((1/sqrt(128)) * D * H_128 * attn) per 128-dim head and apply sigmoid gate.

@@ -2219,12 +2219,11 @@ struct EngineModel::Impl {
       return;
     }
     host_lanes = fab.host_staged();
-    if (C == 4) {
-      const char *w = std::getenv("XEN_MUSE_PF_WAVE"); wave_n = w ? std::min(8, std::max(0, std::atoi(w))) : 0;
-      const char *k = std::getenv("XEN_MUSE_PF_SKEW"); wave_skew = k ? std::max(1, std::atoi(k)) : 1;
-    } else {
+    const char *w = std::getenv("XEN_MUSE_PF_WAVE"); wave_n = w ? std::min(8, std::max(0, std::atoi(w))) : 0;
+    const char *k = std::getenv("XEN_MUSE_PF_SKEW"); wave_skew = k ? std::max(1, std::atoi(k)) : 1;
+    if (host_lanes && wave_n > 0) {  // the wave waits on the peer-written flags, which this path does not have
+      std::fprintf(stderr, "muse: XEN_MUSE_PF_WAVE ignored (needs direct-peer cards)\n");
       wave_n = 0;
-      wave_skew = 1;
     }
     lane_stride_b = kernels::muse_lane_stride(cfg.hidden);
     const size_t R = static_cast<size_t>(rows_max), B = lane_stride_b;
@@ -2526,9 +2525,9 @@ struct EngineModel::Impl {
   }
   bool pf_b16() const {  // XEN_MUSE_PF_BF16=1: the lanes' GEMMs write bf16 (the same buffers, half used): half the traffic of every output and of its reader
     static const bool on = env_on("XEN_MUSE_PF_BF16");
-    return on && pf_rs() && kv_i4 && !kv_swa_i8;
+    return on && (C == 2 ? kv_i4 || kv_i8 : pf_rs() && kv_i4 && !kv_swa_i8);
   }
-  bool parts_or_wave_possible() { return C == 4 && !row_split && lane_n > 0 && wave_n > 0 && wave_layers_ready(); }
+  bool parts_or_wave_possible() { return (C == 2 || C == 4) && !row_split && lane_n > 0 && wave_n > 0 && wave_layers_ready(); }
 
   // The wave path's per-layer requirements (run()'s wave_ok over every layer and card), checked once.
   bool wave_layers_ready() {
@@ -2801,8 +2800,9 @@ struct EngineModel::Impl {
     // stages behind lane i-1, so one lane's PCIe exchange hides under the other lanes' GEMM / attention. Per layer, 9 stages:
     //   0 qkvg GEMM   1 qk_prep + attention + gate   2 o GEMM + quant + send1   3 wait1 + pair requant + send2   4 wait2 + tail (post-norm, rmsnorm, prequant)
     //   5 gate/up GEMM + swiglu   6 down GEMM + quant + send1   7 wait1 + requant + send2   8 wait2 + tail
+    // Two cards need one hop: stages 3 and 7 are empty and the tail waits for the first hop's rows.
     // Each lane owns a private qat_aq/sa/rs region (row r0 at r0 * maxK) so no lane's prequant aliases another lane's GEMM input.
-    const bool wave_ok = !graft_on && C == 4 && l_lo == 0 && l_hi == cfg.layers && wave_n > 0 && lane_n > 0 && tp_col && fuse_pair_norm && rows >= 256 && !do_p && !tap0 && !debug && !sp.decode_head &&
+    const bool wave_ok = !graft_on && (C == 2 || C == 4) && l_lo == 0 && l_hi == cfg.layers && wave_n > 0 && lane_n > 0 && tp_col && fuse_pair_norm && rows >= 256 && !do_p && !tap0 && !debug && !sp.decode_head &&
         !sp.multi_slot && !sp.is_tree && qat_used(rows) && [&] {
           for (int l = 0; l < cfg.layers; ++l)
             for (int c = 0; c < C; ++c) {
@@ -2876,13 +2876,17 @@ struct EngineModel::Impl {
         LaneCard &L = lx[static_cast<size_t>(c)], &P = lx[static_cast<size_t>(c ^ 1)];
         const int par = static_cast<int>(use & 1u);
         const uint32_t val = use % 4094u + 1u;
-        sycl::event e1 = kernels::muse_lane_quant(fab.compute(static_cast<size_t>(c)), S.o_f + static_cast<size_t>(r0) * D, m, D,
-                                                  L.send1 + static_cast<size_t>(r0) * B, L.have1[i] ? &L.ev1[i] : nullptr);
+        sycl::queue &q = fab.compute(static_cast<size_t>(c));
+        uint8_t *blob = L.send1 + static_cast<size_t>(r0) * B;
+        const sycl::event *dep = L.have1[i] ? &L.ev1[i] : nullptr;
+        sycl::event e1 = b16 ? kernels::muse_lane_quant(q, reinterpret_cast<const bf16 *>(S.o_f) + static_cast<size_t>(r0) * D, m, D, blob, dep)
+                             : kernels::muse_lane_quant(q, S.o_f + static_cast<size_t>(r0) * D, m, D, blob, dep);
         L.ev1[i] = L.side->memcpy(P.recv1[par] + static_cast<size_t>(r0) * B, L.send1 + static_cast<size_t>(r0) * B, static_cast<size_t>(m) * B, e1);
         L.side->memcpy(P.flags + lane_flag_off(0, par, i), L.tab + static_cast<size_t>(val) * 4, 16);  // (in-order queue: the flag lands after the rows)
         L.have1[i] = true;
       };
       auto mid = [&](int c, int i, int r0, int m, uint32_t use) {
+        if (C == 2) return;
         CardState &S = cs[static_cast<size_t>(c)];
         LaneCard &L = lx[static_cast<size_t>(c)], &O = lx[static_cast<size_t>(c ^ 2)];
         sycl::queue &q = fab.compute(static_cast<size_t>(c));
@@ -2919,9 +2923,10 @@ struct EngineModel::Impl {
               tl.qat ? aqp(c, r0) : nullptr, tl.qat ? sap(c, r0) : nullptr, tl.qat ? rsp(c, r0) : nullptr, ng_pad_D);
           return;
         }
-        kernels::muse_lane_wait(q, L.flags + lane_flag_off(1, par, i), val, lane_err(c));
+        const uint8_t *own = C == 4 ? L.send2 : L.send1, *peer = C == 4 ? L.recv2[par] : L.recv1[par];
+        kernels::muse_lane_wait(q, L.flags + lane_flag_off(C == 4 ? 1 : 0, par, i), val, lane_err(c));
         kernels::muse_lane_post_norm_rmsnorm_qat(
-            q, L.send2 + static_cast<size_t>(r0) * B, L.recv2[par] + static_cast<size_t>(r0) * B, S.res + static_cast<size_t>(r0) * D, tl.post, tl.next, D,
+            q, own + static_cast<size_t>(r0) * B, peer + static_cast<size_t>(r0) * B, S.res + static_cast<size_t>(r0) * D, tl.post, tl.next, D,
             cfg.post_norm_eps, cfg.rms_eps, m, tl.centered, tl.write_xn ? S.xn + static_cast<size_t>(r0) * D : nullptr,
             tl.qat ? aqp(c, r0) : nullptr, tl.qat ? sap(c, r0) : nullptr, tl.qat ? rsp(c, r0) : nullptr, ng_pad_D);
         (void)ngD;
@@ -2970,7 +2975,10 @@ struct EngineModel::Impl {
                                 S.kv_vs4[static_cast<size_t>(l)], m, pos0_single + r0, S.inv_freq, Hl, KVHl, HD, cfg.qk_scale, cfg.rms_eps, local,
                                 S.ring_pages[static_cast<size_t>(l)], posw, nullptr, QKVGl_w, QKVGl_w, QKVGl_w, sid, spg, nullptr, nullptr, nullptr, pt);
               else if (lay_i8)
-                gpu::qk_prep_i8(q, q_ptr, k_ptr, v_ptr, qb, S.kv_k8[static_cast<size_t>(l)], S.kv_v8[static_cast<size_t>(l)], S.kv_ks[static_cast<size_t>(l)],
+                b16 ? gpu::qk_prep_i8(q, q_b16, q_b16 + QDl, q_b16 + QDl + KVDl, qb, S.kv_k8[static_cast<size_t>(l)], S.kv_v8[static_cast<size_t>(l)], S.kv_ks[static_cast<size_t>(l)],
+                                S.kv_vs[static_cast<size_t>(l)], m, pos0_single + r0, S.inv_freq, Hl, KVHl, HD, cfg.qk_scale, cfg.rms_eps, local,
+                                S.ring_pages[static_cast<size_t>(l)], posw, nullptr, QKVGl_w, QKVGl_w, QKVGl_w, sid, spg, nullptr, nullptr, nullptr, pt)
+                    : gpu::qk_prep_i8(q, q_ptr, k_ptr, v_ptr, qb, S.kv_k8[static_cast<size_t>(l)], S.kv_v8[static_cast<size_t>(l)], S.kv_ks[static_cast<size_t>(l)],
                                 S.kv_vs[static_cast<size_t>(l)], m, pos0_single + r0, S.inv_freq, Hl, KVHl, HD, cfg.qk_scale, cfg.rms_eps, local,
                                 S.ring_pages[static_cast<size_t>(l)], posw, nullptr, QKVGl_w, QKVGl_w, QKVGl_w, sid, spg, nullptr, nullptr, nullptr, pt);
               else
@@ -3003,7 +3011,8 @@ struct EngineModel::Impl {
                 b16 ? gpu::gate_apply_unrot128_strided_qat_prequant(q, ab, q_b16 + QDl + 2 * KVDl, m, QDl, QKVGl_w, aqp(c, r0), sap(c, r0), rsp(c, r0))
                     : gpu::gate_apply_unrot128_strided_qat_prequant(q, ab, q_ptr + QDl + 2 * KVDl, m, QDl, QKVGl_w, aqp(c, r0), sap(c, r0), rsp(c, r0));
               else
-                gpu::gate_apply_strided_qat_prequant(q, ab, q_ptr + QDl + 2 * KVDl, m, QDl, QKVGl_w, aqp(c, r0), sap(c, r0), rsp(c, r0));
+                b16 ? gpu::gate_apply_strided_qat_prequant(q, ab, q_b16 + QDl + 2 * KVDl, m, QDl, QKVGl_w, aqp(c, r0), sap(c, r0), rsp(c, r0))
+                    : gpu::gate_apply_strided_qat_prequant(q, ab, q_ptr + QDl + 2 * KVDl, m, QDl, QKVGl_w, aqp(c, r0), sap(c, r0), rsp(c, r0));
               break;
             }
             case 2:

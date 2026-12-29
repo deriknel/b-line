@@ -236,7 +236,7 @@ inline esimd::simd<uint32_t, kRsWords> rs_take(uint32_t *slot, uint64_t wait_cyc
 template <class T> struct MuseRsQuantK;
 template <class T> struct MuseRsSumK;
 struct MuseLaneWait3K;
-struct MuseLaneQuantK;
+template <class T> struct MuseLaneQuantK;
 struct MuseLaneRequantK;
 struct MuseLaneWaitK;
 
@@ -747,21 +747,22 @@ sycl::event muse_pair_post_norm_rmsnorm_qat(
 }
 
 
-sycl::event muse_lane_quant(sycl::queue &q, const float *part, int rows, int n, uint8_t *blob, const sycl::event *dep) {
+template <class T>
+static sycl::event muse_lane_quant_t(sycl::queue &q, const T *part, int rows, int n, uint8_t *blob, const sycl::event *dep) {
   if (rows < 1 || n < kGroupCols || (n % kGroupCols) != 0) throw std::invalid_argument("muse_lane_quant: shape");
   const int ng = n / kGroupCols;
   const size_t stride = muse_lane_stride(n);
   const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(ng);
   return q.submit([&](sycl::handler &h) {
     if (dep) h.depends_on(*dep);
-    h.parallel_for<MuseLaneQuantK>(sycl::range<1>(total), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
+    h.parallel_for<MuseLaneQuantK<T>>(sycl::range<1>(total), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
       const size_t i = id[0];
       const size_t row = i / static_cast<size_t>(ng);
       const int g = static_cast<int>(i % static_cast<size_t>(ng));
       esimd::simd<float, kGroupCols> v;
 #pragma unroll
       for (int ch = 0; ch < kChunksPerGroup; ++ch)
-        v.template select<kChunk, 1>(ch * kChunk) = esimd::block_load<float, kChunk>(part + row * static_cast<size_t>(n) + static_cast<size_t>(g) * kGroupCols + static_cast<size_t>(ch) * kChunk);
+        v.template select<kChunk, 1>(ch * kChunk) = esimd::simd<float, kChunk>(esimd::block_load<T, kChunk>(part + row * static_cast<size_t>(n) + static_cast<size_t>(g) * kGroupCols + static_cast<size_t>(ch) * kChunk));
       esimd::simd<uint32_t, kI8CodeWords> codes;
       esimd::simd<uint32_t, kI8SubGroups / 2> sw;
       i8_quant_256(v, codes, sw);
@@ -771,6 +772,8 @@ sycl::event muse_lane_quant(sycl::queue &q, const float *part, int rows, int n, 
     });
   });
 }
+sycl::event muse_lane_quant(sycl::queue &q, const float *part, int rows, int n, uint8_t *blob, const sycl::event *dep) { return muse_lane_quant_t(q, part, rows, n, blob, dep); }
+sycl::event muse_lane_quant(sycl::queue &q, const bf16 *part, int rows, int n, uint8_t *blob, const sycl::event *dep) { return muse_lane_quant_t(q, part, rows, n, blob, dep); }
 
 sycl::event muse_lane_pair_requant(sycl::queue &q, int rows, int n, const uint8_t *own, const uint8_t *peer, uint8_t *out, const sycl::event *dep) {
   if (rows < 1 || n < kGroupCols || (n % kGroupCols) != 0) throw std::invalid_argument("muse_lane_pair_requant: shape");

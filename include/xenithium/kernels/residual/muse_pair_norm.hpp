@@ -56,6 +56,7 @@ sycl::event muse_pair_post_norm_rmsnorm_qat(
 constexpr size_t muse_lane_stride(int n) { return static_cast<size_t>(n) + static_cast<size_t>(n / 32) * 2; }
 // part (fp32 [rows][n]) -> blob rows (same quantisation as the in-kernel int8 wire). dep: an earlier event the stores must follow.
 sycl::event muse_lane_quant(sycl::queue &q, const float *part, int rows, int n, uint8_t *blob, const sycl::event *dep);
+sycl::event muse_lane_quant(sycl::queue &q, const sycl::ext::oneapi::bfloat16 *part, int rows, int n, uint8_t *blob, const sycl::event *dep);
 // pair = deq(own) + deq(peer) (fp32), re-quantised into out (hop 2's payload).
 sycl::event muse_lane_pair_requant(sycl::queue &q, int rows, int n, const uint8_t *own, const uint8_t *peer, uint8_t *out, const sycl::event *dep);
 // One work-item spins until *flag == expect, then fences. Bounded: a timeout sets error[0] (sticky; later waits return at once), and the
