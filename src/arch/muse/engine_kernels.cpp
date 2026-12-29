@@ -1355,10 +1355,10 @@ static void gate_apply_strided_qat_prequant_t(sycl::queue &q, const bf16 *attn, 
   const int ng_pad = (ng + 15) & ~15;
   constexpr int kWg = 64;
   q.parallel_for<GateApplyStridedQatPrequantK<T>>(sycl::nd_range<1>(static_cast<size_t>(rows) * ng * kWg, kWg), [=](sycl::nd_item<1> it) {
-    const size_t grp = it.get_group(0);
+    const uint32_t grp = static_cast<uint32_t>(it.get_group(0));  // 32-bit: 64-bit divisions are emulated
     const int lid = static_cast<int>(it.get_local_id(0));
-    const int r = static_cast<int>(grp / ng);
-    const int g = static_cast<int>(grp % ng);
+    const int r = static_cast<int>(grp / static_cast<uint32_t>(ng));
+    const int g = static_cast<int>(grp % static_cast<uint32_t>(ng));
     const int col0 = g * 256 + lid * 4;
     bf16 atmp[4];
     T gtmp[4];
@@ -1549,10 +1549,10 @@ static void swiglu_qat_prequant_t(sycl::queue &q, const T *gu, int inter, int ro
   const int ng_pad = (ng + 15) & ~15;
   constexpr int kWg = 64;
   q.parallel_for<SwiGluQatPrequantK<T>>(sycl::nd_range<1>(static_cast<size_t>(rows) * ng * kWg, kWg), [=](sycl::nd_item<1> it) {
-    const size_t grp = it.get_group(0);
+    const uint32_t grp = static_cast<uint32_t>(it.get_group(0));  // 32-bit: 64-bit divisions are emulated
     const int lid = static_cast<int>(it.get_local_id(0));
-    const int r = static_cast<int>(grp / ng);
-    const int g = static_cast<int>(grp % ng);
+    const int r = static_cast<int>(grp / static_cast<uint32_t>(ng));
+    const int g = static_cast<int>(grp % static_cast<uint32_t>(ng));
     const int col0 = g * 256 + lid * 4;
     const size_t row_off2 = static_cast<size_t>(r) * (static_cast<size_t>(2) * inter);
     T gtmp[4], utmp[4];

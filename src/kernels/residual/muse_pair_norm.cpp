@@ -88,27 +88,29 @@ inline esimd::simd<float, kGroupCols> i8_exchange_256(
 // ---- lane-exchange helpers (quantise / dequantise one 256-column group; same arithmetic as i8_exchange_256) ----
 inline void i8_quant_256(esimd::simd<float, kGroupCols> vals, esimd::simd<uint32_t, kI8CodeWords> &codes,
                          esimd::simd<uint32_t, kI8SubGroups / 2> &sw) SYCL_ESIMD_FUNCTION {
-  esimd::simd<bf16, kI8SubGroups> scales_b;
+  // the largest of every 32 columns, all 8 sub-groups at once
+  esimd::simd<float, 256> a = esimd::abs(vals);
+  esimd::simd<float, 128> a1 = esimd::max<float, 128>(a.template select<128, 2>(0), a.template select<128, 2>(1));
+  esimd::simd<float, 64> a2 = esimd::max<float, 64>(a1.template select<64, 2>(0), a1.template select<64, 2>(1));
+  esimd::simd<float, 32> a3 = esimd::max<float, 32>(a2.template select<32, 2>(0), a2.template select<32, 2>(1));
+  esimd::simd<float, 16> a4 = esimd::max<float, 16>(a3.template select<16, 2>(0), a3.template select<16, 2>(1));
+  const esimd::simd<float, kI8SubGroups> amax = esimd::max<float, 8>(a4.template select<8, 2>(0), a4.template select<8, 2>(1));
+  const esimd::simd<bf16, kI8SubGroups> raw_b = amax * (1.0f / 127.0f);
+  esimd::simd<float, kI8SubGroups> sc = raw_b;
+  const esimd::simd_mask<kI8SubGroups> is_nan = sc != sc, is_zero = sc <= 1e-30f;
+  sc.merge(1.0f, is_zero);
+  esimd::simd<float, kI8SubGroups> inv = 1.0f / sc;
+  inv.merge(0.0f, is_nan | is_zero);
 #pragma unroll
   for (int b = 0; b < kI8SubGroups; ++b) {
-    const esimd::simd<float, kI8Group> v = vals.template select<kI8Group, 1>(b * kI8Group);
-    const float amax = esimd::hmax<float>(esimd::abs(v));
-    const bf16 sb = static_cast<bf16>(amax * (1.0f / 127.0f));
-    const float sc_raw = static_cast<float>(sb);
-    const bool is_nan = !(sc_raw == sc_raw);
-    const bool is_zero = (!is_nan) && (sc_raw <= 1e-30f);
-    const float sc = is_zero ? 1.0f : sc_raw;
-    const float inv_s = (is_zero || is_nan) ? 0.0f : (1.0f / sc);
-    esimd::simd<float, kI8Group> c(0.0f);
-    if (!is_nan && !is_zero) {
-      c = esimd::rnde<float, kI8Group>(v * inv_s);
-      c = esimd::min<float, kI8Group>(esimd::max<float, kI8Group>(c, esimd::simd<float, kI8Group>(-127.0f)),
-                                      esimd::simd<float, kI8Group>(127.0f));
-    }
+    // inv is 0 for an all-zero or NaN sub-group; a NaN product takes the zero code, where the clamp would make it a bound
+    esimd::simd<float, kI8Group> c = esimd::rnde<float, kI8Group>(esimd::simd<float, kI8Group>(vals.template select<kI8Group, 1>(b * kI8Group)) * static_cast<float>(inv[b]));
+    c.merge(0.0f, c != c);
+    c = esimd::min<float, kI8Group>(esimd::max<float, kI8Group>(c, esimd::simd<float, kI8Group>(-127.0f)), esimd::simd<float, kI8Group>(127.0f));
     esimd::simd<uint8_t, kI8Group> cb = esimd::convert<uint8_t>(esimd::convert<int32_t>(c) + 127);
     codes.template select<kI8Group / 4, 1>(b * (kI8Group / 4)) = cb.template bit_cast_view<uint32_t>().read();
-    scales_b[b] = static_cast<bf16>(sc);
   }
+  const esimd::simd<bf16, kI8SubGroups> scales_b = sc;
   sw = mail::pack_bf16<kI8SubGroups>(scales_b);
 }
 inline esimd::simd<float, kGroupCols> i8_deq_256(esimd::simd<uint32_t, kI8CodeWords> codes,
@@ -755,10 +757,10 @@ static sycl::event muse_lane_quant_t(sycl::queue &q, const T *part, int rows, in
   const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(ng);
   return q.submit([&](sycl::handler &h) {
     if (dep) h.depends_on(*dep);
-    h.parallel_for<MuseLaneQuantK<T>>(sycl::range<1>(total), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
-      const size_t i = id[0];
-      const size_t row = i / static_cast<size_t>(ng);
-      const int g = static_cast<int>(i % static_cast<size_t>(ng));
+    // a work-group per row: the row and the column group come without a division (64-bit ones are emulated and were most of this kernel's time)
+    h.parallel_for<MuseLaneQuantK<T>>(sycl::nd_range<1>(total, static_cast<size_t>(ng)), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+      const size_t row = it.get_group(0);
+      const int g = static_cast<int>(it.get_local_id(0));
       esimd::simd<float, kGroupCols> v;
 #pragma unroll
       for (int ch = 0; ch < kChunksPerGroup; ++ch)
@@ -782,10 +784,9 @@ sycl::event muse_lane_pair_requant(sycl::queue &q, int rows, int n, const uint8_
   const size_t total = static_cast<size_t>(rows) * static_cast<size_t>(ng);
   return q.submit([&](sycl::handler &h) {
     if (dep) h.depends_on(*dep);
-    h.parallel_for<MuseLaneRequantK>(sycl::range<1>(total), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
-      const size_t i = id[0];
-      const size_t row = i / static_cast<size_t>(ng);
-      const int g = static_cast<int>(i % static_cast<size_t>(ng));
+    h.parallel_for<MuseLaneRequantK>(sycl::nd_range<1>(total, static_cast<size_t>(ng)), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+      const size_t row = it.get_group(0);
+      const int g = static_cast<int>(it.get_local_id(0));
       const uint8_t *ro = own + row * stride;
       const uint8_t *rp = peer + row * stride;
       const size_t cb = static_cast<size_t>(g) * kGroupCols, sb = static_cast<size_t>(n) + static_cast<size_t>(g) * 16;
