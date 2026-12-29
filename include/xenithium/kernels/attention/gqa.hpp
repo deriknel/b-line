@@ -162,6 +162,7 @@ struct GqaCache {
   // page (p / 64) % ring_pages; the page table then needs ring_pages entries per slot). It must hold a window plus the
   // rows of a step / chunk: ring_pages >= (window + rows - 2) / 64 + 2 (checked; window 513 at 8 rows: 10 pages).
   int ring_pages = 0;
+  bool dec_i8 = false;  // gqa_attn_fa_muse, full layers: this decode call runs the int8 q.k kernel (gqa_muse_dec_i8)
   // Per physical page and kv head the elementwise min / max of its written keys, bf16 [pages][hkv][256]
   // (null: no bounds; then GqaStep::select must be 0). A prefill's K write (gqa_rows, gqa_kv_rows) keeps them; a decode step's pages get theirs from gqa_bounds_page.
   gqa_bf16 *kmin = nullptr, *kmax = nullptr;
@@ -456,6 +457,9 @@ sycl::event gqa_attn_fa_trained(sycl::queue &q, const GqaShape &s, int m, const 
 // (single-segment) or m / seg_m segments of seg_m rows each described by seg_rec[seg][kSegRec] (kSegPos, kSegSlot,
 // optional kSegTree) over c.pages[slot * c.slot_pages]; windowed layers (window > 0 with the ring's pages) or full NoPE.
 // The XMX fa body (attn_fa, G 16, QB 16), tail split.
+// XEN_MUSE_DEC_ATTN=i8 (opt-in): whether a decode call of one sequence, m rows from position pos on, is faster on the int8 q.k
+// kernel (GqaCache::dec_i8; int8 KV, 16 q heads per kv head). A recorded step holds one of the two: the choice belongs in its key.
+bool gqa_muse_dec_i8(int m, int64_t pos);
 sycl::event gqa_attn_fa_muse(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const gqa_bf16 *qb,
                              gqa_bf16 *attn, bool windowed, const int32_t *tree_rec = nullptr,
                              const int32_t *seg_rec = nullptr, int seg_m = 0,

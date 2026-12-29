@@ -387,8 +387,8 @@ struct EngineModel::Impl {
     uint64_t used = 0;  // step_graph_use at its last replay: a full cache gives up the least recently used one
   };
   uint64_t step_graph_use = 0;
-  // (n_segs, seg_m, feat_mode, par0, is_tree, qat, multi_slot, slot0_or_neg1, graft_active, is_verify)
-  using StepGraphKey = std::tuple<int, int, int, uint32_t, bool, bool, bool, int, bool, bool>;
+  // (n_segs, seg_m, feat_mode, par0, is_tree, qat, multi_slot, slot0_or_neg1, graft_active, is_verify, dec_i8)
+  using StepGraphKey = std::tuple<int, int, int, uint32_t, bool, bool, bool, int, bool, bool, bool>;
   kernels::L2AheadPool ahead_pool;  // XEN_MUSE_AHEAD's lists: before the graphs that read them, so freed after
   std::map<StepGraphKey, StepGraphEntry> step_graphs;
   bool graphs_on = true;
@@ -2681,6 +2681,7 @@ struct EngineModel::Impl {
     if (sp.multi_slot && (sp.n_segs < 1 || sp.n_segs > (step_rows > 16 ? 16 : 8) || sp.seg_m < 1 || sp.seg_m > 16 || rows > step_rows))
       fail("run: invalid multi_slot shape " + std::to_string(sp.n_segs) + "x" + std::to_string(sp.seg_m));
     const int64_t pos0_single = sp.multi_slot ? 0 : pos[static_cast<size_t>(sp.slot0)];
+    const bool dec_i8 = sp.decode_head && !sp.multi_slot && kv_i8 && kernels::gqa_muse_dec_i8(rows, pos0_single);
     const bool rs = row_split && rows > 1;
     const bool do_p = prof && !rs && (rows <= 32 || std::getenv("XEN_MUSE_PROF_PF") != nullptr);  // XEN_MUSE_PROF_PF: phase-profile prefill chunks too (sync per phase)
     const bool tap0 = debug && !sp.multi_slot && pos0_single == 0;
@@ -3254,6 +3255,7 @@ struct EngineModel::Impl {
           } else {
             gc.pages = pt_base + static_cast<size_t>(sp.slot0) * spg;
             gc.slot_pages = 0;
+            gc.dec_i8 = dec_i8;
             // XEN_MUSE_PF_KV_STAGE: a prompt chunk's query blocks each re-read the slot's whole global KV prefix. From
             // host RAM that is PCIe-bound and grows with depth; copy the used pages once per layer into VRAM scratch
             // (contiguous, identity page table) and attend there. Host RAM stays the canonical copy.
@@ -3595,7 +3597,7 @@ struct EngineModel::Impl {
     }
     };
     if (use_graph) {
-      const StepGraphKey gkey{sp.n_segs, sp.seg_m, sp.feat_mode, pf_parity & 1u, sp.is_tree, qat_used(rows), sp.multi_slot, sp.multi_slot ? -1 : sp.slot0, graft_on, sp.is_verify};
+      const StepGraphKey gkey{sp.n_segs, sp.seg_m, sp.feat_mode, pf_parity & 1u, sp.is_tree, qat_used(rows), sp.multi_slot, sp.multi_slot ? -1 : sp.slot0, graft_on, sp.is_verify, dec_i8};
       auto git = step_graphs.find(gkey);
       step_graph_new = git == step_graphs.end();
       bool replayed = false;
