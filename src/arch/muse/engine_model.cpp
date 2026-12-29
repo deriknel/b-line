@@ -2462,7 +2462,7 @@ struct EngineModel::Impl {
   //   g: gate | up, during the exchange before it (256 of every s bytes, default 1024)
   //   r: the rate of the exchanges' prefetches in GB/s (default 300; 0: at once)
   //   ga: the next bytes of gate | up, during window attention after o; ra: the rate there (default 250)
-  // Four cards with the int4 KV and the reduce-scatter wire. Hints only: the results are the same bits.
+  // Four cards with the int4 KV and the reduce-scatter wire, or two cards with the int8 wire (q and g only). Hints only: the results are the same bits.
   std::array<int, 7> ahead_b = [] {
     std::array<int, 7> v{0, 0, 0, 1024, 300, 0, 250};
     const char *e = std::getenv("XEN_MUSE_AHEAD");
@@ -3109,7 +3109,7 @@ struct EngineModel::Impl {
         }
         if (do_p && ran_pq) { for (int cc = 0; cc < C; ++cc) sync_q(cc); auto t1 = now(); PA.prequant_ms += ms(t0, t1); t0 = t1; }
       }
-      const bool dec_ahead = sp.decode_head && rows <= 32 && C == 4 && kv_i4 && fuse_pair_norm && !lane_here && qat_onednn && D % 128 == 0 && cs[0].wire.i8 && cs[0].wire.rs;
+      const bool dec_ahead = sp.decode_head && rows <= 32 && ((C == 4 && kv_i4 && cs[0].wire.rs) || (C == 2 && tp_col)) && fuse_pair_norm && !lane_here && qat_onednn && D % 128 == 0 && cs[0].wire.i8;
       const int QKVGl = 2 * QDl + 2 * KVDl;
       const bool cir = [&] {
         if (!corr_in_readers || C != 4 || !layer_is_i4(l) || !fuse_pair_norm || lane_here || !tp_col || debug || rows > 32 || !sp.decode_head) return false;

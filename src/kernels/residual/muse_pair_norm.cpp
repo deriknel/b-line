@@ -39,7 +39,10 @@ inline esimd::simd<float, kGroupCols> i8_exchange_256(
     uint32_t *slot,
     uint64_t wait_cycles,
     uint32_t *error,
-    uint32_t spin_backoff) SYCL_ESIMD_FUNCTION {
+    uint32_t spin_backoff,
+    const L2AheadSet *ahead = nullptr,  // weights to bring into L2 while the other card's codes travel: item's share of items
+    int item = 0,
+    int items = 1) SYCL_ESIMD_FUNCTION {
   esimd::simd<uint32_t, kI8CodeWords> mine_codes;
   esimd::simd<bf16, kI8SubGroups> mine_scales_b;
   esimd::simd<float, kGroupCols> own_q;
@@ -67,6 +70,7 @@ inline esimd::simd<float, kGroupCols> i8_exchange_256(
   const esimd::simd<uint32_t, kI8SubGroups / 2> mine_sw = mail::pack_bf16<kI8SubGroups>(mine_scales_b);
   mail::mail_send<kI8CodeWords>(peer_slot, mine_codes, kPairMailEmpty, mail::kNanWord);
   mail::mail_send<kI8SubGroups / 2>(peer_slot + kI8CodeWords, mine_sw, kPairMailEmpty, mail::kNanPairWord);
+  if (ahead) l2_ahead(ahead, item, items);
   esimd::simd<uint32_t, kI8CodeWords> got_codes =
       mail::mail_take<kI8CodeWords>(slot, kPairMailEmpty, wait_cycles, error, mail::kNanWord, spin_backoff);
   const esimd::simd<uint32_t, kI8SubGroups / 2> got_sw =
@@ -463,7 +467,7 @@ sycl::event launch_fused(
             mine_f.template select<kChunk, 1>(ch * kChunk) = esimd::block_load<float, kChunk>(part + base + ch * kChunk);
           }
           esimd::simd<float, kGroupCols> sum_f =
-              i8_exchange_256(mine_f, wire_peer + at, wire_inbox + at, wait_cycles, wire_error, spin_backoff);
+              i8_exchange_256(mine_f, wire_peer + at, wire_inbox + at, wait_cycles, wire_error, spin_backoff, ahead, row * ng + g, rows * ng);
 #pragma unroll
           for (int ch = 0; ch < kChunksPerGroup; ++ch) {
             const esimd::simd<bf16, kChunk> ob = esimd::simd<float, kChunk>(sum_f.template select<kChunk, 1>(ch * kChunk));
@@ -735,7 +739,7 @@ sycl::event muse_pair_post_norm_rmsnorm_qat(
       throw std::invalid_argument("muse_pair_post_norm_rmsnorm_qat: wire shape/buffer mismatch");
     if (wire->i8)
       return dispatch_out<3, false>(q, part, wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
-                                    xn_out, qat_aq, qat_sa, qat_rs, ng_pad);
+                                    xn_out, qat_aq, qat_sa, qat_rs, ng_pad, nullptr, nullptr, {}, ahead);
     if (wire->bf16)
       return dispatch_out<2, false>(q, part, wire, parity, res, post_gain, pre_gain, n, post_eps, pre_eps, rows, pre_centered,
                                     xn_out, qat_aq, qat_sa, qat_rs, ng_pad);
