@@ -38,6 +38,7 @@ RUN if dpkg -l | grep -qi 'intel-oneapi-ccl'; then echo "oneCCL must not be in t
 FROM deps AS build
 ARG XEN_BUILD_REV=
 ARG XEN_LINK_JOBS=4
+ARG XENITHIUM_SYCL_DEVICE=bmg
 COPY . /opt/xenithium
 ENV XEN_ONEAPI=/opt/intel/oneapi/2026.2
 # Same configure as scripts/build-host.sh (Release, icpx, AOT for bmg), then the host gates (ctest label host; the gpu
@@ -46,6 +47,7 @@ ENV XEN_ONEAPI=/opt/intel/oneapi/2026.2
 RUN bash -c 'set -euo pipefail; source scripts/oneapi-env.sh; \
       cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_JOB_POOLS=link=1 -DCMAKE_JOB_POOL_LINK=link \
+        -DXENITHIUM_SYCL_DEVICE="${XENITHIUM_SYCL_DEVICE}" \
         -DXENITHIUM_BUILD_REV="${XEN_BUILD_REV}" -DXENITHIUM_BUILD_GPU_TESTS=OFF -DXENITHIUM_LINK_JOBS="${XEN_LINK_JOBS}"; \
       cmake --build build -j "$(nproc)"; \
       ctest --test-dir build -L host --output-on-failure'
