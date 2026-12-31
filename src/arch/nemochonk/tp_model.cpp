@@ -3772,25 +3772,13 @@ void k_ep_mxfp4_prefill_a8_up(sycl::queue &q, ExpertW w, const int *bin_meta, in
               const int8_t *q8_base = lat_sorted_q8 + (size_t(sba) * routes_stride + size_t(p0)) * 32;
               const float *sc_base = lat_sorted_sc + size_t(sba) * routes_stride + size_t(p0);
               auto do_ch = [&]<int BaseR>(esimd::simd<float, 128> &acc) SYCL_ESIMD_FUNCTION {
-                esimd::simd<int8_t, 256> A8;
-                float asc[8];
-                if (BaseR + 8 <= live) {
-                  A8 = esimd::block_load<int8_t, 256>(q8_base + size_t(BaseR) * 32);
-                  const esimd::simd<float, 8> av = esimd::block_load<float, 8>(sc_base + BaseR);
-#pragma unroll
-                  for (int r = 0; r < 8; ++r) asc[r] = av[r];
-                } else {
-#pragma unroll
-                  for (int r = 0; r < 8; ++r) {
-                    const int rr = (BaseR + r) < live ? (BaseR + r) : 0;
-                    A8.template select<32, 1>(r * 32) = esimd::block_load<int8_t, 32>(q8_base + size_t(rr) * 32);
-                    asc[r] = sc_base[rr];
-                  }
-                }
+                // always eight rows: those past live belong to the next bin (or the padding) and are not written out
+                const esimd::simd<int8_t, 256> A8 = esimd::block_load<int8_t, 256>(q8_base + size_t(BaseR) * 32);
+                const esimd::simd<float, 8> asc = esimd::block_load<float, 8>(sc_base + BaseR);
                 esimd::simd<int32_t, 128> c = esimd::xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(esimd::simd<int32_t, 128>(0), Bb, A8);
 #pragma unroll
                 for (int r = 0; r < 8; ++r)
-                  acc.template select<16, 1>(r * 16) += esimd::simd<float, 16>(c.template select<16, 1>(r * 16)) * (wsc * asc[r]);
+                  acc.template select<16, 1>(r * 16) += esimd::simd<float, 16>(c.template select<16, 1>(r * 16)) * (wsc * float(asc[r]));
               };
               do_ch.template operator()<0>(acc0);
               if (live > 8) do_ch.template operator()<8>(acc1);
@@ -3966,25 +3954,13 @@ void k_ep_mxfp4_prefill_a8_down(sycl::queue &q, ExpertW w, const int *bin_meta, 
               const int8_t *q8_base = hid_q8_in + (size_t(sba) * routes_stride + size_t(p0)) * 32;
               const float *sc_base = hid_sc_in + size_t(sba) * routes_stride + size_t(p0);
               auto do_ch = [&]<int BaseR>(esimd::simd<float, 128> &acc) SYCL_ESIMD_FUNCTION {
-                esimd::simd<int8_t, 256> A8;
-                float asc[8];
-                if (BaseR + 8 <= live) {
-                  A8 = esimd::block_load<int8_t, 256>(q8_base + size_t(BaseR) * 32);
-                  const esimd::simd<float, 8> av = esimd::block_load<float, 8>(sc_base + BaseR);
-#pragma unroll
-                  for (int r = 0; r < 8; ++r) asc[r] = av[r];
-                } else {
-#pragma unroll
-                  for (int r = 0; r < 8; ++r) {
-                    const int rr = (BaseR + r) < live ? (BaseR + r) : 0;
-                    A8.template select<32, 1>(r * 32) = esimd::block_load<int8_t, 32>(q8_base + size_t(rr) * 32);
-                    asc[r] = sc_base[rr];
-                  }
-                }
+                // always eight rows: those past live belong to the next bin (or the padding) and are not written out
+                const esimd::simd<int8_t, 256> A8 = esimd::block_load<int8_t, 256>(q8_base + size_t(BaseR) * 32);
+                const esimd::simd<float, 8> asc = esimd::block_load<float, 8>(sc_base + BaseR);
                 esimd::simd<int32_t, 128> c = esimd::xmx::dpas<8, 8, int32_t, int32_t, int8_t, int8_t>(esimd::simd<int32_t, 128>(0), Bb, A8);
 #pragma unroll
                 for (int r = 0; r < 8; ++r)
-                  acc.template select<16, 1>(r * 16) += esimd::simd<float, 16>(c.template select<16, 1>(r * 16)) * (wsc * asc[r]);
+                  acc.template select<16, 1>(r * 16) += esimd::simd<float, 16>(c.template select<16, 1>(r * 16)) * (wsc * float(asc[r]));
               };
               do_ch.template operator()<0>(acc0);
               if (live > 8) do_ch.template operator()<8>(acc1);
@@ -8735,7 +8711,7 @@ public:
       S.z = S.alloc<float>(size_t(batch_) * kLatent);
       S.z_q8 = S.alloc<int8_t>(size_t(batch_) * kLatent);
       S.z_sc = S.alloc<float>(size_t(batch_) * (kLatent / 32));
-      S.z_sorted_q8 = S.alloc<int8_t>(size_t(batch_) * kRoutes * kLatent);
+      S.z_sorted_q8 = S.alloc<int8_t>(size_t(batch_) * kRoutes * kLatent + 256);
       S.z_sorted_sc = S.alloc<float>(size_t(batch_) * kRoutes * (kLatent / 32) + 32);
       S.exp_bins = S.alloc<int>(std::max<size_t>(8192, 4 + size_t(batch_) * kRoutes * 16));
       S.exp_routes = S.alloc<int>(size_t(batch_) * kRoutes);
