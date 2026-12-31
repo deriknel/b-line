@@ -2050,6 +2050,8 @@ bool Model::verifies_trees(std::span<const int> slots, std::span<const int> rows
   return false;
 }
 
+bool Model::own_rows(int sequences) const { return tp_impl && tp_impl->own_rows(sequences); }
+
 std::vector<int> Model::draft_parents(int slot) const {
   if (tp_impl) return tp_impl->draft_parents(slot);
   return {};

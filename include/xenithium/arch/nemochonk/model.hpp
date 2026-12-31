@@ -117,6 +117,7 @@ public:
   std::vector<int32_t> first_drafts(int slot, int32_t first, int depth, int sequences) override;
   bool verifies_trees(std::span<const int> slots, std::span<const int> rows) const override;
   std::vector<int> draft_parents(int slot) const override;
+  bool own_rows(int sequences) const override;
   void verify(const std::vector<SpecSeg> &segments) override;
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &accepted) override;
   int prefill_chunk() const override;

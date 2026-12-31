@@ -1264,6 +1264,11 @@ class FakeModel final : public core::StepModel {
   bool uneq = false;
   int het_verifies = 0;
   bool unequal_segments() const override { return uneq; }
+  // StepModel:own_rows: the drafter gives 1 to 5 drafts (by the history's length and the slot), and every segment of a step of
+  // several runs one row per draft of its own (held_drafts_ per slot) while the step has room for them all
+  bool own = false;
+  std::vector<int> held_drafts_;
+  bool own_rows(int n) const override { return own && n > 1; }
   // two classes (the first segments sr rows each, then b2 < sr rows each); deep: some requests
   // draft `deep` more than the one depth where the step's rows are free
   bool classes = false;
@@ -1310,6 +1315,8 @@ class FakeModel final : public core::StepModel {
     const int sr = segs.empty() ? 0 : segs[0].rows;
     int rows = 0, one = 0;
     for (const auto &g : segs) rows += g.rows, one += g.rows == 1;
+    int want = 0;
+    if (own) for (const auto &g : segs) want += 1 + held_drafts_.at(static_cast<size_t>(g.slot));
     if (segs.empty() || sr < 1 || rows > step_rows_at(static_cast<int>(segs.size()))) ++errors;
     int &most = static_cast<int>(segs.size()) < rows_small_below ? max_rows_small_steps : max_rows_large_steps;
     most = std::max(most, rows);
@@ -1324,6 +1331,7 @@ class FakeModel final : public core::StepModel {
       if (g.rows > seg_rows_max()) ++errors;
       max_seg_rows = std::max(max_seg_rows, g.rows);
       if (uneq && g.rows < sr && (g.rows == 1 || classes || conf_d > 0) && (b2 == 0 || g.rows == b2)) b2 = g.rows;
+      else if (own_rows(static_cast<int>(segs.size()))) errors += want <= step_rows_at(static_cast<int>(segs.size())) && g.rows != 1 + held_drafts_.at(static_cast<size_t>(g.slot));
       else if (g.rows != sr || b2 > 0) ++errors;
       if (g.parent) {  // row r's pick follows its ancestors' tokens only (any segment of a step)
         any_tree = true;
@@ -1465,6 +1473,11 @@ class FakeModel final : public core::StepModel {
   std::vector<std::pair<int, std::vector<int32_t>>> pending_;  // the last verify's segments (slot, tokens)
   std::vector<std::vector<int>> pending_par_;  // their tree parents (empty: a chain)
   std::vector<int32_t> drafts_of(int s, const std::vector<int32_t> &h, int32_t next, int n) {
+    if (own) {
+      n = std::min(n, 1 + static_cast<int>((h.size() + 2 * static_cast<size_t>(s)) % 5));
+      if (held_drafts_.size() <= static_cast<size_t>(s)) held_drafts_.resize(static_cast<size_t>(s) + 1);
+      held_drafts_[static_cast<size_t>(s)] = n;
+    }
     auto d = drafts_for(h, next, n);
     if (conf_d > 0) {  // the drafter's probabilities (draft_probs): high for a right draft, low for a wrong one
       if (probs_.size() <= static_cast<size_t>(s)) probs_.resize(static_cast<size_t>(s) + 1);
@@ -1677,6 +1690,8 @@ void test_tree_spec() {
   // sampled: 0 = greedy requests, 1 = the odd ones sampled, 2 = all sampled
   int wide = 0, wide_v = 0, wide_max_rows = 0;  // > 0 = the model's wide_depth 15 from `wide` accepted drafts
   int no_tree_every = 0, refusals = 0, as_chains = 0;  // FakeModel:no_tree_every and what it counted
+  bool own = false;  // FakeModel:own, and its steps with unequal segments
+  int unequal = 0;
   auto run = [&](int depth, bool tree, int reqs, int sampled, std::map<uint64_t, std::vector<int32_t>> &out, int &tv, int &side, int &errors,
                  uint64_t &acc_tok, int &verifies, int *multi = nullptr) {
     FakeModel fm(4, 4096, 16, V);
@@ -1685,6 +1700,7 @@ void test_tree_spec() {
     fm.tree = tree;
     fm.wide_d = wide > 0 ? 15 : 0, fm.wide_f = wide;
     fm.no_tree_every = no_tree_every;
+    fm.own = own;
     fm.eos_every = 97;
     core::BatchConfig bc;
     bc.eos_ids = {0};
@@ -1710,7 +1726,7 @@ void test_tree_spec() {
     tv = fm.tree_verifies, side = fm.tree_side_accepts, errors = fm.errors, acc_tok = st.spec_accepted_tokens, verifies = fm.verifies;
     if (multi) *multi = fm.multi_tree_verifies;
     wide_v = fm.wide_verifies, wide_max_rows = fm.max_spec_rows;
-    refusals = fm.tree_refusals, as_chains = fm.trees_as_chains;
+    refusals = fm.tree_refusals, as_chains = fm.trees_as_chains, unequal = fm.het_verifies;
   };
   std::map<uint64_t, std::vector<int32_t>> plain, chain, tree;
   int tv = 0, side = 0, err = 0, vc = 0, vt = 0, vp = 0;
@@ -1795,6 +1811,15 @@ void test_tree_spec() {
   expect(err3 == 0 && err == 0 && tree3.size() == 3 && tree3 == plain && mt > 0 && side3 > 0,
          "batch engine, draft trees, 3 greedy requests: " + std::to_string(mt) + " several-segment tree verifies (" + std::to_string(side3) +
              " side rows kept), output == plain");
+  // a drafter that gives the requests unequal numbers of drafts (StepModel:own_rows), trees and chains
+  own = true;
+  for (bool t : {true, false}) {
+    std::map<uint64_t, std::vector<int32_t>> os;
+    run(7, t, 3, false, os, tv, side, err, at, vt, &mt);
+    expect(err == 0 && os == plain && unequal > 0 && (!t || mt > 0),
+           std::string("batch engine, each request its own number of ") + (t ? "tree" : "chain") + " rows, 3 greedy requests: " +
+               std::to_string(unequal) + " of " + std::to_string(vt) + " steps with unequal segments, output == plain");
+  }
 }
 
 // Events published before the drafter work they do not need. A speculative

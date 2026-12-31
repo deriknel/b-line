@@ -173,6 +173,9 @@ class StepModel {
   // request its own depth (BatchConfig::unequal_segments). spec_cost_rows: the relative cost of a step of `sequences`
   // segments and `rows` rows in all, `drafting` = some segment drafts after it (0 = unknown).
   virtual bool unequal_segments() const { return false; }
+  // true = in a step of `sequences` each request runs one row per draft it holds (a drafter that stops at its weak drafts
+  // gives them unequal numbers), rather than every request as many as the one with the fewest.
+  virtual bool own_rows(int sequences) const { (void)sequences; return false; }
   // The deepest drafts pick_layout gives a request in a step of `sequences` (default: the
   // drafter's one-sequence depth). A model whose drafter at that count costs more per extra draft than the engine's
   // measured accept time shows (qwen35's MTP chain: one chained pass per further draft) caps it.

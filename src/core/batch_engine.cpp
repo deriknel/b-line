@@ -793,7 +793,17 @@ void BatchEngine::spec_step(const std::vector<size_t> &dec_in, std::vector<std::
   std::vector<int> rr(static_cast<size_t>(N)), off(static_cast<size_t>(N));  // rows and first row of each segment
   int sr = 1;
   const bool uneq = unequal_on();
-  if (!uneq) {
+  if (!uneq && m_.own_rows(N)) {
+    const int R = m_.step_rows_at(N);
+    int total = 0;
+    for (int k = 0; k < N; ++k) {
+      const Req &r = *active_[dec[static_cast<size_t>(k)]];
+      total += rr[static_cast<size_t>(k)] =
+          static_cast<int>(std::min<int64_t>(1 + static_cast<int64_t>(r.drafts.size()), std::max<int64_t>(1, m_.capacity() - r.pos)));
+    }
+    for (; total > R && total > N; --total) --*std::max_element(rr.begin(), rr.end());
+    sr = *std::max_element(rr.begin(), rr.end());
+  } else if (!uneq) {
     // rows per segment: the fed token + the drafts the step's shape allows, as many as every request
     // has (segments are the same size) and as fit in each one's capacity
     const bool copy_long = (cfg_.copy_lookup || cfg_.burst_edit) && N == 1 && active_[dec[0]]->lk_used && m_.lookup_seg_rows_max() > 1;
