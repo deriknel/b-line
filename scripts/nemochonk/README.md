@@ -209,6 +209,7 @@ These switches are off by default. Set them in the environment of both the launc
 
 | Variable | Effect |
 |---|---|
+| `XEN_NEMO_VISION_RAM=1` | Server. Keep the image encoder's Q8 matrices in pinned host RAM and copy each to card 0 as it is used. Frees 1.46 GiB of card 0 and adds about 0.05 s to a picture. The embeddings are the same bits. |
 | `XEN_NEMO_VERIFY_TIMING=1` | Offline runner only. Emit `verify_ms JOB ROWS MS` for each speculative step, grouped by width after generation. Wall time includes target verification and reading picks. It excludes drafting, emitting tokens and accepted-prefix repair. |
 | `XEN_NEMO_TIERS=1` | Schedule one, two or four BF16 rows per INT4 bin. With `XEN_NEMO_EVENTS=1`, the per-layer histograms at shutdown count bins with one through four live slots. Narrow batches include prompt tails. |
 | `XEN_NEMO_ROUTER_ROWS=wide` | Reuse FP32 weights for up to eight prompt rows when the batch exceeds four rows. Use `1` to include two-, three- and four-row batches. |

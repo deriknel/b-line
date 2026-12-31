@@ -525,6 +525,8 @@ struct PixtralVisionEncoder::Impl {
   bf16 *g_ad_out_w = nullptr;
   float *g_scale = nullptr;
   bf16 *g_w_tmp = nullptr;
+  bool weights_in_ram = false;   // q8 matrices in pinned host RAM, copied to g_i8_tmp one at a time as they are used
+  int8_t *g_i8_tmp = nullptr;
   std::vector<GpuLayer> g_layers;
 
   int g_cap_n = 0;
@@ -713,8 +715,16 @@ struct PixtralVisionEncoder::Impl {
         const auto &ti = read_raw(prefix + ".weight", tmp);
         if (ti.dtype == model::DType::i8) {
           m.is_q8 = true;
-          m.w_i8 = gpu_alloc<int8_t>(tmp.size(), gpu_weight_allocs);
-          gpu_q->memcpy(m.w_i8, tmp.data(), tmp.size()).wait();
+          if (weights_in_ram) {
+            m.w_i8 = static_cast<int8_t *>(sycl::aligned_alloc_host(64, tmp.size(), gpu_q->get_context()));
+            if (!m.w_i8) vfail("pinned host allocation failed (" + std::to_string(tmp.size()) + " bytes)");
+            gpu_weight_allocs.push_back(m.w_i8);
+            std::memcpy(m.w_i8, tmp.data(), tmp.size());
+            stats.host_bytes += tmp.size();
+          } else {
+            m.w_i8 = gpu_alloc<int8_t>(tmp.size(), gpu_weight_allocs);
+            gpu_q->memcpy(m.w_i8, tmp.data(), tmp.size()).wait();
+          }
           m.s = upload_f32(prefix + ".scale");
           ++stats.q8_modules;
         } else if (ti.dtype == model::DType::bf16) {
@@ -752,6 +762,7 @@ struct PixtralVisionEncoder::Impl {
       gpu_q->memcpy(g_scale, &scale_val, sizeof(float)).wait();
       const size_t max_w = static_cast<size_t>(std::max(3 * cfg.hidden, cfg.intermediate)) * cfg.hidden;
       g_w_tmp = gpu_alloc<bf16>(max_w, gpu_weight_allocs);
+      if (weights_in_ram) g_i8_tmp = gpu_alloc<int8_t>(max_w, gpu_weight_allocs);
     }
 
     stats.load_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -764,7 +775,13 @@ struct PixtralVisionEncoder::Impl {
     // finished reading it first. Without this wait the GEMM can read half-dequantised weights (garbage decode) and
     // the dequant kernel can write a buffer under concurrent read (GPU page fault on both cards, issue #167).
     gpu_q->wait_and_throw();
-    gpu_dequant_s8_to_bf16(*gpu_q, n, k, cfg.group, m.w_i8, m.s, g_w_tmp);
+    const int8_t *w = m.w_i8;
+    if (weights_in_ram) {
+      // Waited on: the queue need not be in order, and the dequant must not read a half-copied matrix.
+      gpu_q->memcpy(g_i8_tmp, m.w_i8, static_cast<size_t>(n) * k).wait_and_throw();
+      w = g_i8_tmp;
+    }
+    gpu_dequant_s8_to_bf16(*gpu_q, n, k, cfg.group, w, m.s, g_w_tmp);
     return g_w_tmp;
   }
 
@@ -897,6 +914,7 @@ PixtralVisionEncoder::PixtralVisionEncoder(sycl::queue *card0_q, const std::stri
     : impl_(std::make_unique<Impl>()) {
   impl_->gpu_q = cpu_offload ? nullptr : card0_q;
   impl_->cpu_offload = cpu_offload;
+  impl_->weights_in_ram = !cpu_offload && pixtral_weights_in_ram();
   impl_->threads = std::max(1, threads);
   impl_->load_pack(pack_dir);
 }
