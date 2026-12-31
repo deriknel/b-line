@@ -132,6 +132,7 @@ xenithium_test(vision-host LIBS xenithium_model)  # the image processor (resize,
 target_compile_definitions(xenithium-test-vision-host PRIVATE XENITHIUM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 if(XENITHIUM_NEMOCHONK)
   xenithium_test(nemochonk-host LIBS xenithium_model xenithium_text xenithium_serve)
+  xenithium_test(nemochonk-kv-pool)  # the shared KV pool's bookkeeping against a plain model of the memory
   xenithium_test(inkling2-iq-host LIBS ${CMAKE_DL_LIBS})
   target_link_options(xenithium-test-nemochonk-host PRIVATE -fiopenmp)
   xenithium_test(nemochonk-gdp GPU LIBS xenithium_arch xenithium_model xenithium_pack)

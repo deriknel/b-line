@@ -34,6 +34,7 @@ struct TpConfig {
   arch::nemochonk::KvMode kv = arch::nemochonk::KvMode::int8_v4;
   int chunk = 0;
   int slots = 1;
+  int64_t kv_pool_tokens = 0;     // > 0: the slots share this many KV tokens; 0: context tokens each
   bool copy_lookup = false;
   double vram_reserve_gib = 0.5;  // kept free per card when the prompt batch is sized
   double card0_later_gib = 0.0;   // loads on card 0 after the model (the vision tower and its scratch)

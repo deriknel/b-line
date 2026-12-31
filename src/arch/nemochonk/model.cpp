@@ -1938,7 +1938,7 @@ struct Model::Impl {
 
 Model::Model(const std::string &dir, int context, int snapshots, bool graphs, const std::string &mtp, int depth,
              arch::nemochonk::KvMode kv, int chunk, int slots, bool copy_lookup, int tp, const DFlashParams &dflash,
-             double vram_reserve_gib, double card0_later_gib) {
+             double vram_reserve_gib, double card0_later_gib, int64_t kv_pool_tokens) {
   const char *fab_env = std::getenv("XEN_NEMO_TP_FABRIC");
   const bool is_pack = std::filesystem::exists(std::filesystem::path(dir) / "trunk.safetensors");
   const bool use_tp_fabric =
@@ -1955,6 +1955,7 @@ Model::Model(const std::string &dir, int context, int snapshots, bool graphs, co
     cfg.kv = kv;
     cfg.chunk = chunk;
     cfg.slots = slots;
+    cfg.kv_pool_tokens = kv_pool_tokens;
     cfg.copy_lookup = copy_lookup;
     cfg.vram_reserve_gib = vram_reserve_gib;
     cfg.card0_later_gib = card0_later_gib;
@@ -1971,6 +1972,7 @@ Model::Model(const std::string &dir, int context, int snapshots, bool graphs, co
     return;
   }
   ensure(tp == 2, "legacy layer-split path requires --tp 2");
+  ensure(kv_pool_tokens == 0, "the layer-split path has no shared KV pool");
   impl = std::make_unique<Impl>(dir, context, snapshots, graphs, kv, chunk, slots, copy_lookup);
   if (!mtp.empty()) {
     impl->draft = std::make_unique<Draft>(*impl->head, mtp, kv, slots);
@@ -2360,6 +2362,16 @@ int64_t Model::kv_fill_tokens() const {
     total += int64_t(p);
   return total;
 }
+
+int64_t Model::kv_pool_tokens() const { return tp_impl ? tp_impl->kv_pool_tokens() : 0; }
+int64_t Model::kv_free_tokens() const { return tp_impl ? tp_impl->kv_free_tokens() : 0; }
+bool Model::kv_reserve(int slot, int64_t tokens) { return tp_impl ? tp_impl->kv_reserve(slot, tokens) : true; }
+void Model::kv_trim(int slot, int64_t tokens) {
+  if (tp_impl) tp_impl->kv_trim(slot, tokens);
+}
+int64_t Model::kv_held_tokens(int slot) const { return tp_impl ? tp_impl->kv_held_tokens(slot) : 0; }
+int Model::kv_page_tokens() const { return tp_impl ? tp_impl->kv_page_tokens() : 64; }
+int64_t Model::kv_ahead(int depth) const { return tp_impl ? tp_impl->kv_ahead(depth) : core::StepModel::kv_ahead(depth); }
 
 void Model::kv_release(int slot) {
   if (tp_impl) { tp_impl->kv_release(slot); return; }
