@@ -55,7 +55,9 @@ class Checkpoint {
   // model.safetensors.index.json exists, every weight_map entry must name a tensor that is
   // in the shard it says (tensors absent from the index, such as side tables, are allowed).
   // When `skip_fitq_pads`, FITQ 2.0's per-shard padding tensors (__fitq_shard_pad,
-// __fitq_pad_*) are ignored, allowing sharded FITQ2 checkpoints with duplicate pad names.
+  // __fitq_pad_*) are left out of the catalog, allowing sharded FITQ2 checkpoints with
+  // duplicate pad names. weight_map entries for those pads are still checked against the
+  // shard that actually carries them.
   static Checkpoint open(const std::string &dir, bool cross_check_index = true, bool skip_fitq_pads = false);
 
   const std::string &dir() const { return dir_; }

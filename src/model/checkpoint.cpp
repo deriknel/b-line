@@ -6,6 +6,7 @@
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
+#include <unordered_map>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -53,6 +54,12 @@ namespace {
 
 [[noreturn]] void fail(const std::string &file, const std::string &what) {
   throw std::runtime_error(file + ": " + what);
+}
+
+// FITQ 2.0's per-shard padding tensors. They repeat across shards by design, so they are
+// only addressable when the caller opts into skipping them.
+bool is_fitq_pad(std::string_view name) {
+  return name == "__fitq_shard_pad" || name.rfind("__fitq_pad_", 0) == 0;
 }
 
 // Exact unsigned integer from a JSON number (its lexeme), never through a double.
@@ -179,13 +186,19 @@ Checkpoint Checkpoint::open(const std::string &dir, bool cross_check_index, bool
   std::sort(files.begin(), files.end());
   if (files.empty()) throw std::runtime_error(ck.dir_ + ": no .safetensors files");
 
+  // Pads skipped out of the catalog are still remembered per shard, so an index that lists
+  // them is cross-checked against where they actually live instead of failing as absent.
+  std::unordered_map<std::string, std::vector<std::string>> pad_shards;
   for (const auto &f : files) {
     ShardInfo si;
     auto ts = read_safetensors_header(f, &si);
     const auto shard = static_cast<uint32_t>(ck.shards_.size());
     ck.shards_.push_back(std::move(si));
     for (auto &t : ts) {
-      if (skip_fitq_pads && (t.name == "__fitq_shard_pad" || t.name.rfind("__fitq_pad_", 0) == 0)) continue;
+      if (skip_fitq_pads && is_fitq_pad(t.name)) {
+        pad_shards[t.name].push_back(ck.shards_[shard].file);
+        continue;
+      }
       t.shard = shard;
       ck.tensors_.push_back(std::move(t));
     }
@@ -214,6 +227,17 @@ Checkpoint Checkpoint::open(const std::string &dir, bool cross_check_index, bool
     const json::Value *wm = root.get_object("weight_map");
     if (!wm) throw std::runtime_error(index.string() + ": no weight_map");
     for (const auto &m : wm->obj) {
+      if (skip_fitq_pads && is_fitq_pad(m.first)) {
+        const auto it = pad_shards.find(m.first);
+        if (it == pad_shards.end())
+          throw std::runtime_error(index.string() + ": " + m.first + " is listed but in no shard");
+        const bool there = m.second.is_string() &&
+                           std::find(it->second.begin(), it->second.end(), m.second.str) != it->second.end();
+        if (!there)
+          throw std::runtime_error(index.string() + ": " + m.first + " is listed in " + m.second.str +
+                                   " but no shard carries that pad");
+        continue;
+      }
       const TensorInfo *t = ck.find(m.first);
       if (!t) throw std::runtime_error(index.string() + ": " + m.first + " is listed but in no shard");
       if (!m.second.is_string() || ck.shards_[t->shard].file != m.second.str)

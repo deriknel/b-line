@@ -10,6 +10,8 @@
 #include <string>
 #include <vector>
 
+#include <unistd.h>
+
 #include "xenithium/fitq2/decode.hpp"
 #include "xenithium/fitq2/manifest.hpp"
 #include "xenithium/model/checkpoint.hpp"
@@ -190,6 +192,57 @@ int main(int argc, char **argv) {
     bool same = got.size() == got_orig.size();
     for (size_t i = 0; same && i < got.size(); ++i) same = std::fabs(got[i] - got_orig[i]) < 1e-6f;
     check(same, "sharded == single for proj_fq2.weight");
+
+    // An index that lists FITQ2 padding entries must still open with skip_fitq_pads: pads
+    // stay out of the catalog, but each weight_map entry is checked against the shard that
+    // actually carries it (the fixture shards duplicate __fitq_shard_pad and __fitq_pad_*).
+    const fs::path tmp = fs::temp_directory_path() / ("xenithium_fitq2_pads_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    const fs::path src = vec / "sharded";
+    for (const auto &e : fs::directory_iterator(src)) {
+      if (!e.is_regular_file() || e.path().extension() != ".safetensors") continue;
+      fs::create_symlink(fs::absolute(e.path()), tmp / e.path().filename(), ec);
+      if (ec) {
+        ec.clear();
+        fs::copy_file(e.path(), tmp / e.path().filename(), fs::copy_options::overwrite_existing, ec);
+      }
+    }
+    std::ifstream sf(src / "model.safetensors.index.json");
+    std::ostringstream sb;
+    sb << sf.rdbuf();
+    const std::string base_index = sb.str();
+    const std::string marker = "\"weight_map\": {";
+    const auto at = base_index.find(marker);
+    auto write_index = [&](const std::string &entries) {
+      std::string text = base_index;
+      if (at != std::string::npos) text.insert(at + marker.size(), entries);
+      std::ofstream out(tmp / "model.safetensors.index.json", std::ios::binary);
+      out << text;
+    };
+
+    write_index("\n    \"__fitq_shard_pad\": \"model-00002-of-00004.safetensors\","
+                "\n    \"__fitq_pad_0\": \"model-00003-of-00004.safetensors\",");
+    bool pad_index_ok = false;
+    try {
+      const auto pc = model::Checkpoint::open(tmp.string(), true, true);
+      pad_index_ok = pc.find("__fitq_shard_pad") == nullptr && pc.find("__fitq_pad_0") == nullptr &&
+                     pc.find("model.language_model.layers.0.proj_fq2.weight.streams") != nullptr;
+    } catch (const std::exception &e) {
+      std::printf("  pad index: %s\n", e.what());
+    }
+    check(pad_index_ok, "sharded opens with an index that lists pad entries");
+
+    write_index("\n    \"__fitq_pad_29\": \"model-00004-of-00004.safetensors\",");
+    bool wrong_shard_rejected = false;
+    try {
+      model::Checkpoint::open(tmp.string(), true, true);
+    } catch (const std::exception &) {
+      wrong_shard_rejected = true;
+    }
+    check(wrong_shard_rejected, "pad listed in a shard that does not carry it is rejected");
+    fs::remove_all(tmp, ec);
   }
 
   std::printf("%s: FITQ2 backend, %d failures, %zu tensors checked\n", fails ? "FAILED" : "PASSED", fails, checked);
