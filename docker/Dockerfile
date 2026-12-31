@@ -41,7 +41,7 @@ ARG XEN_LINK_JOBS=4
 ARG XENITHIUM_SYCL_DEVICE=bmg
 COPY . /opt/xenithium
 ENV XEN_ONEAPI=/opt/intel/oneapi/2026.2
-# Same configure as scripts/build-host.sh (Release, icpx, AOT for bmg), then the host gates (ctest label host; the gpu
+# Same configure as scripts/build-host.sh (Release, icpx, AOT for XENITHIUM_SYCL_DEVICE, default bmg), then the host gates (ctest label host; the gpu
 # gates need the cards: run scripts/test.sh on the host or in the container). Skip building unused GPU-only test
 # binaries so CI runners stay fast and within disk/RAM limits. Every host test is a hard gate: any failure aborts.
 RUN bash -c 'set -euo pipefail; source scripts/oneapi-env.sh; \

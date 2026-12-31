@@ -90,14 +90,24 @@ PLE table idle under load: heavy concurrent disk writes can trigger `card 0 time
 ## Dory 2.0 4B
 
 `W4_G32-Q8` pack, `--tp 1 --context 131072 --kv-pool-tokens 131072 --kv int4 --dory-kv-mode last_loop --graphs 1`
-(T 1.0, top-p 0.95, top-k 0; seed 1, `performance` power profile, 0 failed requests). On B390 LPDDR5X,
-`--dory-loop-draft 0` beats the default `--dory-loop-draft 1` at `K=2` on both decode and prefill:
+(T 1.0, top-p 0.95, top-k 0; seed 1, `performance` power profile, 0 failed requests, fresh server per leg).
+Like-for-like `--slots 1` comparison of `--dory-loop-draft 0` vs `1` at `K=2` and `K=4`:
 
-| config | decode (bench / agentic) | 4-stream total (per-stream) | prefill 2K / 8K / 32K tok/s | decode at 32K (hit TTFT) |
-| --- | --- | --- | --- | --- |
-| `K=2`, `--dory-loop-draft 0`, `--slots 4` | 28.4 / 28.2 tok/s | 88.7 tok/s (24.7) | 658 / 563 / 317 | 18.3 tok/s (398 ms) |
-| `K=2`, `--dory-loop-draft 1`, `--slots 1` | 25.7 / 25.3 tok/s | - | 426 / 369 / 212 | - |
-| `K=1`, `--dory-loop-draft 0`, `--slots 1` | 39.4 / 39.3 tok/s | - | 1,011 / 862 / 496 | - |
+| config (`--slots 1`) | decode (bench / agentic) | prefill 2K / 8K / 32K tok/s | decode at 32K (hit TTFT) |
+| --- | --- | --- | --- |
+| `K=1`, `--dory-loop-draft 0` | 39.4 / 39.3 tok/s | 1,011 / 862 / 496 | - |
+| `K=2`, `--dory-loop-draft 0` | 27.4 / 27.3 tok/s | 663 / 543 / 313 | 18.6 tok/s (394 ms) |
+| `K=2`, `--dory-loop-draft 1` | 25.6 / 24.2 tok/s | 410 / 328 / 189 | 6.9 tok/s (680 ms) |
+| `K=4`, `--dory-loop-draft 0` | 17.6 / 17.3 tok/s | 422 / 356 / 202 | 11.0 tok/s (665 ms) |
+| `K=4`, `--dory-loop-draft 1` | 20.6 / 20.3 tok/s | 278 / 226 / 135 | 4.6 tok/s (912 ms) |
+
+At `K=2` on B390, `--dory-loop-draft 0` is faster across decode, prefill, and 32K depth. At `K=4`,
+`--dory-loop-draft 1` speeds up short-context decode by 17 % (3.76 tok/step) while slowing prefill (~35 %)
+and 32K deep decode (11.0 -> 4.6 tok/s).
+
+Four-slot concurrency (`K=2`, `--dory-loop-draft 0`, `--slots 4`, 0 failed requests): 28.4 / 28.2 tok/s single-stream,
+88.7 tok/s total at 4 concurrent streams (24.7/stream, TTFT 231 ms), 81.6 tok/s at 8 queued streams, 658 / 563 / 317 tok/s
+prefill, 18.3 tok/s at 32K depth (hit TTFT 398 ms).
 
 ## Muse-Glimmer-1.5-30B
 
