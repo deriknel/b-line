@@ -747,6 +747,43 @@ The 8- and 16-stream TTFTs are queueing on the 4-slot preset, not decode speed: 
 
 The drafter takes Muse from 49.1 to 221 tok/s headline (5.77 tokens per speculative step in the decode scenario). The 0/3 JSON-schema rows in both Muse runs are a thinking-budget artifact, not a speed result: with the default (xhigh) reasoning effort the replies hit the 800-token reply cap before emitting JSON. The two wrong quality answers in each Muse run likewise ended without an `ANSWER:` line at the reply cap. Prefill does not move with the drafter (about 2.5-3.1K tok/s either way), so the drafterless and drafter runs agree on prompt reading within run-to-run spread.
 
+#### 1 x Arc Pro B70: Muse-Glimmer-1.5-30B-Coder393-EfficientThink (`W4-g32` and PTQ `g256` oneDNN overlay), `bline-bench` (31 Dec 2026)
+
+Community measurements on a single Arc Pro B70 (32 GB) comparing two BF16-repacked formats of [`nerkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink`](https://huggingface.co/nerkyor/Muse-Glimmer-1.5-30B-Coder393-EfficientThink) (`BF16/` master) paired with `DBlaze-P8` (`--drafter-int4 1 --draft-vocab 0`). All runs used `bline-bench run` with model-card sampling (`--temperature 1.0 --top-p 0.95 --top-k 64 --thinking on`, method v1, replies natural, `--copy-lookup 0`), 0 failed requests, and `FAULT_DELTA = 0` on the host `xe` kernel log.
+
+- **Host:** 1 x Arc Pro B70 (32 GB, BMG-G31, 32 Xe cores, 608 GB/s, 2,800 MHz, PCI `0000:04:00.0`, isolated alone via `/dev/dri/card2` + `/dev/dri/renderD130` in rootless Podman 5.7.0); Intel Core Ultra 5 250K Plus (18 threads), 30 GiB RAM; Linux `7.0.0-48-generic` (`xe`), containerized Ubuntu 26.04 runtime (`NEO 26.44.40734.11-1~26.04~ppa1`, `oneAPI 2026.2.2`, engine build `09f1584`, `XEN_NEVER_OOM=1`, `XEN_UNCOMPRESSED=peer`).
+- **Weights & serving:** BF16 master stream-quantized with MSE clip-search to (a) B-Line dense `W4-g32` (`15.00 GiB`, 55 shards, mean SQNR `21.85 dB`, `xenithium-inspect`: `OK (0 problems)`) and (b) B-Line's `fractional_q4` `g256` binary overlay (`mean SQNR 19.29 dB`, matching `scripts/muse/build_qat_pack.py`). Single-stream runs used `--tp 1 --slots 1 --context 131072 --kv int4-swa8 --prefix-cache-gib 4`; multi-slot agent runs used `--tp 1 --slots 8 --context 131072 --kv int4-swa8 --prefix-cache-gib 5 --kv-spill-dir ram` with `XEN_MUSE_STEP_ROWS=32 XEN_MUSE_TREE_SEQS=8 XEN_MUSE_WIDE_FROM=2`.
+
+**`W4-g32` standalone (`qat=0`, `--drafter-wide 7 --drafter-tree 7 --drafter-tree-wide 7`):**
+
+| Metric | Result (`M=8` default) | Result (`M=8` + `XEN_MUSE_FAST_HELPERS=1 XEN_DF_FAST=1`) |
+|---|---:|---:|
+| Headline decode (`benchmark` / `agentic` mix) | 112.0 / 108.9 tok/s (38.7 ms/step, 4.00 tok/step) | 115.5 / 108.9 tok/s (38.65 ms/step, 4.03 tok/step) |
+| Decode by category (`code` / `math` / `json` / `summary`) | 93.1 / 125 / 139 / 149 tok/s | 104.7 / 126.1 / 146.8 / 152.7 tok/s |
+| Prefill, 2K / 8K / 32K (cold) | 1,557 / 1,588 / 1,519 tok/s | 1,556 / 1,451 / 1,507 tok/s |
+| Deep decode at 32K / cache-hit TTFT | 77.4 tok/s / 182 ms (cold 21,243 ms) | — |
+| Concurrency total, 1 / 2 / 4 / 8 streams (`--slots 8`) | 91.5 / 101.6 / 120.9 / 141.4 tok/s (833 ms TTFT @ C=8) | — |
+| 6-turn 16K agent session (`turns`, turn 1 → turns 2-6 median TTFT) | 10,749 ms → 808 ms (93,056 / 122,413 cached) | — |
+| Quality (34 checkable, greedy) / JSON schema / 32K needle / tool-calls | 34/34 (100%) / 3/3 (88.8 tok/s) / 1/1 / 5/6 (83.3%) | — |
+| Board power, efficiency (`decode` / `C=8`) | 262-275 W mean, 0.38 / 0.52 tok/J, 2,799 MHz decode | 261-274 W mean, 0.38 tok/J, 2,800 MHz decode |
+
+**PTQ `g256` oneDNN XMX overlay (`XEN_MUSE_QAT_FULL=1 XEN_MUSE_QAT_HEAD=1 XEN_MUSE_QAT_ONEDNN=1`, `XEN_MUSE_FAST_HELPERS=1`, `XEN_DF_FAST=1`, `tw23` single-stream / `tw15` 8-slot):**
+
+| Metric | Result |
+|---|---:|
+| Headline decode (`benchmark` / `agentic` mix) | 182.9 / 164.1 tok/s (37.0 ms/step, 115 ms TTFT) |
+| Decode by category (`code` / `reasoning` / `math` / `json` / `edit` / `summary`) | 168.7 / 161.9 / 210.4 / 234.0 / 181.7 / 296.7 tok/s |
+| Prefill, 2K / 8K / 32K (cold) | 2,820 / 2,791 / 2,530 tok/s (10.04 tok/J @ 2K) |
+| Deep decode at 32K / cache-hit TTFT | 89.7 tok/s / 117 ms (cold 12,785 ms) |
+| Concurrency total, 1 / 2 / 4 / 8 streams (`--slots 8`) | 132.0 / 216.0 / 385.5 / 473.3 tok/s (116.2/slot @ C=4, 65.2/slot @ C=8, 159 ms TTFT) |
+| 6-turn 16K agent session (`turns`, turn 1 → turns 2-6 median TTFT) | 6,231 ms → 497 ms (93,120 / 122,739 cached) |
+| Quality (34 checkable, greedy) / JSON schema / tool-calls | 33/34 (97.1%) / 3/3 (96.9 tok/s) / 5/6 (83.3%, 7.57 tok/step) |
+| Board power, efficiency (`decode` / `C=8`) | 250-281 W mean, 0.53 / 1.72 tok/J |
+
+Notes from these runs:
+- **Standalone `W4-g32` tree width (`M=8` vs `M=24`):** Without a `qat/` overlay, `w4a16_gemm_rows` splits `M > 8` into multiple 8-row passes on zero-point matrices. Running `--drafter-tree-wide 23` (`M=24`) on `W4-g32` averaged `5.43 tok/step` but cost `100.5 ms/step` (`67.0 tok/s` benchmark mix). Setting `--drafter-wide 7 --drafter-tree 7 --drafter-tree-wide 7` (`M=8`) ran single-pass at `38.7 ms/step` (`+67%` to `112.0 tok/s`).
+- **PTQ `g256` vs `W4-g32` tradeoff:** Repacking a fine-tuned BF16 checkpoint into the `g256` overlay unlocks single-pass `M=24` oneDNN XMX decode (`+58%` single-stream, `+81%` cold prefill, `3.35x` aggregate throughput at 8 streams) at a `~2.5 dB` lower weight SQNR (`19.29` vs `21.85 dB`). On the 34-item `quality` canary, `W4-g32` scored `34/34` while `g256` scored `33/34` (the single miss, `reasoning-syllogism`, hit the 1,500-token reply cap rather than giving a wrong answer); both scored `3/3` on `structured` JSON schema (avoiding the 800-token cap misses seen on stock Muse above thanks to `EfficientThink`'s shorter reasoning chains) and identical `5/6` on `tool-calls`.
+
 #### 2 x Arc Pro B70, Qwen3.8-Flash-Next on rc3 and rc7 (issue #16)
 
 A tester's own numbers from nxtlvlyt/b-line [issue #16](https://github.com/nxtlvlyt/b-line/issues/16) (jinsoojinsoo; shared with their OK and credited to the issue). Their report was drafted with an AI agent from their raw bench logs; the measurements are theirs, on their hardware. We did not repeat them. This fills the 2-card Qwen3.8 cell we had not measured.
