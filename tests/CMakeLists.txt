@@ -5,6 +5,11 @@
 
 # ---- host --------------------------------------------------------------------------------------------------------------
 xenithium_test(model LIBS xenithium_model)  # checkpoint parsing (synthetic shards + the real model when present)
+if(XENITHIUM_EXPERIMENTAL_FITQ2)
+  xenithium_test(fitq2 LIBS xenithium_fitq2)  # experimental FITQ 2.0 manifest + host decoder
+  target_compile_definitions(xenithium-test-fitq2 PRIVATE
+    XENITHIUM_FITQ2_VECTORS="${PROJECT_SOURCE_DIR}/tests/data/fitq2")
+endif()
 xenithium_test(muse-host LIBS xenithium_model xenithium_text)  # muse arch host reference: real config.json -> 52-layer pattern, INT4/BF16 loader, tiny forward == tests/muse_ref.py golden (tests/data/muse)
 xenithium_test(nemo-host LIBS xenithium_model)  # nemo arch host reference: real params.json -> 40-block table, MXFP4 dequant, weight validator, tiny forward == tests/nemo_ref.py golden (tests/data/nemo)
 xenithium_test(adapter LIBS xenithium_model)  # a PEFT LoRA directory: refusals by name, the qwen35 placement on one and two cards
