@@ -138,6 +138,16 @@ and the **CPU preview** (`nemo` arch, `scripts/nemo-cpu.sh --download` — [nemo
 A drafter (a `DFlash 2` or `DSpine` block drafter, or the checkpoint's own MTP layer) is a separate checkpoint
 folder of its own, named by `XEN_DRAFTER_MODEL` — download it the same way and give the server both folders.
 
+### Community packs
+
+Packs that B-Line users baked and tested on their own cards. They are **community-supported**: the maintainers have
+not tested them, and questions go to the pack's own page or issue. Each one keeps the licence of the model it was
+made from.
+
+| Local name | Arch | Hugging Face repository | What it is |
+| --- | --- | --- | --- |
+| `qwen4-35b-a3b-uncensored-w4` | `qwen38` (`qwen4_moe`) | [Crash9830/Qwen4-35B-A3B-Uncensored-B-Line-int4](https://huggingface.co/Crash9830/Qwen4-35B-A3B-Uncensored-B-Line-int4) | [OpenUncensored/Qwen4-35B-A3B-Uncensored](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored) baked with `scripts/b70/bake.sh` (int4 g128, round to nearest). Same layout as the stock Qwen4 pack and a byte-identical engram table, so it drops in by pointing `XEN_MODEL` at it with the stock pack's settings and drafter. Tested on 1x B70 with B-Line v1.5.6. Bake recipe, test method and known limits on the card; [#201](https://github.com/nxtlvlyt/b-line/issues/201). |
+
 ## Per-model settings
 
 A checkpoint's own settings (slots, context, drafter, KV cache, …) live in a `<id>.env` file beside it — the
