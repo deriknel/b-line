@@ -486,6 +486,21 @@ void test_sampler_fast() {
     }
     expect(bad2 == 0, "sampler: full path (top_k off, top_p 0.9) == the reference");
   }
+  // Equal logits exercise the ID tie break across each expansion of the nucleus.
+  for (int count : {1024, 1025, 8192, 8193, 19234}) {
+    constexpr int V = 32768;
+    std::vector<float> lg(V, 1.0f);
+    core::SamplingParams p;
+    p.temperature = 1.0f;
+    p.top_k = 0;
+    p.top_p = static_cast<float>(count) / V;
+    core::Sampler s(p, {});
+    std::vector<int32_t> ids, ref;
+    std::vector<double> w, ref_w;
+    s.distribution(lg.data(), V, ids, w);
+    reference_distribution(lg, p, {}, {}, nullptr, ref, ref_w);
+    expect(ids.size() == static_cast<size_t>(count) && ids == ref && w == ref_w, "sampler: wide tied nucleus matches the reference");
+  }
   // speed on a real vocabulary: the checkpoint defaults (T 1, top_k 20, top_p 0.95)
   {
     const int V = 248320;

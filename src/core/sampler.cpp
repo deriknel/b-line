@@ -221,12 +221,20 @@ void Sampler::full_path(const float *logits, int64_t vocab, const uint64_t *allo
     for (int32_t i : idx) z += std::exp(static_cast<double>(x[i]) - m);
     const double need = static_cast<double>(p_.top_p) * z;
     size_t head = std::min<size_t>(idx.size(), 1024);
+    double before = 0;
+    size_t keep = 0;
     while (true) {
-      std::partial_sort(idx.begin(), idx.begin() + static_cast<std::ptrdiff_t>(head), idx.end(), better);
-      double before = 0;
-      size_t keep = 0;
+      // The first head is already in final order. Expand only the unsorted suffix.
+      auto first = idx.begin() + static_cast<std::ptrdiff_t>(keep);
+      auto last = idx.begin() + static_cast<std::ptrdiff_t>(head);
+      if (keep == 0) {
+        std::partial_sort(first, last, idx.end(), better);
+      } else {
+        if (last != idx.end()) std::nth_element(first, last, idx.end(), better);
+        std::sort(first, last, better);
+      }
       while (keep < head && (keep == 0 || before < need)) before += std::exp(static_cast<double>(x[idx[keep++]]) - m);
-      if (keep < head || head == idx.size()) {
+      if (!(before < need) || head == idx.size()) {
         idx.resize(keep);
         break;
       }
