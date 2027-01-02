@@ -5843,13 +5843,13 @@ class TpModel final : public TpStepModel {
   // Multi-slot verify SYCL graph key: (slot_rows_sig, sparse_mask, idx_bucket, (graft_on<<2)|(need_tape<<1)|(parity&1))
   using MultiGraphKey = std::tuple<uint64_t, uint8_t, int, uint8_t>;
 
+  // The recurrent state at a position. The KV rows below it stay in the slot: the engine frees a snapshot before anything
+  // writes or releases them (core/batch_engine.hpp, snap_restore / snap_fork), so a copy would only cost host RAM and time.
   struct Snapshot {
     bool live = false;
     int pos = 0;
     std::vector<std::vector<float>> card_gdp; // [C][32 * (3*ch + v_w*kGdpKey)]
-    std::vector<uint8_t> dsa_kv;              // 8 DSA blocks * pos tokens (replicated KV read from Card 0)
     std::vector<float> mtp_hist;              // [kDim] if has_mtp_
-    std::vector<uint8_t> mtp_kv;              // 1 MTP DSA block * (pos - 1) tokens if has_mtp_
     std::vector<std::vector<uint8_t>> dflash_ring; // [C] optional DFlash context ring
   };
 
@@ -10427,24 +10427,9 @@ public:
         }
         S.q->wait_and_throw();
       }
-      // Save 8 DSA KV layers from Card 0 (KV is replicated across cards)
-      const size_t kv_tot = 8 * size_t(pos) * kv_bytes_per_layer_per_tok();
-      sn.dsa_kv.resize(kv_tot);
-      size_t off = 0;
-      for (int i = 0; i < 40; ++i) {
-        const auto &b = cs_[0].blocks[static_cast<size_t>(i)];
-        if (b.is_dsa)
-          dsa_kv_read_block(b, *cs_[0].q, slot, pos, sn.dsa_kv, off);
-      }
-      ensure(off == kv_tot, "snap_save kv size mismatch");
       if (has_mtp_) {
         sn.mtp_hist.resize(kDim);
         cs_[0].q->memcpy(sn.mtp_hist.data(), mtp_slot_hist(cs_[0], slot), kDim * sizeof(float));
-        const int mtok = std::max(0, pos - 1);
-        sn.mtp_kv.resize(size_t(mtok) * kv_bytes_per_layer_per_tok());
-        size_t moff = 0;
-        if (mtok > 0)
-          dsa_kv_read_block(cs_[0].mtp_blk, *cs_[0].q, slot, mtok, sn.mtp_kv, moff);
       }
       if (dflash_) {
         dflash_->settle(slot, std::numeric_limits<int64_t>::max());
@@ -10474,23 +10459,16 @@ public:
     for (int c = 0; c < C_; ++c) {
       auto &S = cs_[static_cast<size_t>(c)];
       const float *src = sn.card_gdp[static_cast<size_t>(c)].data();
-      size_t koff = 0;
       for (int i = 0; i < 40; ++i) {
         auto &b = S.blocks[static_cast<size_t>(i)];
         if (!b.is_dsa) {
           S.q->memcpy(b.gdp_history + size_t(slot) * hsz, src, hsz * sizeof(float));
           S.q->memcpy(b.gdp_state + size_t(slot) * ssz, src + hsz, ssz * sizeof(float));
           src += hsz + ssz;
-        } else {
-          dsa_kv_write_block(b, *S.q, slot, sn.pos, sn.dsa_kv.data(), koff);
         }
       }
       if (has_mtp_) {
         S.q->memcpy(mtp_slot_hist(S, slot), sn.mtp_hist.data(), kDim * sizeof(float));
-        const int mtok = std::max(0, sn.pos - 1);
-        size_t moff = 0;
-        if (mtok > 0)
-          dsa_kv_write_block(S.mtp_blk, *S.q, slot, mtok, sn.mtp_kv.data(), moff);
       }
       if (dflash_ && static_cast<int>(sn.dflash_ring.size()) == C_) {
         dflash_->ring_copy(c, *S.q, slot, const_cast<uint8_t *>(sn.dflash_ring[static_cast<size_t>(c)].data()), false);
@@ -10516,6 +10494,14 @@ public:
     ensure(dst >= 0 && dst < num_slots_, "invalid snap_fork dst");
     tree_parents_[static_cast<size_t>(dst)].clear();
     if (id >= 0) {
+      ensure(src >= 0 && src < num_slots_ && id < snap_capacity() && snaps_[static_cast<size_t>(id)].live, "invalid snap_fork");
+      const int rows = snaps_[static_cast<size_t>(id)].pos;
+      for (auto &S : cs_) {
+        for (auto &b : S.blocks)
+          if (b.is_dsa) dsa_kv_copy_d2d(b, *S.q, dst, src, rows);
+        if (has_mtp_) dsa_kv_copy_d2d(S.mtp_blk, *S.q, dst, src, std::max(0, rows - 1));
+        S.q->wait_and_throw();
+      }
       snap_restore(dst, id);
       return;
     }
@@ -10561,9 +10547,7 @@ public:
       sn.live = false;
       sn.pos = 0;
       sn.card_gdp.clear();
-      sn.dsa_kv.clear();
       sn.mtp_hist.clear();
-      sn.mtp_kv.clear();
       if (engram_graft_) engram_graft_->snap_free(id);
     }
   }
@@ -10903,16 +10887,14 @@ public:
         std::memcpy(buf.data() + off, sn.card_gdp[static_cast<size_t>(c)].data(), nb);
         off += nb;
       }
-      std::memcpy(buf.data() + off, sn.dsa_kv.data(), sn.dsa_kv.size());
-      off += sn.dsa_kv.size();
+      for (const auto &b : cs_[0].blocks)
+        if (b.is_dsa) dsa_kv_read_block(b, *cs_[0].q, slot, sn.pos, buf, off);
       if (has_mtp_) {
         std::memcpy(buf.data() + off, sn.mtp_hist.data(), sn.mtp_hist.size() * sizeof(float));
         off += sn.mtp_hist.size() * sizeof(float);
-        if (!sn.mtp_kv.empty()) {
-          std::memcpy(buf.data() + off, sn.mtp_kv.data(), sn.mtp_kv.size());
-          off += sn.mtp_kv.size();
-        }
+        if (sn.pos > 1) dsa_kv_read_block(cs_[0].mtp_blk, *cs_[0].q, slot, sn.pos - 1, buf, off);
       }
+      cs_[0].q->wait_and_throw();
       ensure(off == total_bytes, "snap_spill size mismatch");
       const uint64_t key = spill_next_key_++;
       SpillEntry ent;
