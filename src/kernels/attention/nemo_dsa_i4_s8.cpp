@@ -1086,7 +1086,11 @@ void attend_i4_s8_decode_128(sycl::queue &q, const float *query, KvView kv, cons
 
         const int tr = row + row_off;
         const int pos = pos_d ? *pos_d : pos_imm;
-        const int count = selected ? kDsaTop : (pos + tr + 1);
+        // The s8 probability scale is shared by 32 consecutive tokens. A sibling must not
+        // shift an ancestor into a different tile or change the softmax reduction order.
+        const uint32_t path = (!selected && tree_mask_d) ? tree_mask_d[tr] : 0u;
+        const int path_len = path ? static_cast<int>(esimd::cbit(path)) : tr + 1;
+        const int count = selected ? kDsaTop : (pos + path_len);
         const int tiles_total = (count + 31) / 32;
         const int tile_beg = (sp * tiles_total) / nsplit;
         const int tile_end = ((sp + 1) * tiles_total) / nsplit;
@@ -1131,30 +1135,25 @@ void attend_i4_s8_decode_128(sycl::queue &q, const float *query, KvView kv, cons
         esimd::simd<float, 8> m_state(-std::numeric_limits<float>::infinity());
         esimd::simd<float, 8> l_state(0.f);
         const esimd::simd<int, 32> lane_i(0, 1);
-        const uint32_t tmask = (!selected && tree_mask_d) ? tree_mask_d[tr] : 0xffffffffu;
 
         for (int tl = tile_beg; tl < tile_end; ++tl) {
           const int k0 = tl * 32;
           const int n_valid = (count - k0 < 32) ? (count - k0) : 32;
           esimd::simd<int32_t, 32> idx;
-          esimd::simd<uint32_t, 32> alive(1u);
           if (selected) {
             const int32_t *sel_p = selected + static_cast<size_t>(row) * (kDsaTop + 1) + k0;
             idx = esimd::block_load<int32_t, 32>(sel_p);
-            alive.merge(esimd::simd<uint32_t, 32>(0u), lane_i >= n_valid);
           } else {
             idx = lane_i + k0;
-            alive.merge(esimd::simd<uint32_t, 32>(0u), lane_i >= n_valid);
-            if (tree_mask_d && (k0 + n_valid > pos)) {
-#pragma unroll
-              for (int tk = 0; tk < 32; ++tk) {
-                const int p = k0 + tk;
-                if (tk < n_valid && p >= pos && (((tmask >> (p - pos)) & 1u) == 0u))
-                  alive[tk] = 0u;
+            if (path_len != tr + 1 && k0 + n_valid > pos) {
+              uint32_t bits = path;
+              for (int p = pos; p < k0 + n_valid; ++p) {
+                if (p >= k0) idx[p - k0] = pos + static_cast<int>(esimd::fbl(bits));
+                bits &= bits - 1;
               }
             }
           }
-          const esimd::simd_mask<32> vm = (alive != 0u);
+          const esimd::simd_mask<32> vm = lane_i < n_valid;
 
           // 1. Q @ K^T over 32 keys (4x s8x8 DPAS, 64-dim vector unpack!)
           const uint32_t s_base = static_cast<uint32_t>((tl & 1) * 4096);

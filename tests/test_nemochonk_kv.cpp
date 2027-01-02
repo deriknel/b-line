@@ -1,8 +1,11 @@
 #include "../src/arch/nemochonk/attention.hpp"
+#include "xenithium/kernels/attention/nemo_dsa_xmx.hpp"
 #include "xenithium/kernels/attention/qsa_ref.hpp"
 #include <cstring>
 #include <iostream>
 #include <random>
+#include <type_traits>
+#include <utility>
 
 using namespace xenithium::nemochonk;
 
@@ -53,6 +56,45 @@ static void check_attention(sycl::queue &q) {
   for (int rows = 1; rows <= 4; ++rows)
     compare(2048, rows, selected);
   compare(2048, kRows, selected);
+}
+
+// With a 29-token prefix, path 0 -> 2 -> 5 ends at token 31, even though the
+// last key is stored in slot 34. An extra probability scale changes P @ V.
+static void check_int4_tree(sycl::queue &q) {
+  namespace dsa = xenithium::kernels::nemo_dsa;
+  using bf16 = sycl::ext::oneapi::bfloat16;
+  constexpr int ctx = 35, heads = 8, width = heads * 256;
+  Layer l(q, 0, ctx);
+  std::mt19937 rng(102);
+  auto input = [&]<class T>(std::vector<T> values) {
+    for (auto &v : values) {
+      if constexpr (std::is_same_v<T, uint8_t>) v = uint8_t(rng());
+      else v = float(10 + rng() % 80) / 256.f;
+    }
+    auto *p = l.alloc<T>(values.size());
+    q.memcpy(p, values.data(), values.size() * sizeof(T)).wait_and_throw();
+    return p;
+  };
+  auto *k = input(std::vector<uint8_t>(ctx * 128));
+  auto *v = input(std::vector<uint8_t>(ctx * 128));
+  auto *ks = input(std::vector<bf16>(ctx * 4));
+  auto *vs = input(std::vector<bf16>(ctx * 4));
+  auto *query = input(std::vector<float>(width));
+  auto *mask = l.alloc<uint32_t>(6);
+  q.fill(mask, 0x25u, 6);
+  auto *partial = l.alloc<float>(heads * 8 * 258);
+  auto *out = l.alloc<bf16>(width);
+  dsa::KvView kv{k, v, ks, vs};
+  std::vector<bf16> tree(width), chain(width);
+  dsa::attend_i4_s8_decode_128(q, query, kv, nullptr, nullptr, 29, heads, 1, 8, partial, out, mask, 5);
+  q.memcpy(tree.data(), out, width * sizeof(bf16));
+  for (auto [src, dst] : {std::pair{31, 30}, std::pair{34, 31}}) {
+    for (auto *p : {k, v}) q.memcpy(p + dst * 128, p + src * 128, 128);
+    for (auto *p : {ks, vs}) q.memcpy(p + dst * 4, p + src * 4, 4 * sizeof(bf16));
+  }
+  dsa::attend_i4_s8_decode_128(q, query, kv, nullptr, nullptr, 31, heads, 1, 8, partial, out);
+  q.memcpy(chain.data(), out, width * sizeof(bf16)).wait_and_throw();
+  if (tree != chain) throw std::runtime_error("INT4 tree path differs from contiguous attention");
 }
 
 int main() try {
@@ -114,6 +156,7 @@ int main() try {
     }
   }
   check_attention(q);
+  check_int4_tree(q);
   return 0;
 } catch (const std::exception &e) {
   std::cerr << e.what() << '\n';
