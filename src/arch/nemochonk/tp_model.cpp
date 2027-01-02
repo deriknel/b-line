@@ -3504,36 +3504,24 @@ void k_ep_call16(sycl::queue &q, ExpertW w, const int *ids, const int *bins, int
 // ---------- Lane A (v1.4.3): 128-GRF High-Occupancy Bin=64 N=16 XMX s8 x s8 MXFP4 MoE Prefill ----------
 // Exact E2M1 x 2 in int8 ([-12, +12], zero weight rounding error, zero variable shifts).
 // Paired with decode_e8m0_16(...) * 0.5f so (2 * E2M1) * (0.5 * E8M0) = E2M1 * E8M0 exactly.
-// Lean streaming unpack: 256B MXFP4 sub-block (32k x 16n) -> Battlemage XMX s8x8 VNNI [8 d][16 n][4 k].
-// Fast pure-int8 SIMD64 E2M1 x 2 decode (zero int16 widening!)
-SYCL_ESIMD_FUNCTION inline esimd::simd<int8_t, 64> e2m1_x2_64(esimd::simd<uint8_t, 64> nib) {
-  const esimd::simd<int8_t, 64> m = nib & uint8_t(7);
-  const esimd::simd<int8_t, 64> d = m - int8_t(4);
-  esimd::simd<int8_t, 64> mag = m + esimd::max<int8_t>(d, int8_t(0));
-  mag.merge(int8_t(12), m == int8_t(7));
-  mag.merge(-mag, (nib & uint8_t(8)) != uint8_t(0));
-  return mag;
-}
-
-// Fast streaming unpack: 256B MXFP4 sub-block (32k x 16n) -> Battlemage XMX s8x8 VNNI [8 d][16 n][4 k].
 SYCL_ESIMD_FUNCTION inline esimd::simd<int8_t, 512> unpack_mxfp4_sb_vnni(esimd::simd<uint8_t, 256> raw) {
-  esimd::simd<int8_t, 512> Bb;
+  esimd::simd<uint32_t, 128> packed;
 #pragma unroll
-  for (int dp = 0; dp < 4; ++dp) {
-    const esimd::simd<uint8_t, 64> r64 = raw.template select<64, 1>(dp * 64);
-    esimd::simd<int8_t, 64> lo = e2m1_x2_64(r64 & uint8_t(15));
-    esimd::simd<int8_t, 64> hi = e2m1_x2_64(r64 >> uint8_t(4));
-#pragma unroll
-    for (int sub = 0; sub < 2; ++sub) {
-      const int d = dp * 2 + sub;
-      const int off = sub * 32;
-      Bb.template select<16, 4>(d * 64 + 0) = lo.template select<16, 1>(off + 0);
-      Bb.template select<16, 4>(d * 64 + 1) = hi.template select<16, 1>(off + 0);
-      Bb.template select<16, 4>(d * 64 + 2) = lo.template select<16, 1>(off + 16);
-      Bb.template select<16, 4>(d * 64 + 3) = hi.template select<16, 1>(off + 16);
-    }
+  for (int i = 0; i < 8; ++i) {
+    const esimd::simd<uint32_t, 16> lo = raw.template select<16, 1>(i * 32);
+    const esimd::simd<uint32_t, 16> hi = raw.template select<16, 1>(i * 32 + 16);
+    // One dword holds four successive k values of a column, in DPAS order.
+    const auto pair = lo | (hi << 16);
+    const auto nib = (pair | (pair << 4)) & 0x0f0f0f0fu;
+    const auto m = nib & 0x07070707u;
+    // Magnitudes 0..7 map to 0,1,2,3,4,6,8,12 independently in each byte.
+    const auto h = (m >> 2) & 0x01010101u;
+    const auto mag = m + ((h * 3u) & m) + (((m + 0x01010101u) >> 2) & 0x02020202u);
+    const auto sign = (nib >> 3) & 0x01010101u;
+    // Flip seven bits before adding the sign, so negative zero cannot carry into the next byte.
+    packed.template select<16, 1>(i * 16) = ((mag ^ (sign * 127u)) + sign) ^ (sign << 7);
   }
-  return Bb;
+  return packed.template bit_cast_view<int8_t>().read();
 }
 
 // High-occupancy Wg=64 symmetric per-32-group latent quantizer.
