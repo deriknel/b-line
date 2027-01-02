@@ -75,6 +75,7 @@ Solo `C=1` runs Wide-Tree; `C=2..8` automatically engages shared multi-slot draf
 - **Primary `2×/4× B70` Weight Pack (`51.3 GiB` incl. `mtp/`, `KL = 0.00467`):** [`nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line` (`MXFP4-Q8/`)](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line/tree/main/MXFP4-Q8)
 - **`2× B60 (24 GB)` Mixed Pack (`41.38 GiB`, `KL = 0.05681`):** [`nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line` (`2xB60-Mixed/`)](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line/tree/main/2xB60-Mixed)
 - **Cross-Platform `DBlaze-2 V2` Drafter (`safetensors` + `llama.cpp` GGUF `bf16`/`q8_0`/`q4_k_m`):** [`nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-DBlaze-V2`](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line-DBlaze-V2)
+- **Another drafter that works here, `tlwu`'s DFlash 2 (`1.12 GB`):** [`tlwu/NemoChonk-Nano-95B-A7B-DFlash2`](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2). Pass its folder as `--drafter-model`, no other flag changes. It reads the normalized input of four attention layers and of the output head (`tap_mode: readout` in its config) instead of block outputs; the engine picks the tap from the config. Its selector was trained on 32 candidates per position, of which the engine scores the best 16.
 - **30-Layer Pixtral Vision Pack (`1.684 GiB` `Q8-g128`):** [`nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line` (`Vision-Q8/`)](https://huggingface.co/nxtlvltech/NemoChonk-Nano-95B-A7B-B-Line/tree/main/Vision-Q8)
 
 ```bash

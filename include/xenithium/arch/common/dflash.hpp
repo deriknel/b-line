@@ -68,6 +68,9 @@ struct DFlashConfig {
   int64_t vocab = 0, mask_id = -1, max_positions = 0;
   double eps = 0, theta = 0;
   bool causal = false;
+  // dflash_config.tap_mode "readout": target_layer_ids name the normalized input of that layer's mixer, and the target's
+  // layer count names the final readout (the lm_head's input). Otherwise they name the output of a layer.
+  bool readout = false;
   std::vector<int> target_layers;
   // Throws naming the key or the broken invariant (the kernels' constants: head dim 128, two taps, top-16, ...).
   // max_block: the rows a pass may draft here (8: the 27B's verify per sequence; 16 with DFlashOptions::wide)
@@ -80,6 +83,7 @@ struct DFlashConfig {
 // host memory) and its lm_head rows (vocabulary-parallel: card c holds ids [c n, (c + 1) n)). The tables must stay
 // valid while the drafter lives (recorded pass graphs keep the pointers).
 struct DFlashTarget {
+  bool readouts = false;  // the target captures readout taps (DFlashConfig::readout)
   int hidden = 0, layers = 0;
   int64_t vocab = 0;
   std::vector<int64_t> eos;

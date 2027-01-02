@@ -698,10 +698,25 @@ void test_qwen4_config(const std::string &dir, const std::string &label) {
   }
 }
 
+// A NemoChonk drafter that reads readout taps (tap_mode "readout", layers counted as 72 mixers and feed-forwards, 72 = the
+// final readout) and whose selector was trained on 32 candidates; a config without tap_mode keeps the block taps.
+void test_readout_config() {
+  const std::string data = std::string(XENITHIUM_SOURCE_DIR) + "/tests/data/";
+  try {
+    const auto c = xenithium::arch::DFlashConfig::load(data + "nemochonk/dflash2-readout", 16);
+    const auto q = xenithium::arch::DFlashConfig::load(data + "qwen4/dflash2");
+    expect(c.readout && c.block == 16 && c.sel_topk == 32 && c.target_layers == std::vector<int>{5, 21, 39, 57, 72} && c.target_layers_total == 72 && !q.readout,
+           "DFlashConfig::load NemoChonk DFlash 2: readout taps 5..57 and 72 of 72 layers, selector top 32, block 16; no tap_mode = block taps");
+  } catch (const std::exception &e) {
+    expect(false, std::string("DFlashConfig::load NemoChonk DFlash 2: ") + e.what());
+  }
+}
+
 }  // namespace
 
 int main() {
   test_qwen4_config(std::string(XENITHIUM_SOURCE_DIR) + "/tests/data/qwen4/dflash2", "in-tree fixture");
+  test_readout_config();
   if (const char *e = std::getenv("XENITHIUM_QWEN4_DFLASH2_DIR"); e && *e) test_qwen4_config(e, std::string("download at ") + e);
   try {
     const auto loader = xenithium::l0::Loader::open();

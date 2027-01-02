@@ -156,7 +156,12 @@ DFlashConfig DFlashConfig::load(const std::string &dir, int max_block) {
   if (const json::Value *s = t.get("output_multiplier")) need(!s->is_number() || s->num == 1.0, "output_multiplier != 1 is not implemented");
   if (const json::Value *s = t.get("final_logit_softcapping")) need(s->is_null() || (s->is_number() && s->num <= 0), "final_logit_softcapping is not implemented");
   need(c.head_dim == k::kDfDim, "head_dim 128 (kernel constant)");
-  need(c.sel_topk == k::kDfTopK, "selector_top_k 16 (kernel constant)");
+  // the kernels keep the best 16 of a row; a selector trained on more candidates scores those 16 the same way
+  need(c.sel_topk >= k::kDfTopK, "selector_top_k >= 16 (the kernels keep 16)");
+  if (const json::Value *s = d.get("tap_mode"); s && !s->is_null()) {
+    need(s->is_string() && s->str == "readout", "dflash_config.tap_mode other than readout is not implemented");
+    c.readout = true;
+  }
   need(c.hidden % 128 == 0, "hidden a multiple of 128");
   need(c.q_heads % c.kv_heads == 0 && c.q_heads / c.kv_heads <= k::kDfMaxGroup, "q heads per kv head <= 8");
   // a pass drafts at most a verify's rows per sequence; DSpine's block is causal, so its first rows are exactly what the
@@ -201,8 +206,9 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
     throw std::invalid_argument("dflash: the target's embedding table (or gather) and lm_head rows per card");
   if (cfg_.hidden != tcfg.hidden || cfg_.vocab != tcfg.vocab || (cfg_.target_layers_total > 0 && cfg_.target_layers_total != tcfg.layers))
     throw std::runtime_error("dflash: the drafter's hidden / vocabulary / target layers do not match the target");
+  if (cfg_.readout && !tcfg.readouts) throw std::runtime_error("dflash: this target has no readout taps (dflash_config.tap_mode readout)");
   for (int l : cfg_.target_layers)
-    if (l < 0 || l + 1 >= tcfg.layers) throw std::runtime_error("dflash: a target layer id past the target's layers - 1");
+    if (l < 0 || (cfg_.readout ? l > tcfg.layers : l + 1 >= tcfg.layers)) throw std::runtime_error("dflash: a target layer id past the target's layers - 1");
   const int H = cfg_.hidden, L = cfg_.layers, D = k::kDfDim;
   if ((cfg_.q_heads % C) || (cfg_.kv_heads % C) || (cfg_.inter % C) || (static_cast<int64_t>(cfg_.target_layers.size()) * H) % (C * 128))
     throw std::runtime_error("dflash: heads / intermediate / features must split over the cards");
