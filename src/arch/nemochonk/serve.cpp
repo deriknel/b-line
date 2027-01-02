@@ -98,6 +98,10 @@ double engram_graft_gib(const serve::Options &o) {
   const double bytes = (!ec && sz > 0) ? (double(sz) + 24.0 * 1048576.0) : (180.0 * 1048576.0);
   return std::max(0.16, bytes / 1073741824.0);
 }
+// Tokens of KV the slots share; 0 = each has its own --context.
+int64_t kv_pool(const serve::Options &o) {
+  return o.kv_pool_tokens > 0 && o.kv_pool_tokens < o.context * o.slots ? o.kv_pool_tokens : 0;
+}
 class Backend final : public serve::Backend {
   std::unique_ptr<util::MemoryGovernor> gov_;  // declared FIRST: outlives model_ and loop-hook captures
   int card_index_ = 0;
@@ -128,7 +132,7 @@ public:
                resolve_mtp_dir(o, true),
                resolve_mtp_dir(o, true).empty() ? 0 : o.mtp_depth,
                parse_kv(o.kv), o.prefill_chunk, o.slots, o.copy_lookup != 0, o.tp, make_dflash_params(o),
-               std::max(0.5, o.reserve_gib) + engram_graft_gib(o), vision_gib(o)) {
+               std::max(0.5, o.reserve_gib) + engram_graft_gib(o), vision_gib(o), kv_pool(o)) {
     if (!o.engram_graft.empty()) {
       const auto ad = engram_graft::GraftAdapter::load(o.engram_graft);
       const auto l1_json = engram_graft::resolve_layer1_engram_json(o.engram_tables, o.engram_graft);
@@ -322,8 +326,8 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
         has_dflash ? (dflash_sharded_gib / double(o.tp) + 0.25) : (mtp_dir.empty() ? 0.0 : 1.72 / double(o.tp));
     p.weights_gib = base_w_gib / double(o.tp) + repl_trunk_gib + draft_w_gib +
                     vision_gib(o) + engram_graft_gib(o);
-    p.kv_gib = double(o.slots) * double(o.context) * kv_per_tok / gib +
-               (mtp_dir.empty() ? 0.0 : double(o.slots) * double(o.context) * double(cache_bytes(kv_mode)) / gib);
+    const double kv_tokens = kv_pool(o) ? double(kv_pool(o)) : double(o.slots) * double(o.context);
+    p.kv_gib = kv_tokens * kv_per_tok / gib + (mtp_dir.empty() ? 0.0 : kv_tokens * double(cache_bytes(kv_mode)) / gib);
     p.state_gib = double(o.slots) * snapshot_gib(false) / double(o.tp);
     p.scratch_gib = std::max(0.5, o.reserve_gib) + 0.65;
     p.prefix_gib = snapshots(o) * (snapshot_gib(!mtp_dir.empty()) + double(o.context) * kv_per_tok / (4. * gib));

@@ -49,8 +49,9 @@ inline void validate_serve_options(const serve::Options &o, bool allow_dflash = 
       throw serve::OptionError("NemoChonk supports --drafter 0|1 [--drafter-model DIR] --prefill-chunk 128, 1024 or 4096, "
                                "plus optional --vision / --vision-cpu, --kv-spill-dir, --copy-lookup.");
   }
-  if (o.kv_pool_tokens > 0 && o.kv_pool_tokens != o.context * o.slots)
-    throw serve::OptionError("NemoChonk has fixed per-slot KV caches of --context * --slots tokens");
+  if (o.kv_pool_tokens > 0 && (o.kv_pool_tokens < o.context || o.kv_pool_tokens > o.context * o.slots || o.context % 1024))
+    throw serve::OptionError("NemoChonk --kv-pool-tokens needs a --context of a multiple of 1024 and a pool of one context up to "
+                             "--context * --slots tokens (auto = that many, each slot its own)");
 }
 
 // NemoChonk-only MoE-optimal DBlaze-2 defaults (TP<=2: tree=7, wide=5, cut=0.08; TP4: tree=7, wide=7, cut=0.25)
