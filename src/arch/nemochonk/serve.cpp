@@ -87,7 +87,7 @@ int64_t vision_pixels(const serve::Options &o) {
 double vision_gib(const serve::Options &o) {
   if (o.vision == 0 || o.vision_cpu != 0)
     return 0.0;
-  return 1.75 + double(PixtralConfig{}.scratch_bytes(vision_pixels(o))) / 1073741824.;
+  return pixtral_weights_gib() + double(PixtralConfig{}.scratch_bytes(vision_pixels(o))) / 1073741824.;
 }
 // Per-card VRAM reserved for the Layer-1 Engram graft (replicated packed BF16 weights + XMX staging).
 double engram_graft_gib(const serve::Options &o) {
@@ -172,7 +172,7 @@ public:
     }
     if (o.vision != 0 || o.vision_cpu != 0) {
       const auto vdec = serve::decide_vision_cpu_fallback(
-          o.vision_cpu, o.vision_cpu_explicit, serve::card0_vram_free_gib(o.tp == 1 ? o.card : 0), 1.9);
+          o.vision_cpu, o.vision_cpu_explicit, serve::card0_vram_free_gib(o.tp == 1 ? o.card : 0), pixtral_weights_gib() + 0.15);
       serve::log_vision_cpu_fallback(vdec);
       const bool cpu_offload = vdec.use_cpu;
       const std::string pack_dir = resolve_vision_pack_dir(o.vision_model, o.model_dir);
@@ -420,7 +420,7 @@ std::string plan(const serve::Options &o, const model::ModelConfig &cfg, std::st
                             : 0.0625 * rows / kPrefillRows;
   }
   if (o.vision != 0 && o.vision_cpu == 0) {
-    p.weights_gib += 1.75;  // Card 0 Pixtral Q8-g128 + BF16 outlier locks
+    p.weights_gib += pixtral_weights_gib();  // Card 0 Pixtral Q8-g128 + BF16 outlier locks
   }
   p.prefix_gib = snapshots(o) * snapshot_gib(!mtp_dir.empty());
   const auto host = util::host_mem();

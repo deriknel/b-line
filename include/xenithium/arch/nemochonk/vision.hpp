@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <vector>
@@ -56,6 +57,14 @@ struct PixtralStats {
   int bf16_modules = 0;
   int q8_modules = 0;
 };
+
+// XEN_NEMO_VISION_RAM=1: the encoder runs on card 0, its q8 weights wait in pinned host RAM and cross PCIe per image.
+inline bool pixtral_weights_in_ram() {
+  const char *e = std::getenv("XEN_NEMO_VISION_RAM");
+  return e && *e == '1';
+}
+// Card-0 VRAM of the encoder's weights and its unpack buffers, without the per-image scratch.
+inline double pixtral_weights_gib() { return pixtral_weights_in_ram() ? 0.30 : 1.75; }
 
 class PixtralVisionEncoder {
  public:
