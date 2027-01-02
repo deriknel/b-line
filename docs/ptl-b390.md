@@ -31,6 +31,12 @@ docker run --rm -v $PWD:/work -w /work <image> bash -lc '
   ninja -C build-ptl xenithium-server xenithium-bench'
 ```
 
+Or with the repository's `docker/Dockerfile`:
+
+```sh
+docker build -f docker/Dockerfile --build-arg XENITHIUM_SYCL_DEVICE=ptl-h -t b-line:ptl-h .
+```
+
 ## Run
 
 ```sh
@@ -67,6 +73,42 @@ Upstream main with #84-#86, then with #87 too. Each leg is a fresh server; legs 
 
 MTP accepts 2.2 tokens per step on this mix. TTFT for the short category prompts is 114-162 ms.
 
+### Four slots at 128K context
+
+`xenithium-bench run --suite quick` and `--scenario quality` (T 0.7, top-p 0.95, top-k 20; seed 1),
+`--slots 4 --context 131072 --kv-pool-tokens 131072 --kv int8-v4 --drafter 1 --mtp-depth 2`, `XEN_PLE_RESIDENT=0`,
+Core Ultra X7 358H (64 GB LPDDR5X, kernel 7.4.0, oneAPI 2026.2.2, `67509ba1`, 23-24 GiB RAM free):
+
+| | decode (bench / agentic) | 4-stream total (per-stream) | prefill 2K / 8K / 32K tok/s | decode at 32K (hit TTFT) | quality |
+| --- | --- | --- | --- | --- | --- |
+| `--slots 4`, MTP depth 2 | 56.1 / 57.1 tok/s | 121 tok/s (35.8) | 2,329 / 2,543 / 2,453 | 59.9 tok/s (138 ms) | 34/34 (100 %) |
+
+Concurrency (64 requests, 0 failed): 1 stream 54.6 tok/s total (55.5/stream, TTFT 134 ms), 4 streams 121 tok/s total
+(35.8/stream, TTFT 748 ms), 8 queued streams 113 tok/s total (32.7/stream). Keep the NVMe carrying the non-resident
+PLE table idle under load: heavy concurrent disk writes can trigger `card 0 timed out waiting for the step's PLE rows`.
+
+## Dory 2.0 4B
+
+`W4_G32-Q8` pack, `--tp 1 --context 131072 --kv-pool-tokens 131072 --kv int4 --dory-kv-mode last_loop --graphs 1`
+(T 1.0, top-p 0.95, top-k 0; seed 1, `performance` power profile, 0 failed requests, fresh server per leg).
+Like-for-like `--slots 1` comparison of `--dory-loop-draft 0` vs `1` at `K=2` and `K=4`:
+
+| config (`--slots 1`) | decode (bench / agentic) | prefill 2K / 8K / 32K tok/s | decode at 32K (hit TTFT) |
+| --- | --- | --- | --- |
+| `K=1`, `--dory-loop-draft 0` | 39.4 / 39.3 tok/s | 1,011 / 862 / 496 | - |
+| `K=2`, `--dory-loop-draft 0` | 27.4 / 27.3 tok/s | 663 / 543 / 313 | 18.6 tok/s (394 ms) |
+| `K=2`, `--dory-loop-draft 1` | 25.6 / 24.2 tok/s | 410 / 328 / 189 | 6.9 tok/s (680 ms) |
+| `K=4`, `--dory-loop-draft 0` | 17.6 / 17.3 tok/s | 422 / 356 / 202 | 11.0 tok/s (665 ms) |
+| `K=4`, `--dory-loop-draft 1` | 20.6 / 20.3 tok/s | 278 / 226 / 135 | 4.6 tok/s (912 ms) |
+
+At `K=2` on B390, `--dory-loop-draft 0` is faster across decode, prefill, and 32K depth. At `K=4`,
+`--dory-loop-draft 1` speeds up short-context decode by 17 % (3.76 tok/step) while slowing prefill (~35 %)
+and 32K deep decode (11.0 -> 4.6 tok/s).
+
+Four-slot concurrency (`K=2`, `--dory-loop-draft 0`, `--slots 4`, 0 failed requests): 28.4 / 28.2 tok/s single-stream,
+88.7 tok/s total at 4 concurrent streams (24.7/stream, TTFT 231 ms), 81.6 tok/s at 8 queued streams, 658 / 563 / 317 tok/s
+prefill, 18.3 tok/s at 32K depth (hit TTFT 398 ms).
+
 ## Muse-Glimmer-1.5-30B
 
 The W4-g32 pack with Meta's INT4 QAT g256 overlay on oneDNN (`XEN_MUSE_QAT_FULL=1 XEN_MUSE_QAT_HEAD=1
@@ -93,7 +135,6 @@ the tree widths 7 / 15 / 23 / 31 (33-58 tok/s greedy on four chat prompts). `--d
 
 ## Not supported yet
 
-- More than one slot has not been measured on B390.
 - `XEN_QSA_PF_XMX` (the XMX QSA prefill) stays off on B390 as everywhere: against the default path it measures KL
   0.15 / top-1 87 % on our 36K-position text, but so does `XEN_QSA_PF_TILES=1` (the decode tiling, no XMX), so the
   number is how far two valid roundings of the QSA prefill drift apart on this model, not an XMX fault. It has not
