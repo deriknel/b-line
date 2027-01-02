@@ -545,119 +545,233 @@ void index_scores_fp8_128(sycl::queue &q, const float *query, const uint8_t *key
       });
 }
 
-// 128-GRF exact block-max Top-2048 selector (2x hardware thread occupancy vs XL 256-GRF!)
+// ---- select: the exact top 2,048 of a long row (over 8,192 keys) without atomics. The radix select of topk_wg.hpp
+// adds almost every key to the same few SLM bins, and those atomics queue up: one row held a whole Xe core for 100 us.
+// Here each thread counts its own keys against 16 thresholds at a time and only the 16 sums meet:
+//   1. a floor under the 2,048th largest key, from the 16-key blocks' largest keys (2,048 blocks reach it, so 2,048 keys
+//      do) or, with too few blocks for a tight floor, from the keys;
+//   2. the keys at or above the floor to SLM, in order (more than kCap, heavy ties: the passes read the row instead);
+//   3. the 2,048th largest key itself on those, 4 bits a pass, then every key above it and the first ones equal to it.
+// Same output as topk_wg: ascending, ties to the lowest index. Any 32-bit key but 0, which marks a lane past the row (a
+// score's key is 0 only for a NaN; the head weights, and so the scores, can be negative).
+class NemoSelectCountK;
+namespace selc {
+constexpr int K = 2048, TH = 32, kCap = 7168;
+constexpr uint32_t kBase = 1u, kKeyOff = 4096, kIdxOff = kKeyOff + kCap * 4, kSlm = kIdxOff + kCap * 4;
+using V16 = esimd::simd<int32_t, 16>;
+using U16 = esimd::simd<uint32_t, 16>;
+inline int imin(int a, int b) { return a < b ? a : b; } inline int imax(int a, int b) { return a > b ? a : b; } struct Red {  // the threads' counts: each pass has its own 16 words of SLM, zeroed at the start
+  int tid, pass = 0;
+  SYCL_ESIMD_FUNCTION inline V16 sum(V16 v) {
+    const uint32_t off = uint32_t(pass++) * 64;
+    esimd::slm_atomic_update<esimd::atomic_op::add, uint32_t, 16>(U16(off, 4u), U16(v));
+    esimd::barrier();
+    return esimd::slm_block_load<int32_t, 16>(off);
+  }
+  // two counts: the sums, and the sums of the threads before this one
+  SYCL_ESIMD_FUNCTION inline void scan(int a, int b, int &sa, int &sb, int &pa, int &pb) {
+    const uint32_t off = 2048 + uint32_t(pass++ & 7) * 256;
+    esimd::simd<int32_t, 2> mine;
+    mine[0] = a, mine[1] = b;
+    esimd::slm_block_store<int32_t, 2>(off + tid * 8, mine);
+    esimd::barrier();
+    esimd::simd<int32_t, 64> all = esimd::slm_block_load<int32_t, 64>(off);
+    esimd::simd<int32_t, 32> x = all.template select<32, 2>(0), y = all.template select<32, 2>(1);
+    esimd::simd<int32_t, 32> l(0, 1);
+    sa = esimd::reduce<int>(x, std::plus<>()), sb = esimd::reduce<int>(y, std::plus<>());
+    x.merge(esimd::simd<int32_t, 32>(0), l >= tid), y.merge(esimd::simd<int32_t, 32>(0), l >= tid);
+    pa = esimd::reduce<int>(x, std::plus<>()), pb = esimd::reduce<int>(y, std::plus<>());
+  }
+};
+template <int N> SYCL_ESIMD_FUNCTION inline void tally(V16 &c, esimd::simd<uint32_t, 32> v, U16 T) {
+#pragma unroll
+  for (int i = 0; i < N; ++i) { const esimd::simd_mask<32> m = v >= uint32_t(T[i]); c[i] += esimd::cbit(esimd::pack_mask(m)); }
+}
+// The largest threshold at least K keys reach. coarse: 8 steps below the largest key, doubling, then one a power of two
+// of the negative scores: in half the layers nearly every score is negative. fine: 4 bits a pass.
+template <class F> SYCL_ESIMD_FUNCTION inline void coarse(Red &red, uint32_t hi, uint32_t &lo, int &bits, F f) {
+  constexpr uint32_t kZero = 0x7FFFFFFFu;  // the rank of -0
+  U16 T;
+#pragma unroll
+  for (int j = 0; j < 7; ++j) { const uint32_t d = 1u << (j + 21); T[j] = hi - kBase > d ? hi - d : kBase; }
+  T[7] = hi < kZero ? hi : kZero;
+#pragma unroll
+  for (int j = 8; j < 15; ++j) T[j] = 0x40000000u - (uint32_t(j - 8) << 23);  // -2, -4, ... -128
+  T[15] = kBase;
+#pragma unroll
+  for (int j = 1; j < 16; ++j) if (T[j] > T[j - 1]) T[j] = T[j - 1];
+  const V16 s = red.sum(f(T));
+  uint32_t top = hi;
+  lo = kBase;
+  for (int j = 15; j >= 0; --j) if (s[j] >= K) { lo = T[j]; top = j ? uint32_t(T[j - 1]) : hi; }
+  for (bits = 1; bits < 32 && ((top - lo) >> bits) != 0u;) ++bits;
+}
+template <class F> SYCL_ESIMD_FUNCTION inline void fine(Red &red, int passes, uint32_t &lo, int &bits, F f) {
+  for (int p = 0; p < passes && bits > 0; ++p) {
+    const int w = bits < 4 ? bits : 4, sh = bits - w, n = 1 << w;
+    U16 T(lo, 1u << sh);
+    T.merge(U16(0xFFFFFFFFu), T < lo);  // a threshold past 32 bits: no key reaches it
+    const V16 s = red.sum(f(T));
+    int at = 0;
+    for (int i = 1; i < n; ++i) if (s[i] >= K) at = i;
+    lo += uint32_t(at) << sh, bits = sh;
+  }
+}
+
+void select_long(sycl::queue &q, const uint32_t *ranks, const uint32_t *block_max, int32_t *selected, int pos_imm, int rows,
+                 int stride, int bm_stride) {
+  q.parallel_for<NemoSelectCountK>(sycl::nd_range<1>(size_t(rows) * TH, TH), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+    esimd::slm_init<kSlm>();
+    const int r = int(it.get_group(0)), tid = int(it.get_local_id(0)), count = pos_imm + r + 1, nt = (count + 15) >> 4;
+    const uint32_t *key = ranks + size_t(r) * stride, *bm = block_max + size_t(r) * bm_stride;
+    int32_t *dst = selected + size_t(r) * (K + 1);
+    if (tid < 8) esimd::slm_block_store<uint32_t, 64>(uint32_t(tid) * 256, esimd::simd<uint32_t, 64>(0u));
+    esimd::barrier();
+    Red red{tid};
+    int sa, sb, pa, pb;
+    bool tight = false;
+    // this thread's blocks of 32 words of an array of n
+    auto span = [&](int n, int &w0, int &w1) SYCL_ESIMD_FUNCTION { const int per = ((n + 31) / 32 + TH - 1) / TH * 32; w0 = imin(n, tid * per), w1 = imin(n, w0 + per); };
+    esimd::simd<int32_t, 32> lane(0, 1);
+    auto load = [&](const uint32_t *p, int i, int n) SYCL_ESIMD_FUNCTION {
+      esimd::simd<uint32_t, 32> v = esimd::block_load<uint32_t, 32>(p + i);
+      if (i + 32 > n) v.merge(esimd::simd<uint32_t, 32>(0u), lane + i >= n);
+      return v;
+    };
+    int t0, t1;
+    span(nt, t0, t1);
+    esimd::simd<uint32_t, 32> mx(kBase);
+    for (int i = t0; i < t1; i += 32) mx = esimd::max<uint32_t, 32>(mx, load(bm, i, nt));
+    esimd::slm_atomic_update<esimd::atomic_op::umax, uint32_t, 1>(esimd::simd<uint32_t, 1>(uint32_t(red.pass) * 64), esimd::simd<uint32_t, 1>(esimd::hmax<uint32_t, uint32_t, 32>(mx)));
+    esimd::barrier();
+    const uint32_t hi = esimd::slm_block_load<uint32_t, 1>(uint32_t(red.pass++) * 64)[0];
+    // the floor: from the blocks' largest keys when there are enough blocks, else from the keys
+    const bool by_tile = nt > 2 * K;
+    const uint32_t *src = by_tile ? bm : key;
+    const int sn = by_tile ? nt : count;
+    int s0, s1;
+    span(sn, s0, s1);
+    auto src_count = [&](U16 T) SYCL_ESIMD_FUNCTION { V16 c = 0; for (int i = s0; i < s1; i += 32) tally<16>(c, load(src, i, sn), T); return c; };
+    uint32_t lo;
+    int bits;
+    coarse(red, hi, lo, bits, src_count);
+    fine(red, by_tile ? 2 : 1, lo, bits, src_count);
+    uint32_t floor = lo;
+    // the keys at or above the floor, 16 at a time, in order
+    auto each = [&](auto f) SYCL_ESIMD_FUNCTION {
+      for (int i = t0; i < t1; i += 32) {
+        const esimd::simd_mask<32> tm = load(bm, i, nt) >= floor;
+        for (uint32_t m = esimd::pack_mask(tm); m; m &= m - 1) {
+          const int t = (i + int(esimd::fbl(m))) * 16;
+          U16 v = esimd::block_load<uint32_t, 16>(key + t);
+          if (t + 16 > count) v.merge(U16(0u), lane.template select<16, 1>(0) + t >= count);
+          f(v, t);
+        }
+      }
+    };
+    auto above = [&]() SYCL_ESIMD_FUNCTION {
+    int c = 0;
+    each([&](U16 v, int) SYCL_ESIMD_FUNCTION { const esimd::simd_mask<16> m = v >= floor; c += esimd::cbit(uint32_t(esimd::pack_mask(m))); });
+    red.scan(c, 0, sa, sb, pa, pb);
+    };
+    above();
+    if (sa > kCap) {  // the picks sit close together: a tighter floor from the keys themselves
+      auto key_count = [&](U16 T) SYCL_ESIMD_FUNCTION {
+        V16 n = 0;
+        each([&](U16 v, int) SYCL_ESIMD_FUNCTION { esimd::simd<uint32_t, 32> w = 0u; w.template select<16, 1>(0) = v; tally<16>(n, w, T); });
+        return n;
+      };
+      uint32_t l2;
+      int b2;
+      coarse(red, hi, l2, b2, key_count);
+      if (l2 >= lo) lo = l2, bits = b2;  // below the floor the blocks were skipped: those counts are short
+      else for (bits = 1; bits < 32 && ((hi - lo) >> bits) != 0u;) ++bits;
+      fine(red, 2, lo, bits, key_count);
+      floor = lo;
+      above();
+      tight = true;
+    }
+    const int nc = sa;
+    int at = pa;
+    const bool slm = nc <= kCap;  // more: heavy ties, the passes read the row itself
+    if (slm) {
+      each([&](U16 v, int t) SYCL_ESIMD_FUNCTION {
+        const esimd::simd_mask<16> km = v >= floor;
+        uint32_t m = esimd::pack_mask(km);
+        const int n = esimd::cbit(m);
+        U16 k = 0, id = 0;
+        for (int o = 0; m; m &= m - 1, ++o) { const int l = esimd::fbl(m); k[o] = v[l]; id[o] = t + l; }
+        const esimd::simd_mask<16> keep = lane.template select<16, 1>(0) < n;
+        const esimd::simd<uint32_t, 16> o4 = (esimd::simd<uint32_t, 16>(0u, 1u) + uint32_t(at)) * 4u;
+        esimd::slm_scatter<uint32_t, 16>(o4 + kKeyOff, k, keep);
+        esimd::slm_scatter<uint32_t, 16>(o4 + kIdxOff, id, keep);
+        at += n;
+      });
+      esimd::barrier();
+    }
+    const int per = ((nc + 31) / 32 + TH - 1) / TH * 32, c0 = imin(nc, tid * per), c1 = imin(nc, c0 + per);
+    auto cand = [&](int i) SYCL_ESIMD_FUNCTION {
+      esimd::simd<uint32_t, 32> v = esimd::slm_block_load<uint32_t, 32>(kKeyOff + i * 4);
+      if (i + 32 > nc) v.merge(esimd::simd<uint32_t, 32>(0u), lane + i >= nc);
+      return v;
+    };
+    if (by_tile && !tight) for (bits = 1; bits < 32 && ((hi - lo) >> bits) != 0u;) ++bits;  // the K-th key is in [floor, hi]
+    fine(red, 8, lo, bits, [&](U16 T) SYCL_ESIMD_FUNCTION {
+      V16 n = 0;
+      if (slm) for (int i = c0; i < c1; i += 32) tally<16>(n, cand(i), T);
+      else each([&](U16 v, int) SYCL_ESIMD_FUNCTION { esimd::simd<uint32_t, 32> w = 0u; w.template select<16, 1>(0) = v; tally<16>(n, w, T); });
+      return n;
+    });
+    const uint32_t T = lo;
+    // every key above T, and the first of those equal to it
+    int gt = 0, eq = 0;
+    auto two = [&](auto v) SYCL_ESIMD_FUNCTION { constexpr int N = decltype(v)::length; const esimd::simd_mask<N> a = v > T, e = v == T; gt += esimd::cbit(uint32_t(esimd::pack_mask(a))), eq += esimd::cbit(uint32_t(esimd::pack_mask(e))); };
+    if (slm) for (int i = c0; i < c1; i += 32) two(cand(i));
+    else each([&](U16 v, int) SYCL_ESIMD_FUNCTION { two(v); });
+    red.scan(gt, eq, sa, sb, pa, pb);
+    const int need = imax(K - sa, 0);  // K - sa >= 0; the bounds here and in put keep a wrong count inside the row
+    int e = pb, o = pa + (e < need ? e : need);
+    auto put = [&](U16 v, U16 id) SYCL_ESIMD_FUNCTION {
+      const esimd::simd_mask<16> ge = v >= T;
+      U16 out = 0;
+      int n = 0;
+      for (uint32_t m = esimd::pack_mask(ge); m; m &= m - 1) { const int l = esimd::fbl(m); if ((uint32_t(v[l]) > T || e++ < need) && o + n < K) out[n++] = id[l]; }
+      const esimd::simd_mask<16> keep = lane.template select<16, 1>(0) < n;
+      esimd::scatter<uint32_t, 16>(reinterpret_cast<uint32_t *>(dst + o), esimd::simd<uint32_t, 16>(0u, 4u), out, keep);
+      o += n;
+    };
+    if (slm) for (int i = c0; i < c1; i += 32) {
+      esimd::simd<uint32_t, 32> v = cand(i), id = esimd::slm_block_load<uint32_t, 32>(kIdxOff + i * 4);
+      put(v.template select<16, 1>(0), id.template select<16, 1>(0));
+      put(v.template select<16, 1>(16), id.template select<16, 1>(16));
+    }
+    else each([&](U16 v, int t) SYCL_ESIMD_FUNCTION { put(v, U16(uint32_t(t), 1u)); });
+    if (tid == 0) esimd::block_store<int32_t, 1>(dst + K, esimd::simd<int32_t, 1>(K), esimd::properties{esimd::alignment<4>});
+  });
+}
+}  // namespace selc
+
+// The exact top 2,048 of each row's ranks: counting (selc) for long rows, the radix selector below 8K tokens.
 void select_tokens_bm_128(sycl::queue &q, const uint32_t *ranks, const uint32_t *block_max, int32_t *selected,
                           int pos_imm, int rows, int stride, int bm_stride) {
   if (rows <= 0)
     return;
+  if (block_max && pos_imm >= 8192) {
+    selc::select_long(q, ranks, block_max, selected, pos_imm, rows, stride, bm_stride);
+    return;
+  }
   namespace tk = xenithium::kernels::topk;
-  constexpr int kMaxSurv = 4096;
   q.submit([&](sycl::handler &h) {
     sycl::local_accessor<uint32_t> hist(512, h);
     sycl::local_accessor<int32_t> scratch(8, h);
-    sycl::local_accessor<int32_t> surv_tiles(kMaxSurv, h);
     h.parallel_for<NemoSelectBm128K>(
         sycl::nd_range<1>(static_cast<size_t>(rows) * tk::kSelItems, tk::kSelItems), [=](sycl::nd_item<1> it) {
-          const auto grp = it.get_group();
-          const int li = static_cast<int>(it.get_local_id(0));
-          const int L = tk::kSelItems;
           const int r = static_cast<int>(it.get_group_linear_id());
-          const int count = pos_imm + r + 1;
-          int32_t *dst = selected + static_cast<size_t>(r) * (kDsaTop + 1);
           const uint32_t *row_ranks = ranks + static_cast<size_t>(r) * stride;
-
-          if (!block_max || count <= 8192) {
-            tk::topk_wg<true>(
-                it, {&hist[0], &scratch[0]}, count, [](int) { return true; },
-                [=](int i) { return row_ranks[i]; }, [](int i) { return i; }, kDsaTop, dst, dst + kDsaTop);
-            return;
-          }
-
-          const int n_tiles = (count + 15) >> 4;
-          const uint32_t *bm_row = block_max + static_cast<size_t>(r) * bm_stride;
-          uint32_t kmax = 0u, kmin = 0xFFFFFFFFu;
-          for (int tl = li; tl < n_tiles; tl += L) {
-            const uint32_t v = bm_row[tl];
-            kmax = v > kmax ? v : kmax;
-            kmin = v < kmin ? v : kmin;
-          }
-          kmax = sycl::reduce_over_group(grp, kmax, sycl::maximum<uint32_t>());
-          kmin = sycl::reduce_over_group(grp, kmin, sycl::minimum<uint32_t>());
-          uint32_t T_tile = kmax;
-          const uint32_t diff = kmax ^ kmin;
-          if (diff != 0u && n_tiles > kDsaTop) {
-            int left = 32 - sycl::clz(diff);
-            uint32_t prefix = left == 32 ? 0u : ((kmax >> left) << left);
-            int need = kDsaTop;
-            for (int i = li; i < 512; i += L)
-              hist[i] = 0u;
-            sycl::group_barrier(grp);
-            int buf = 0;
-            bool stop = false;
-            while (left > 0) {
-              const int wdt = left < 8 ? left : 8;
-              const int shift = left - wdt;
-              const uint32_t dmask = (1u << wdt) - 1u;
-              const uint32_t himask = left == 32 ? 0u : ~((1u << left) - 1u);
-              uint32_t *H = &hist[buf * 256];
-              uint32_t *Hn = &hist[(buf ^ 1) * 256];
-              int32_t *S = &scratch[buf * 4];
-              for (int tl = li; tl < n_tiles; tl += L) {
-                const uint32_t k = bm_row[tl];
-                if ((k & himask) == prefix)
-                  sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
-                                   sycl::access::address_space::local_space>(H[(k >> shift) & dmask])
-                      .fetch_add(1u);
-              }
-              sycl::group_barrier(grp);
-              const auto sg = it.get_sub_group();
-              if (sg.get_group_linear_id() == 0) {
-                tk::digit_from_top(sg, H, dmask, need, S);
-              } else {
-                for (int i = li - 32; i >= 0 && i < 256; i += L - 32)
-                  Hn[i] = 0u;
-              }
-              sycl::group_barrier(grp);
-              need -= S[1];
-              prefix |= static_cast<uint32_t>(S[0]) << shift;
-              left = shift;
-              stop = S[2] != 0;
-              buf ^= 1;
-              if (stop)
-                break;
-            }
-            T_tile = (stop && left > 0) ? (prefix - 1u) : prefix;
-          } else if (n_tiles <= kDsaTop) {
-            T_tile = 0u;
-          }
-
-          const int per = (n_tiles + L - 1) / L;
-          const int t_beg = std::min(n_tiles, li * per);
-          const int t_end = std::min(n_tiles, t_beg + per);
-          int my_cnt = 0;
-          for (int tl = t_beg; tl < t_end; ++tl)
-            my_cnt += (bm_row[tl] >= T_tile) ? 1 : 0;
-          const int off = sycl::exclusive_scan_over_group(grp, my_cnt, sycl::plus<int>());
-          const int n_surv = sycl::reduce_over_group(grp, my_cnt, sycl::plus<int>());
-
-          if (n_surv > 0 && n_surv <= kMaxSurv) {
-            int o = off;
-            for (int tl = t_beg; tl < t_end; ++tl)
-              if (bm_row[tl] >= T_tile)
-                surv_tiles[o++] = tl;
-            sycl::group_barrier(grp);
-            const int n_cand = n_surv * 16;
-            tk::topk_wg<true>(
-                it, {&hist[0], &scratch[0]}, n_cand,
-                [=](int i) { return (surv_tiles[i >> 4] * 16 + (i & 15)) < count; },
-                [=](int i) { return row_ranks[surv_tiles[i >> 4] * 16 + (i & 15)]; },
-                [=](int i) { return surv_tiles[i >> 4] * 16 + (i & 15); }, kDsaTop, dst, dst + kDsaTop);
-          } else {
-            tk::topk_wg<true>(
-                it, {&hist[0], &scratch[0]}, count,
-                [=](int i) { return bm_row[i >> 4] >= T_tile; },
-                [=](int i) { return row_ranks[i]; }, [](int i) { return i; }, kDsaTop, dst, dst + kDsaTop);
-          }
+          int32_t *dst = selected + static_cast<size_t>(r) * (kDsaTop + 1);
+          tk::topk_wg<true>(
+              it, {&hist[0], &scratch[0]}, pos_imm + r + 1, [](int) { return true; },
+              [=](int i) { return row_ranks[i]; }, [](int i) { return i; }, kDsaTop, dst, dst + kDsaTop);
         });
   });
 }
